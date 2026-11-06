@@ -271,20 +271,21 @@ fn build_config(id: &'static str, json: &str) -> Result<ThemeConfig, String> {
     colors.input = Some(pick("borderSubtle").unwrap_or(border));
     colors.link = pick("markdownLink");
 
-    Ok(ThemeConfig {
-        name: id.into(),
-        mode: if dark {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        },
-        colors,
-        // Syntax highlighting (M4 renderers): the markdown/diff presentation
-        // keys stay on the CLI/owner surfaces — the shell's markdown view
-        // derives its styles from the semantic colors above.
-        highlight: build_highlight_style(&file, dark),
-        ..Default::default()
-    })
+    // `ThemeConfig` is `#[non_exhaustive]` since the component 0.9.0 line, so
+    // field assignment on `Default` replaces the struct literal.
+    let mut config = ThemeConfig::default();
+    config.name = id.into();
+    config.mode = if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    config.colors = colors;
+    // Syntax highlighting (M4 renderers): the markdown/diff presentation
+    // keys stay on the CLI/owner surfaces — the shell's markdown view
+    // derives its styles from the semantic colors above.
+    config.highlight = build_highlight_style(&file, dark);
+    Ok(config)
 }
 
 /// Maps the preset's `syntax*` color keys onto the highlighter style consumed

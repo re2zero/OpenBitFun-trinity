@@ -313,13 +313,14 @@ fn build_config(
     colors.scrollbar_thumb_hover = Some(resolve("color.scrollbar.thumbHover")?.into());
     colors.window_border = Some(resolve("color.border.subtle")?.into());
 
-    Ok(ThemeConfig {
-        name: id.into(),
-        mode,
-        colors,
-        highlight: build_highlight_style(&mut resolve),
-        ..Default::default()
-    })
+    // `ThemeConfig` is `#[non_exhaustive]` since the component 0.9.0 line, so
+    // field assignment on `Default` replaces the struct literal.
+    let mut config = ThemeConfig::default();
+    config.name = id.into();
+    config.mode = mode;
+    config.colors = colors;
+    config.highlight = build_highlight_style(&mut resolve);
+    Ok(config)
 }
 
 /// Maps `color.codeDiff.syntax.*` onto the highlighter style consumed by the
