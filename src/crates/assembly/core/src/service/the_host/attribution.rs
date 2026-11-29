@@ -502,6 +502,9 @@ mod tests {
             user_input: "check main CI".to_string(),
             original_user_input: None,
             user_message_metadata: None,
+            // Older-host shape: the attribution bridge keys on the session
+            // id, not on the workspace binding.
+            session_binding: None,
         }
     }
 
