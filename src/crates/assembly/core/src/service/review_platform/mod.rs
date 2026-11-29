@@ -13,12 +13,13 @@ pub use openbitfun_services_integrations::review_platform::{
     ReviewAuthState, ReviewChecks, ReviewDecision, ReviewEvidenceCompleteness, ReviewFileStatus,
     ReviewItemState, ReviewPlatformAccount, ReviewPlatformActionResult,
     ReviewPlatformApprovalRequest, ReviewPlatformAuthChallenge, ReviewPlatformAuthChallengeState,
-    ReviewPlatformCapabilities, ReviewPlatformCiItem, ReviewPlatformCiLog, ReviewPlatformCommit,
-    ReviewPlatformCreatePullRequestRequest, ReviewPlatformDetailSection, ReviewPlatformError,
-    ReviewPlatformFile, ReviewPlatformIssueComment, ReviewPlatformIssueEvidence,
-    ReviewPlatformKind, ReviewPlatformListState, ReviewPlatformPullRequest,
-    ReviewPlatformPullRequestDetail, ReviewPlatformPullRequestDetailPage,
-    ReviewPlatformPullRequestFileDiff, ReviewPlatformPullRequestReviewTarget, ReviewPlatformRemote,
+    ReviewPlatformBranchCi, ReviewPlatformCapabilities, ReviewPlatformCiItem, ReviewPlatformCiLog,
+    ReviewPlatformCommit, ReviewPlatformCreatePullRequestRequest, ReviewPlatformDetailSection,
+    ReviewPlatformError, ReviewPlatformFile, ReviewPlatformIssueComment,
+    ReviewPlatformIssueEvidence, ReviewPlatformKind, ReviewPlatformListState,
+    ReviewPlatformPullRequest, ReviewPlatformPullRequestDetail,
+    ReviewPlatformPullRequestDetailPage, ReviewPlatformPullRequestFileDiff,
+    ReviewPlatformPullRequestReviewTarget, ReviewPlatformRemote,
     ReviewPlatformReplyToThreadRequest, ReviewPlatformRepositoryRef,
     ReviewPlatformRequestChangesRequest, ReviewPlatformResolveThreadRequest,
     ReviewPlatformSubmitReviewRequest, ReviewPlatformThread, ReviewPlatformThreadKind,
@@ -371,6 +372,17 @@ impl ReviewPlatformService {
                 ci_item_id,
                 ci_item_name,
             )
+            .await
+    }
+
+    /// Reads the CI status of one branch tip (branch-level, no pull request).
+    pub async fn branch_ci(
+        repository: &ReviewRepositoryLocator,
+        remote_id: Option<&str>,
+        branch: &str,
+    ) -> Result<ReviewPlatformBranchCi, ReviewPlatformError> {
+        owner_service()?
+            .branch_ci(repository, remote_id, branch)
             .await
     }
 
