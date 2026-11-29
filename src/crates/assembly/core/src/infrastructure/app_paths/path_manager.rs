@@ -341,6 +341,26 @@ impl PathManager {
         self.user_cron_dir().join("scheduler.lock")
     }
 
+    /// Get the_host subject directory: ~/.config/openbitfun/data/the_host/
+    pub fn user_the_host_dir(&self) -> PathBuf {
+        self.user_data_dir().join("the_host")
+    }
+
+    /// Get the_host work-case ledger file: ~/.config/openbitfun/data/the_host/cases.json
+    pub fn the_host_cases_file(&self) -> PathBuf {
+        self.user_the_host_dir().join("cases.json")
+    }
+
+    /// Get the_host append-only event log file: ~/.config/openbitfun/data/the_host/events.json
+    pub fn the_host_events_file(&self) -> PathBuf {
+        self.user_the_host_dir().join("events.json")
+    }
+
+    /// Get the_host standing-order registry file: ~/.config/openbitfun/data/the_host/standing_orders.json
+    pub fn the_host_standing_orders_file(&self) -> PathBuf {
+        self.user_the_host_dir().join("standing_orders.json")
+    }
+
     /// Get miniapps root directory: ~/.config/openbitfun/data/miniapps/
     pub fn miniapps_dir(&self) -> PathBuf {
         self.user_data_dir().join("miniapps")
@@ -697,6 +717,7 @@ impl PathManager {
             self.speech_models_dir(),
             self.speech_model_downloads_dir(),
             self.user_cron_dir(),
+            self.user_the_host_dir(),
             self.user_rules_dir(),
             self.miniapps_dir(),
             self.logs_dir(),

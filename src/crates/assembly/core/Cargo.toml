@@ -165,6 +165,7 @@ product-full = [
     "web-tools",
     "deep-research",
     "scheduled-jobs",
+    "the-host",
     "tools-basic",
     "tools-git",
     "tools-mcp",
@@ -349,6 +350,11 @@ ptc-runtime = [
 scheduled-jobs = [
     "dep:chrono-tz",
     "dep:cron",
+]
+the-host = [
+    "dep:openbitfun-product-domains",
+    "local-storage",
+    "dep:openbitfun-agent-tools",
 ]
 # Additive dependency modifiers. Weak dependency feature references preserve
 # the owning runtime boundary instead of activating that runtime by themselves.

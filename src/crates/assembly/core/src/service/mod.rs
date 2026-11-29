@@ -18,6 +18,9 @@ pub mod filesystem; // FileSystem management
 #[cfg(feature = "git")]
 pub mod git; // Git service
 pub mod i18n; // I18n service
+#[cfg(feature = "the-host")]
+pub mod the_host; // TheHost subject work-case ledger and blacklist audit
+
 #[cfg(feature = "agent-runtime")]
 pub(crate) mod instruction_context; // Workspace instruction file prompt helpers
 #[cfg(feature = "mcp-runtime")]
@@ -130,6 +133,8 @@ pub use system::{
     check_command, check_commands, run_command, run_command_simple, CheckCommandResult,
     CommandOutput, SystemError,
 };
+#[cfg(feature = "the-host")]
+pub use the_host::{get_global_the_host_service, set_global_the_host_service, TheHostService};
 #[cfg(feature = "agent-runtime")]
 pub use token_usage::{
     ModelTokenStats, SessionTokenStats, TimeRange, TokenUsageQuery, TokenUsageRecord,
