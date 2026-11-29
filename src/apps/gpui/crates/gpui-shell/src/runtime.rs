@@ -1517,6 +1517,11 @@ impl RuntimeHandle {
                 remote_connection_id: None,
                 remote_ssh_host: None,
                 include_hidden_subagents: false,
+                // Ordinary usage report: no prompt preview, no explicit
+                // context estimate from the shell.
+                include_system_prompt_preview: false,
+                context_preview_category: None,
+                context_estimate: None,
             };
             match runtime.generate_session_usage(request).await {
                 Ok(report) => {
@@ -1564,7 +1569,7 @@ impl RuntimeHandle {
             let _ = tx.send(RuntimeEvent::InsightsGenerating);
             // Boxed: the generation future's concrete type is deep enough to
             // overflow the compiler's Send evaluation without the pin.
-            let generation = Box::pin(InsightsService::generate(days, model_id));
+            let generation = Box::pin(InsightsService::generate(days, model_id, None));
             match generation.await {
                 Ok(report) => {
                     let _ = tx.send(RuntimeEvent::InsightsReport(Box::new(report)));
@@ -1599,7 +1604,7 @@ impl RuntimeHandle {
     /// Cancels an in-flight insight report generation.
     pub(crate) fn cancel_insights(&self, tx: mpsc::UnboundedSender<RuntimeEvent>) {
         self.tokio.spawn(async move {
-            if let Err(error) = InsightsService::cancel().await {
+            if let Err(error) = InsightsService::cancel(None).await {
                 tracing::warn!("Failed to cancel insights generation: {error}");
                 let _ = tx.send(RuntimeEvent::InsightsFailed(format!("insights: {error}")));
             }
@@ -5370,6 +5375,9 @@ fn convert_tool_event(event: ToolEventData) -> ToolCard {
         | ToolEventData::Waiting { .. }
         | ToolEventData::Streaming { .. }
         | ToolEventData::StreamChunk { .. }
+        // A GenerativeUI source delta for a card the shell does not render:
+        // keep the card alive at Running without inventing content.
+        | ToolEventData::GenUIStream { .. }
         | ToolEventData::Confirmed { .. } => {
             card(ToolStatus::Running, transcript::ToolFacts::empty())
         }
