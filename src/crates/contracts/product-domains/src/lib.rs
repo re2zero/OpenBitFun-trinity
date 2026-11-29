@@ -19,6 +19,7 @@ pub mod remote_control;
 pub mod remote_surface;
 #[cfg(feature = "external-sources")]
 pub mod session_import;
+pub mod the_host;
 pub mod tool_permissions;
 
 #[cfg(feature = "appearance-market")]
