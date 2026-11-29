@@ -73,7 +73,7 @@ it('keeps four queued messages compact, exposes actions, and toggles help indepe
     requests.push(request.action);
     if (request.action === 'cancel' || request.action === 'promote') items = items.filter(item => item.turnId !== request.turnId);
     return { sessionId: 'session', queueEpoch: 'epoch', revision: requests.length, activeTurnId: 'active',
-      items, capacity: 20, used: items.length, receipt: null };
+      items, capacity: 20, used: items.length, receipt: null, supportsReorder: true };
   }, { list: async () => [], put: async () => {}, remove: async () => {} });
   const container = document.createElement('div');
   document.body.append(container);
@@ -81,6 +81,10 @@ it('keeps four queued messages compact, exposes actions, and toggles help indepe
   try {
     await act(async () => root.render(<HostPendingQueuePanel queue={queue} onRestore={() => true} />));
     expect(container.querySelectorAll('li')).toHaveLength(4);
+    const handle = container.querySelector<HTMLButtonElement>('[data-queue-handle]')!;
+    expect(handle.getAttribute('title')).toBeNull();
+    await act(async () => handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })));
+    expect(requests).not.toContain('reorder');
     const badge = container.querySelector('[data-openbitfun-part="attachmentCount"]')!;
     expect(badge.closest('[data-openbitfun-part="message"]')?.querySelector('[data-openbitfun-product-part="preview"]')?.textContent).toBe('1');
     expect(badge.previousElementSibling?.getAttribute('data-openbitfun-product-part')).toBe('preview');
@@ -266,5 +270,58 @@ it('lets keyboard users read a truncated preview without starting an edit', asyn
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  }
+});
+
+it('translates queue failures, labels not-sent records, and retires a stale failure after a newer snapshot', async () => {
+  const records = new Map<string, QueueOutboxRecord>();
+  let revision = 0;
+  let failCancel = true;
+  const snapshot = (): QueueSnapshot => ({ sessionId: 'session', queueEpoch: 'epoch', revision,
+    activeTurnId: 'running', items: [queueItem('a', 'queued', 'queued text')], capacity: 20, used: 1, receipt: null });
+  const queue = new HostDialogQueue('scope', 'session', async request => {
+    if (request.action === 'cancel' && failCancel) throw new Error('too_late: the message already started');
+    return snapshot();
+  }, {
+    list: async () => [...records.values()],
+    put: async record => { records.set(record.key, record); },
+    remove: async key => { records.delete(key); },
+  });
+  const unsent: QueueOutboxRecord = { key: 'unsent', scope: 'scope', notSubmitted: true,
+    request: { sessionId: 'session', queueEpoch: 'epoch', action: 'submit',
+      message: { turnId: 'unsent-turn', content: 'never arrived', agentType: 'Standard', attachments: [], metadata: {} } } };
+  records.set(unsent.key, unsent);
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<HostPendingQueuePanel queue={queue} onRestore={() => true} />));
+    await act(async () => { await queue.refresh(); });
+    expect(container.textContent).toContain('hostQueue.notSent');
+    expect(container.textContent).not.toContain('hostQueue.unknown');
+
+    // A host refusal is shown as translated copy, never its raw code.
+    await act(async () => { await queue.act(snapshot().items[0], 'cancel').catch(() => undefined); });
+    let alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain('hostQueue.errors.tooLate');
+    expect(alert?.textContent).not.toContain('too_late:');
+    failCancel = false;
+    await act(async () => { await queue.refresh(); });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    // A panel failure keeps its own copy until a newer snapshot arrives.
+    await selectQueueMenuAction(container, 'edit');
+    alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain('hostQueue.noDraft');
+    // A poll of the unchanged queue publishes a new snapshot object but is
+    // not a newer queue state.
+    await act(async () => { await queue.refresh(); });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('hostQueue.noDraft');
+    revision = 1;
+    await act(async () => { await queue.refresh(); });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
   }
 });

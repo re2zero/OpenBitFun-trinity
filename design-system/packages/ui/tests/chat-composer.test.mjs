@@ -197,8 +197,11 @@ test("ChatComposer queue keeps four message rows visible before scrolling", asyn
     (maxBlockSize.match(/--openbitfun-control-height-sm/g) ?? []).length,
     4,
   );
+  assert.match(maxBlockSize, /var\(--openbitfun-space-1\)\s*\*\s*8/);
   assert.match(listRule, /gap:\s*0;/);
   assert.match(styles, /\.item\s*\{[^}]*min-block-size:\s*var\(--openbitfun-control-height-sm\)/s);
+  assert.match(styles, /\.item\s*\{[^}]*margin:\s*0;[^}]*padding-block:\s*var\(--openbitfun-space-1\);/s);
+  assert.doesNotMatch(styles, /\.status\s*\{[^}]*padding-block-end:/s);
   assert.match(listRule, /overflow-y:\s*auto/);
   assert.match(listRule, /overscroll-behavior-y:\s*contain/);
 });
@@ -213,7 +216,7 @@ test("ChatComposer queue keeps actions visible and message ink primary", async (
   assert.ok(actionsRule);
   assert.ok(contentRule);
   assert.match(actionsRule, /display:\s*inline-flex/);
-  assert.doesNotMatch(styles, /pointer-events:\s*none|opacity:\s*0(?:;|\s)/);
+  assert.doesNotMatch(actionsRule, /pointer-events:\s*none|opacity:\s*0(?:;|\s)/);
   assert.match(contentRule, /color:\s*var\(--openbitfun-color-content-primary\)/);
   assert.match(styles, /@media \(hover: hover\) and \(pointer: fine\)/);
   assert.match(styles, /\.item:focus-within\s*\{[^}]*background:/s);
@@ -249,7 +252,7 @@ test("ChatComposer queue never changes the input surface geometry", async () => 
   assert.match(bodyRule, /gap:\s*var\(--openbitfun-space-2\)/);
   assert.ok(queueRule);
   assert.match(queueRule, /display:\s*contents/);
-  assert.doesNotMatch(styles, /\.body:has\(/);
+  assert.match(styles, /\.body:has\([^}]*chat-composer-queue[^}]*gap:\s*0/);
   assert.doesNotMatch(styles, /\.queue:empty/);
 });
 
