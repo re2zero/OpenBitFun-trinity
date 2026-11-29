@@ -48,7 +48,12 @@ use openbitfun_core::service::config::{
     get_app_language, get_global_config_service, initialize_global_config, types::GlobalConfig,
     types::MemoriesConfig,
 };
-use openbitfun_core::service::cron::CronJob;
+use openbitfun_core::service::cron::{CronJob, CronWorkspaceRef};
+use openbitfun_core::service::review_platform::ReviewRepositoryLocator;
+use openbitfun_core::service::the_host::{
+    RepairLoop, RepairLoopConfig, ReviewPlatformMainCiProbe, ReviewPlatformRepairPrPublisher,
+    StandingOrderRepairStarter, TheHostService, TheHostVerifier, TheHostVerifierConfig,
+};
 use openbitfun_core::service::workspace::{
     get_global_workspace_service, set_global_workspace_service, WorkspaceInfo, WorkspaceService,
 };
@@ -322,6 +327,14 @@ pub(crate) enum RuntimeEvent {
     CronJobs(Vec<CronJob>),
     /// A scheduled-jobs action failed; the page shows the reason inline.
     CronFailed(String),
+    /// The-host workbench projection: the live work-case ledger snapshot plus
+    /// the managed standing orders and their cron enable state. Sent at
+    /// bootstrap, after every repair-loop tick, and after attributed turns.
+    TheHostSnapshot {
+        snapshot: openbitfun_product_domains::the_host::WorkboardSnapshot,
+        standing_orders: Vec<openbitfun_product_domains::the_host::StandingOrder>,
+        standing_order_enabled: std::collections::BTreeMap<String, bool>,
+    },
     /// Files-tab results for the global search page (M16).
     SearchContent {
         hits: Vec<openbitfun_core::service::search::WorkspaceSearchHit>,
@@ -879,6 +892,10 @@ pub(crate) struct RuntimeHandle {
     /// view); `None` when the assembly did not register one. Rebuilt for the
     /// active workspace on every switch.
     git: Arc<RwLock<Option<Arc<dyn GitPort>>>>,
+    /// R0 T13: pause state of the in-process repair loop. The loop task itself
+    /// is process-lifetime and dies with the shell; the handle only flips the
+    /// on-duty switch the workbench page renders.
+    the_host: Arc<TheHostLoopRuntime>,
     // Keeps the runtime event source attached for the process lifetime.
     _event_queue_owner: CoreProductEventQueueOwner,
 }
@@ -1608,6 +1625,51 @@ impl RuntimeHandle {
                 tracing::warn!("Failed to cancel insights generation: {error}");
                 let _ = tx.send(RuntimeEvent::InsightsFailed(format!("insights: {error}")));
             }
+        });
+    }
+
+    /// Republishes the the-host workboard projection (page open or manual
+    /// refresh). The repair loop also publishes after every tick.
+    pub(crate) fn reload_the_host(&self, tx: mpsc::UnboundedSender<RuntimeEvent>) {
+        self.tokio.spawn(async move {
+            publish_the_host_snapshot(&tx).await;
+        });
+    }
+
+    /// Pauses or resumes the in-process repair loop. The loop task itself has
+    /// the shell's lifetime; this only skips ticks while paused.
+    pub(crate) fn set_the_host_on_duty(&self, enabled: bool) {
+        self.the_host.set_on_duty(enabled);
+        tracing::info!("TheHost repair loop on duty={enabled}");
+    }
+
+    /// Enables or disables one managed standing order's cron job, then
+    /// republishes the workboard so the card shows the cron-side truth instead
+    /// of the optimistic local toggle.
+    pub(crate) fn set_the_host_standing_order_enabled(
+        &self,
+        job_id: String,
+        enabled: bool,
+        tx: mpsc::UnboundedSender<RuntimeEvent>,
+    ) {
+        self.tokio.spawn(async move {
+            let Some(service) = openbitfun_core::service::cron::get_global_cron_service() else {
+                let _ = tx.send(RuntimeEvent::CronFailed(
+                    "cron: service is not initialized".to_string(),
+                ));
+                return;
+            };
+            match service.set_job_enabled(&job_id, enabled).await {
+                Ok(_) => {
+                    tracing::info!("TheHost standing order {job_id} enabled={enabled}");
+                }
+                Err(error) => {
+                    tracing::error!("Failed to update the-host standing order {job_id}: {error}");
+                    let _ = tx.send(RuntimeEvent::CronFailed(format!("cron: {error}")));
+                }
+            }
+            // Always republish: a failed write must snap the switch back.
+            publish_the_host_snapshot(&tx).await;
         });
     }
 
@@ -5009,6 +5071,68 @@ pub(crate) fn truncate_chars(value: &str, limit: usize) -> String {
     }
 }
 
+/// Interval of the in-process repair loop tick. One tick polls the watched
+/// branch once; 60s stays well inside the provider's checks-API rate limit
+/// while noticing a red main branch promptly.
+const THE_HOST_LOOP_TICK_SECS: u64 = 60;
+
+/// Lifetime and pause state of the in-process the-host repair loop.
+///
+/// The loop belongs to this shell process: it starts with the runtime
+/// bootstrap and stops when the process exits (there is no daemon, the R0
+/// design's explicit lifetime contract). The on-duty switch pauses ticks
+/// without touching the cron service.
+pub(crate) struct TheHostLoopRuntime {
+    on_duty: std::sync::atomic::AtomicBool,
+}
+
+impl TheHostLoopRuntime {
+    fn new() -> Self {
+        Self {
+            on_duty: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn on_duty(&self) -> bool {
+        self.on_duty.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_on_duty(&self, enabled: bool) {
+        self.on_duty
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Publishes the current the-host workboard projection into the shell pump.
+/// Sending is best-effort: the card re-derives on the next tick, and a closed
+/// channel only means the window (and therefore the loop) is going away.
+async fn publish_the_host_snapshot(tx: &mpsc::UnboundedSender<RuntimeEvent>) {
+    let Some(service) = openbitfun_core::service::the_host::get_global_the_host_service() else {
+        return;
+    };
+    let snapshot = service.workboard_snapshot().await;
+    let standing_orders = service.list_standing_orders().await;
+    let standing_order_enabled = match openbitfun_core::service::cron::get_global_cron_service() {
+        Some(cron) => {
+            let jobs = cron.list_jobs().await;
+            standing_orders
+                .iter()
+                .filter_map(|order| {
+                    jobs.iter()
+                        .find(|job| job.id == order.cron_job_id)
+                        .map(|job| (order.cron_job_id.clone(), job.enabled))
+                })
+                .collect()
+        }
+        None => std::collections::BTreeMap::new(),
+    };
+    let _ = tx.send(RuntimeEvent::TheHostSnapshot {
+        snapshot,
+        standing_orders,
+        standing_order_enabled,
+    });
+}
+
 /// Subscribes to the runtime event broadcast once and forwards translated
 /// events to the UI for the process lifetime.
 pub(crate) fn spawn_event_pump(
@@ -5036,14 +5160,34 @@ pub(crate) fn spawn_event_pump(
         // the global service.
         let cron_feeder = openbitfun_core::service::cron::get_global_cron_service()
             .map(openbitfun_core::service::cron::CronEventSubscriber::new);
+        // R0 T13: cron turns of managed standing orders become work-case runs.
+        // Best-effort like the cron feeder; a ledger write failure is logged by
+        // the subscriber and never blocks the UI pump.
+        let the_host_subscriber = openbitfun_core::service::the_host::get_global_the_host_service()
+            .map(openbitfun_core::service::the_host::TheHostAttributionSubscriber::new);
         loop {
             match rx.recv().await {
                 Ok(envelope) => {
                     if let Some(feeder) = cron_feeder.as_ref() {
                         let _ = feeder.on_event(&envelope.event).await;
                     }
+                    if let Some(subscriber) = the_host_subscriber.as_ref() {
+                        let _ = subscriber.on_event(&envelope.event).await;
+                    }
+                    // Attributed turn boundaries can change the workboard
+                    // (run links, closure); republish only on those.
+                    let refresh_workboard = matches!(
+                        &envelope.event,
+                        AgenticEvent::DialogTurnStarted { .. }
+                            | AgenticEvent::DialogTurnCompleted { .. }
+                            | AgenticEvent::DialogTurnFailed { .. }
+                            | AgenticEvent::DialogTurnCancelled { .. }
+                    );
                     for event in translate_event(envelope.event) {
                         let _ = tx.send(event);
+                    }
+                    if refresh_workboard {
+                        publish_the_host_snapshot(&tx).await;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -5559,6 +5703,101 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
     cron_service.start();
     tracing::info!("Cron service initialized and started");
 
+    // R0 T13: the the_host subject runs inside this shell process. The ledger
+    // lands under the shell isolation root (this shell's PathManager), the
+    // same CronService the tasks page manages is the standing-order scheduler,
+    // and a timer drives the repair loop. There is no daemon: closing the
+    // shell stops the loop (and with it every automatic trigger).
+    let the_host_service = Arc::new(
+        TheHostService::new(path_manager.clone())
+            .await
+            .context("Failed to initialize the the-host work-case service")?,
+    );
+    openbitfun_core::service::the_host::set_global_the_host_service(the_host_service.clone());
+    the_host_service
+        .set_standing_order_scheduler(cron_service.clone())
+        .await;
+    tracing::info!(
+        "TheHost service initialized under the shell isolation root; standing-order scheduler attached"
+    );
+
+    let the_host_loop_runtime = Arc::new(TheHostLoopRuntime::new());
+    let the_host_repository = ReviewRepositoryLocator::new(
+        Some(workspace.id.clone()),
+        workspace.root_path.display().to_string(),
+    );
+    let repair_loop = Arc::new(
+        RepairLoop::new(
+            the_host_service.clone(),
+            Arc::new(ReviewPlatformMainCiProbe::new(
+                the_host_repository.clone(),
+                None,
+            )),
+            Arc::new(StandingOrderRepairStarter::new(
+                the_host_service.clone(),
+                cron_service.clone(),
+                CronWorkspaceRef {
+                    workspace_id: Some(workspace.id.clone()),
+                    workspace_path: workspace.root_path.display().to_string(),
+                    project_workspace_path: None,
+                    execution_target: None,
+                    remote_connection_id: None,
+                    remote_ssh_host: None,
+                },
+            )),
+            Some(Arc::new(TheHostVerifier::new(
+                the_host_service.clone(),
+                TheHostVerifierConfig::default(),
+            ))),
+            Arc::new(ReviewPlatformRepairPrPublisher::for_repository(
+                the_host_repository,
+                None,
+            )),
+            RepairLoopConfig::new(String::new(), workspace.root_path.clone()),
+        )
+        .context("Failed to assemble the the-host repair loop")?,
+    );
+    // The initial workboard projection renders before the first tick's poll
+    // finishes, so the card never shows the demo fixture while the host is up.
+    let watched_branch = repair_loop.config().branch.clone();
+    tokio::spawn({
+        let tx = tx.clone();
+        async move { publish_the_host_snapshot(&tx).await }
+    });
+    tokio::spawn({
+        let loop_runtime = the_host_loop_runtime.clone();
+        let tx = tx.clone();
+        async move {
+            // Deliberately process-lifetime: this timer dies with the shell,
+            // which is the explicit R0 stop contract (no daemon).
+            let mut interval =
+                tokio::time::interval(std::time::Duration::from_secs(THE_HOST_LOOP_TICK_SECS));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                if !loop_runtime.on_duty() {
+                    tracing::debug!("TheHost repair loop tick skipped: off duty");
+                    continue;
+                }
+                match repair_loop.tick().await {
+                    Ok(tick) => tracing::info!(
+                        "TheHost repair loop tick: branch={} signal={} actions={:?}",
+                        tick.signal.branch,
+                        tick.signal.state.as_str(),
+                        tick.actions
+                    ),
+                    Err(error) => tracing::warn!("TheHost repair loop tick failed: {error}"),
+                }
+                publish_the_host_snapshot(&tx).await;
+            }
+        }
+    });
+    tracing::info!(
+        "TheHost repair loop started in the shell process (branch={}, tick={}s); closing the shell stops it",
+        watched_branch,
+        THE_HOST_LOOP_TICK_SECS
+    );
+
     // M16: the shell hosts the workspace search service the desktop hosts —
     // the managed daemon lifecycle (with ripgrep/scan fallbacks) behind the
     // same config gate; availability is checked per search, not here.
@@ -5630,6 +5869,7 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
         ownership: runtime_ownership.clone(),
         tokio: tokio::runtime::Handle::current(),
         git: Arc::new(RwLock::new(git_port)),
+        the_host: the_host_loop_runtime,
         _event_queue_owner: event_queue_owner,
     };
     let _ = RUNTIME_HANDLE.set(handle);

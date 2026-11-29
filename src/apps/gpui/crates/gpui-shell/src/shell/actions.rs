@@ -304,6 +304,11 @@ impl ShellWindow {
             }
             NavAction::TheHost => {
                 self.tabs.open(TabKind::Scene(SceneId::TheHost));
+                // The card is a live projection: refresh it on open instead of
+                // waiting for the next repair-loop tick.
+                if let Some(handle) = runtime::runtime_handle() {
+                    handle.reload_the_host(self.event_tx.clone());
+                }
                 cx.notify();
             }
             NavAction::Tasks => self.toggle_tasks_view(cx),

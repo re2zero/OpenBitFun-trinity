@@ -1391,6 +1391,18 @@ impl ShellWindow {
                 tracing::warn!("Scheduled-jobs action failed: {message}");
                 self.tasks.error = Some(message);
             }
+            RuntimeEvent::TheHostSnapshot {
+                snapshot,
+                standing_orders,
+                standing_order_enabled,
+            } => {
+                self.the_host.apply_host_snapshot(
+                    snapshot,
+                    standing_orders,
+                    standing_order_enabled,
+                );
+                cx.notify();
+            }
             RuntimeEvent::SearchContent { hits, truncated } => {
                 self.search.running = false;
                 self.search.content =
