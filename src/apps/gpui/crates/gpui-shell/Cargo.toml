@@ -28,9 +28,18 @@ openbitfun-core = { path = "../../../../../src/crates/assembly/core", features =
     "tools-browser-web",
     "tools-computer-use",
     "tools-image-analysis",
+    # Upstream main folds image generation and office documents into the
+    # `core.basic` provider group, so the Cli delivery profile rejects a host
+    # that ships the group without these owners (the CLI closure carries both).
+    "tools-image-generation",
+    "tools-office-documents",
     "tools-agent-control",
     # G-G2: the AI commit-message generator goes through the core GitFunctionAgent.
     "function-agents",
+    # T13: the-host workbench (service + repair loop) and the review-platform
+    # repair-PR publisher.
+    "the-host",
+    "review-platform",
 ] }
 # E3 batch 5: the ACP agents page reads and writes the external-agent config
 # through the core ACP client service (the same service the desktop host
