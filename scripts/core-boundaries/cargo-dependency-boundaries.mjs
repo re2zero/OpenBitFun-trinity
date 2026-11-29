@@ -15,6 +15,7 @@ const SKIPPED_DIRECTORIES = new Set([
   '.claude',
   '.cursor',
   '.git',
+  '.kilo',
   '.targets',
   '.tmp',
   '.worktrees',
