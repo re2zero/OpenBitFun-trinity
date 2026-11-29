@@ -1,14 +1,14 @@
-//! The-host workbench card (R0-12, UI lane): the shell-side projection of the
+//! The-host workbench card (R0-12/R0-13): the shell-side projection of the
 //! work-case ledger plus the subject's standing orders, danger-operation
 //! blacklist, and on-duty switch.
 //!
-//! R0 renders **fixture data only**. The fixture below is the wire shape of
-//! the main-tree contract (`openbitfun_product_domains::the_host`): the
-//! snapshot JSON parses into types mirroring `WorkboardSnapshot` field for
-//! field, so the T14 integration replaces the embedded JSON with the real
-//! `case_events`/`workboard_snapshot` projection without reshaping the page.
-//! Until then the page says so out loud (fixture banner) instead of passing
-//! demo cases off as host history; the toggles only move this page's state.
+//! T13 wires the card to the live host service: `RuntimeEvent::TheHostSnapshot`
+//! carries the real `workboard_snapshot`, the managed standing orders, and
+//! their cron enable state. Until that first event lands (unit tests, or a
+//! degraded bootstrap) the page renders an embedded fixture in the same wire
+//! shape and says so out loud; it never passes demo cases off as host history.
+//! The debug selectors and the fixture banner's removal point stay stable for
+//! the frame pass.
 
 use std::collections::BTreeMap;
 
@@ -17,7 +17,10 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::InteractiveElement as _;
 use gpui_kit::{div, prelude::*, px, App, FontWeight, IntoElement, SharedString, WeakEntity};
-use serde::Deserialize;
+use openbitfun_product_domains::the_host::{
+    default_blacklist_entries, BlacklistEntry, BlacklistKind, StandingOrder, WorkCase,
+    WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItemState, WorkboardSnapshot,
+};
 
 use crate::shell::{scene_card, scene_card_head, scene_card_row, ShellWindow};
 
@@ -186,183 +189,11 @@ const FIXTURE_STANDING_ORDERS: &str = r#"[
 const FIXTURE_STANDING_ORDER_ENABLED: [(&str, bool); 2] =
     [("job-main-red", true), ("job-weekly-summary", false)];
 
-/// Fixture blacklist in the T2 `BlacklistEntry` wire shape: the six draft
-/// categories from the main-tree contract (history rewrite, credentials,
-/// outside-workspace paths, recursive deletion, CI configuration, outward
-/// publication). Read-only here — enforcement happens in the core service.
-const FIXTURE_BLACKLIST: &str = r#"[
-  { "kind": "command", "pattern": "git push --force*", "reason": "force push rewrites shared history" },
-  { "kind": "command", "pattern": "git push -f *", "reason": "force push rewrites shared history" },
-  { "kind": "command", "pattern": "git branch -D *", "reason": "force branch deletion is irreversible" },
-  { "kind": "command", "pattern": "git tag -d *", "reason": "tag deletion is irreversible" },
-  { "kind": "path", "pattern": "~/.ssh/*", "reason": "credential material under ~/.ssh" },
-  { "kind": "path", "pattern": ".env", "reason": "secret files (.env variants)" },
-  { "kind": "path", "pattern": "~/.config/openbitfun/*", "reason": "product config and token storage" },
-  { "kind": "path", "pattern": "/etc/*", "reason": "system configuration outside the workspace" },
-  { "kind": "path", "pattern": "/boot/*", "reason": "boot files outside the workspace" },
-  { "kind": "path", "pattern": "/usr/*", "reason": "system files outside the workspace" },
-  { "kind": "command", "pattern": "rm -rf *", "reason": "forced recursive deletion" },
-  { "kind": "command", "pattern": "rm -fr *", "reason": "forced recursive deletion" },
-  { "kind": "command", "pattern": "dd if=* of=/dev/*", "reason": "raw disk writes wipe data irreversibly" },
-  { "kind": "command", "pattern": "mkfs*", "reason": "filesystem creation wipes the target" },
-  { "kind": "command", "pattern": "shred *", "reason": "irreversible file destruction" },
-  { "kind": "path", "pattern": ".github/workflows/*", "reason": "CI pipeline configuration stays human-owned" },
-  { "kind": "external_action", "pattern": "publish", "reason": "outward publication needs a human" }
-]"#;
-
-/// UI-facing ledger snapshot; field-for-field the T3 `WorkboardSnapshot`
-/// wire shape (only the parts this page projects are declared).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WorkboardSnapshot {
-    #[serde(default)]
-    pub ledger_revision: u64,
-    #[serde(default)]
-    pub cases: Vec<WorkCase>,
-    #[serde(default)]
-    pub recent_events: Vec<WorkCaseEvent>,
-    #[serde(default)]
-    pub counts: WorkboardCounts,
-}
-
-/// T3 `WorkboardCounts` wire shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WorkboardCounts {
-    #[serde(default)]
-    pub total_cases: usize,
-    #[serde(default)]
-    pub open_cases: usize,
-    #[serde(default)]
-    pub active_cases: usize,
-    #[serde(default)]
-    pub blocked_cases: usize,
-    #[serde(default)]
-    pub cases_awaiting_verification: usize,
-}
-
-/// T2 `WorkCase` wire shape.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WorkCase {
-    pub id: String,
-    pub title: String,
-    pub state: WorkCaseState,
-    #[serde(default)]
-    pub outcome: Option<String>,
-    #[serde(default)]
-    pub next_action: Option<String>,
-    #[serde(default)]
-    pub work_items: Vec<WorkItem>,
-    #[serde(default)]
-    pub run_ids: Vec<String>,
-    #[serde(default)]
-    pub standing_order_id: Option<String>,
-    #[serde(default)]
-    pub created_at_ms: i64,
-    #[serde(default)]
-    pub updated_at_ms: i64,
-    #[serde(default)]
-    pub revision: u64,
-}
-
-/// T2 `WorkCaseState` wire shape (`lowercase`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum WorkCaseState {
-    #[default]
-    Proposed,
-    Active,
-    Blocked,
-    Review,
-    Closed,
-    Cancelled,
-    Archived,
-}
-
-/// T2 `WorkItem` wire shape.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WorkItem {
-    pub id: String,
-    pub title: String,
-    pub state: WorkItemState,
-    #[serde(default)]
-    pub acceptance: Option<String>,
-    #[serde(default)]
-    pub verified_at_ms: Option<i64>,
-}
-
-/// T2 `WorkItemState` wire shape (`snake_case`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum WorkItemState {
-    #[default]
-    Pending,
-    InProgress,
-    NeedsVerification,
-    Verified,
-    Failed,
-}
-
-/// T2 `WorkCaseEvent` wire shape.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WorkCaseEvent {
-    pub id: String,
-    pub case_id: String,
-    pub kind: WorkCaseEventKind,
-    #[serde(default)]
-    pub at_ms: i64,
-    #[serde(default)]
-    pub run_id: Option<String>,
-    #[serde(default)]
-    pub detail: Option<String>,
-}
-
-/// T2 `WorkCaseEventKind` wire shape (`snake_case`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum WorkCaseEventKind {
-    #[default]
-    Created,
-    StateChanged,
-    RunLinked,
-    ItemVerified,
-    ItemFailed,
-    BlacklistHit,
-    PullRequestLinked,
-    Note,
-}
-
-/// T2 `StandingOrder` wire shape.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct StandingOrder {
-    pub id: String,
-    pub cron_job_id: String,
-    pub case_id: String,
-    pub prompt: String,
-    pub schedule_ref: String,
-}
-
-/// T2 `BlacklistEntry` wire shape.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct BlacklistEntry {
-    pub kind: BlacklistKind,
-    pub pattern: String,
-    pub reason: String,
-}
-
-/// T2 `BlacklistKind` wire shape (`snake_case`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum BlacklistKind {
-    #[default]
-    Path,
-    Command,
-    ExternalAction,
+/// Fixture blacklist: the contract's own default entries, so the fixture and
+/// the enforced rules can never drift. Read-only here — enforcement happens in
+/// the core service.
+fn fixture_blacklist() -> Vec<BlacklistEntry> {
+    default_blacklist_entries().to_vec()
 }
 
 /// The case verification badge. `NeedsVerification` must never render like
@@ -398,27 +229,23 @@ impl CaseVerification {
     }
 }
 
-impl WorkCaseState {
-    fn label(self, text: &ShellText) -> &str {
-        match self {
-            Self::Proposed => &text.the_host_state_proposed,
-            Self::Active => &text.the_host_state_active,
-            Self::Blocked => &text.the_host_state_blocked,
-            Self::Review => &text.the_host_state_review,
-            Self::Closed => &text.the_host_state_closed,
-            Self::Cancelled => &text.the_host_state_cancelled,
-            Self::Archived => &text.the_host_state_archived,
-        }
+fn case_state_label(state: WorkCaseState, text: &ShellText) -> &str {
+    match state {
+        WorkCaseState::Proposed => &text.the_host_state_proposed,
+        WorkCaseState::Active => &text.the_host_state_active,
+        WorkCaseState::Blocked => &text.the_host_state_blocked,
+        WorkCaseState::Review => &text.the_host_state_review,
+        WorkCaseState::Closed => &text.the_host_state_closed,
+        WorkCaseState::Cancelled => &text.the_host_state_cancelled,
+        WorkCaseState::Archived => &text.the_host_state_archived,
     }
 }
 
-impl BlacklistKind {
-    fn label(self, text: &ShellText) -> &str {
-        match self {
-            Self::Path => &text.the_host_blacklist_kind_path,
-            Self::Command => &text.the_host_blacklist_kind_command,
-            Self::ExternalAction => &text.the_host_blacklist_kind_external,
-        }
+fn blacklist_kind_label(kind: BlacklistKind, text: &ShellText) -> &str {
+    match kind {
+        BlacklistKind::Path => &text.the_host_blacklist_kind_path,
+        BlacklistKind::Command => &text.the_host_blacklist_kind_command,
+        BlacklistKind::ExternalAction => &text.the_host_blacklist_kind_external,
     }
 }
 
@@ -428,11 +255,32 @@ impl BlacklistKind {
 pub(crate) struct TheHostPageState {
     pub snapshot: WorkboardSnapshot,
     pub standing_orders: Vec<StandingOrder>,
-    /// Enablement by managed cron job id, seeded from the fixture.
+    /// Enablement by managed cron job id: the cron-side truth while live, the
+    /// embedded fixture before the first live snapshot.
     pub standing_order_enabled: BTreeMap<String, bool>,
     pub blacklist: Vec<BlacklistEntry>,
-    /// The subject's on-duty switch; pausing stops standing-order triggers.
+    /// The subject's on-duty switch; pausing skips repair-loop ticks.
     pub on_duty: bool,
+    /// `true` once the host service projected a real snapshot. `false` means
+    /// the page still shows the embedded demo fixture (unit tests, degraded
+    /// bootstrap) and must say so.
+    pub live: bool,
+}
+
+impl TheHostPageState {
+    /// Adopts the live host projection. Toggles stay where the user put them;
+    /// only the ledger, orders, and cron enable state are replaced.
+    pub(crate) fn apply_host_snapshot(
+        &mut self,
+        snapshot: WorkboardSnapshot,
+        standing_orders: Vec<StandingOrder>,
+        standing_order_enabled: BTreeMap<String, bool>,
+    ) {
+        self.snapshot = snapshot;
+        self.standing_orders = standing_orders;
+        self.standing_order_enabled = standing_order_enabled;
+        self.live = true;
+    }
 }
 
 impl Default for TheHostPageState {
@@ -446,9 +294,9 @@ impl Default for TheHostPageState {
                 .iter()
                 .map(|(job_id, enabled)| ((*job_id).to_string(), *enabled))
                 .collect(),
-            blacklist: serde_json::from_str(FIXTURE_BLACKLIST)
-                .expect("embedded the-host fixture blacklist is valid JSON"),
+            blacklist: fixture_blacklist(),
             on_duty: true,
+            live: false,
         }
     }
 }
@@ -519,6 +367,11 @@ pub(crate) fn render_page(
                     let next = *checked;
                     shell.update(cx, |shell, cx| {
                         shell.the_host.on_duty = next;
+                        // The switch is the loop's pause control: it stays
+                        // process-lifetime, the switch only skips ticks.
+                        if let Some(handle) = crate::runtime::runtime_handle() {
+                            handle.set_the_host_on_duty(next);
+                        }
                         cx.notify();
                     });
                 }),
@@ -560,13 +413,18 @@ pub(crate) fn render_page(
         .debug_selector(|| "the-host-page-content".to_string())
         .child(header)
         .child(
-            // Loud fixture banner: R0 renders demo data; the host service is
-            // wired in T13/T14 and the page must never claim otherwise.
+            // Loud provenance banner: live host projection once the service
+            // published a snapshot, demo fixture before that. The page never
+            // passes fixture cases off as host history.
             div()
                 .debug_selector(|| "the-host-fixture-note".to_string())
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(text.the_host_fixture_note.clone()),
+                .child(if state.live {
+                    text.the_host_live_note.clone()
+                } else {
+                    text.the_host_fixture_note.clone()
+                }),
         );
 
     column = column.child(render_overview(state, text, cx));
@@ -706,7 +564,11 @@ fn render_cases(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui_ki
                     .child(
                         div()
                             .debug_selector(move || state_selector.clone())
-                            .child(badge(case.state.label(text).to_string(), badge_tone, cx)),
+                            .child(badge(
+                                case_state_label(case.state, text).to_string(),
+                                badge_tone,
+                                cx,
+                            )),
                     ),
             )
             .child(
@@ -880,10 +742,25 @@ fn render_standing_orders(
                                         let next = *checked;
                                         let job_id = job_id.clone();
                                         shell.update(cx, |shell, cx| {
+                                            let live = shell.the_host.live;
                                             shell
                                                 .the_host
                                                 .standing_order_enabled
-                                                .insert(job_id, next);
+                                                .insert(job_id.clone(), next);
+                                            if live {
+                                                // Live mode: the switch is the
+                                                // managed cron job's enable
+                                                // state, not a page-local flag.
+                                                if let Some(handle) =
+                                                    crate::runtime::runtime_handle()
+                                                {
+                                                    handle.set_the_host_standing_order_enabled(
+                                                        job_id.clone(),
+                                                        next,
+                                                        shell.event_tx.clone(),
+                                                    );
+                                                }
+                                            }
                                             cx.notify();
                                         });
                                     },
@@ -927,7 +804,7 @@ fn render_blacklist(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpu
                         .gap_3()
                         .min_w_0()
                         .child(div().flex_shrink_0().w(px(64.)).child(badge(
-                            entry.kind.label(text).to_string(),
+                            blacklist_kind_label(entry.kind, text).to_string(),
                             cx.theme().danger,
                             cx,
                         )))
@@ -1058,6 +935,7 @@ mod tests {
     fn on_duty_and_standing_orders_default_from_the_fixture() {
         let state = TheHostPageState::default();
         assert!(state.on_duty);
+        assert!(!state.live);
         assert_eq!(
             state.standing_order_enabled.get("job-main-red"),
             Some(&true)
@@ -1066,5 +944,21 @@ mod tests {
             state.standing_order_enabled.get("job-weekly-summary"),
             Some(&false)
         );
+    }
+
+    #[test]
+    fn live_snapshot_replaces_the_fixture_projection() {
+        let mut state = TheHostPageState::default();
+        assert!(!state.live);
+
+        state.apply_host_snapshot(WorkboardSnapshot::default(), Vec::new(), BTreeMap::new());
+
+        assert!(state.live);
+        assert_eq!(state.snapshot.counts.total_cases, 0);
+        assert!(state.snapshot.cases.is_empty());
+        assert!(state.standing_orders.is_empty());
+        assert!(state.standing_order_enabled.is_empty());
+        // The blacklist is the contract's compiled default, not page state.
+        assert_eq!(state.blacklist.len(), default_blacklist_entries().len());
     }
 }

@@ -1461,6 +1461,7 @@ gpui-shell-the-host-nav = The-host
 gpui-shell-the-host-title = The-host workbench
 gpui-shell-the-host-subtitle = Standing order: main turns red → diagnose and fix → draft PR
 gpui-shell-the-host-fixture-note = Demo fixture: this page is not yet wired to the host ledger or services (T13/T14). Switches only affect this page.
+gpui-shell-the-host-live-note = Live host ledger: the repair loop runs only while this shell window is open; closing the app stops it.
 gpui-shell-the-host-duty-on = On duty
 gpui-shell-the-host-duty-off = Paused
 gpui-shell-the-host-overview-title = Case overview
@@ -1488,7 +1489,7 @@ gpui-shell-the-host-verify-pending = Unverified
 gpui-shell-the-host-verify-needs = Needs verification
 gpui-shell-the-host-verify-verified = Verified
 gpui-shell-the-host-orders-title = Standing orders
-gpui-shell-the-host-orders-desc = Toggle = managed cron job (the fixture only changes this page)
+gpui-shell-the-host-orders-desc = Toggle = managed cron job enable state
 gpui-shell-the-host-orders-case = case
 gpui-shell-the-host-blacklist-title = Danger-operation blacklist
 gpui-shell-the-host-blacklist-desc = Hard deny: hits are blocked and audited; outside the list actions stay autonomous and audited after the fact
