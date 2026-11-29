@@ -1014,6 +1014,17 @@ impl ToolPipeline {
                     None => return Ok(PermissionPlanDraft::Allowed),
                 },
                 PermissionIntentPlan::Denied(intent) => {
+                    // TheHost blacklist audit: when the enforced blacklist
+                    // covers this deny, land a best-effort audit fact. The
+                    // audit observes and never blocks the deny itself.
+                    #[cfg(feature = "the-host")]
+                    crate::service::the_host::audit_blacklist_hit(
+                        &session_id,
+                        &intent.action,
+                        &intent.resources,
+                        case_sensitivity,
+                    )
+                    .await;
                     return Ok(PermissionPlanDraft::Rejected {
                         reason: format!(
                             "Permission policy denied '{}' for {}",

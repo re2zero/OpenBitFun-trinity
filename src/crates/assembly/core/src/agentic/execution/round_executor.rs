@@ -636,7 +636,9 @@ impl RoundExecutor {
             agent_profile,
             Some(agent_definition_constraints),
             parent_runtime_ceiling,
-            &[],
+            // TheHost blacklist: product-level hard deny that user rules
+            // cannot widen (most-restrictive layer combination).
+            openbitfun_product_domains::the_host::enforced_blacklist_rules(),
         )
     }
 

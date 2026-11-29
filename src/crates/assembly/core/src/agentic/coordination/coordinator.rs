@@ -15631,7 +15631,9 @@ impl ConversationCoordinator {
             agent_profile,
             None,
             None,
-            &[],
+            // TheHost blacklist: product-level hard deny that user rules
+            // cannot widen (most-restrictive layer combination).
+            openbitfun_product_domains::the_host::enforced_blacklist_rules(),
         );
 
         Ok(ToolExecutionOptions {
