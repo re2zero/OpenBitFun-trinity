@@ -1,15 +1,18 @@
 //! Product HostInvoke command handlers for CLI Peer Host.
 
+mod btw;
 mod config;
 mod dialog;
 mod external_sources;
 mod filesystem;
 mod git;
+mod goal;
 mod model_pools;
 mod models;
 mod permission;
 mod product_control;
 mod session;
+mod skills;
 mod snapshot;
 mod soft;
 mod system;
@@ -31,6 +34,7 @@ pub(crate) fn dispatch<'a>(
     state: &'a PeerHostState,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>> {
     match command {
+        "probe_magpie_gateway" => Box::pin(models::probe_magpie_gateway(args)),
         "list_ai_models_by_config" => Box::pin(models::list_ai_models_by_config(args)),
         "list_visible_subagents" | "list_subagents" | "list_manageable_subagents" => Box::pin(tools::list_subagents(command, args)),
         "get_session_permission_mode" => Box::pin(permission::session_permission_mode(state, args, false, false)),
@@ -52,12 +56,15 @@ pub(crate) fn dispatch<'a>(
         "initialize_workspace_startup_state" => {
             Box::pin(workspace::initialize_workspace_startup_state(state))
         }
+        "get_workspace_icon" => Box::pin(workspace::get_workspace_icon(state, args)),
+        "set_workspace_icon" => Box::pin(workspace::set_workspace_icon(state, args)),
         "get_opened_workspaces" => Box::pin(workspace::get_opened_workspaces(state)),
         "get_recent_workspaces" => Box::pin(workspace::get_recent_workspaces(state)),
         "get_current_workspace" | "get_workspace_info" => {
             Box::pin(workspace::get_current_workspace(state))
         }
         "set_active_workspace" => Box::pin(workspace::set_active_workspace(state, args)),
+        "reorder_opened_workspaces" => Box::pin(workspace::reorder_opened_workspaces(state, args)),
         "open_workspace" => Box::pin(workspace::open_workspace(state, args)),
         "ssh_list_saved_connections" => Box::pin(workspace::ssh_list_saved_connections()),
         "open_remote_workspace" => Box::pin(workspace::open_remote_workspace(state, args)),
@@ -69,6 +76,9 @@ pub(crate) fn dispatch<'a>(
         "get_web_search_credential_status" => Box::pin(config::get_web_search_credential_status(args)),
         "save_web_search_credential" => Box::pin(config::save_web_search_credential(args)),
         "clear_web_search_credential" => Box::pin(config::clear_web_search_credential(args)),
+        "get_decision_model_credential_status" => Box::pin(config::get_decision_model_credential_status(args)),
+        "save_decision_model_credential" => Box::pin(config::save_decision_model_credential(args)),
+        "clear_decision_model_credential" => Box::pin(config::clear_decision_model_credential(args)),
         "product_control_invoke" => Box::pin(product_control::invoke(state, args)),
         "get_agent_profile_config" => Box::pin(config::get_agent_profile_config(args)),
         "get_agent_profile_configs" => Box::pin(config::get_agent_profile_configs()),
@@ -109,12 +119,24 @@ pub(crate) fn dispatch<'a>(
         "terminal_shutdown_all" => Box::pin(terminal::shutdown_all()),
         // Filesystem
         "workspace_file_upload" => Box::pin(filesystem::workspace_file_upload(state, args)),
-        "get_directory_children" | "list_files" => {
-            Box::pin(filesystem::get_directory_children(state, args))
+        "html_preview_read_resource" => Box::pin(filesystem::html_preview_read_resource(args)),
+        "get_directory_children" | "explorer_get_children" | "list_files" => {
+            Box::pin(filesystem::get_directory_children(&state.filesystem_service, &state.workspace_service, args))
         }
-        "get_directory_children_paginated" => {
-            Box::pin(filesystem::get_directory_children_paginated(state, args))
+        "get_directory_children_paginated" | "explorer_get_children_paginated" => {
+            Box::pin(filesystem::get_directory_children_paginated(&state.filesystem_service, &state.workspace_service, args))
         }
+        "get_file_tree" | "explorer_get_file_tree" => {
+            Box::pin(filesystem::get_file_tree(&state.filesystem_service, &state.workspace_service, args))
+        }
+        "get_file_metadata" => Box::pin(filesystem::get_file_metadata(state, args)),
+        "get_file_editor_sync_hash" => {
+            Box::pin(filesystem::get_file_editor_sync_hash(state, args))
+        }
+        "create_file" => Box::pin(filesystem::create_file(state, args)),
+        "start_file_watch" => Box::pin(filesystem::start_file_watch(state, args)),
+        "stop_file_watch" => Box::pin(filesystem::stop_file_watch(state, args)),
+        "get_watched_paths" => Box::pin(filesystem::get_watched_paths()),
         "check_path_exists" => Box::pin(filesystem::check_path_exists(state, args)),
         "create_directory" => Box::pin(filesystem::create_directory(state, args)),
         "read_file_content" => Box::pin(filesystem::read_file_content(state, args)),
@@ -133,14 +155,19 @@ pub(crate) fn dispatch<'a>(
         "get_all_tools_info" => Box::pin(tools::get_all_tools_info()),
         "get_chat_mcp_catalog" => Box::pin(tools::get_chat_mcp_catalog(args)),
 
+        "get_model_routing_status" => Box::pin(session::get_model_routing_status(state, args)),
         // Sessions
         "list_persisted_sessions" => Box::pin(session::list_persisted_sessions(state, args)),
         "list_persisted_sessions_page" => Box::pin(session::list_persisted_sessions_page(state, args)),
         "save_session_metadata" => Box::pin(session::save_session_metadata(state, args)),
+        "load_persisted_session_metadata" => {
+            Box::pin(session::load_persisted_session_metadata(state, args))
+        }
         "list_persisted_sessions_count" => {
             Box::pin(session::list_persisted_sessions_count(state, args))
         }
         "search_session_content" => Box::pin(session::search_session_content(state, args)),
+        "load_session_trajectory" => Box::pin(session::load_session_trajectory(state, args)),
         "load_session_turn_window" => Box::pin(session::load_session_turn_window(state, args)),
         "load_session_turns" => Box::pin(session::load_session_turns(state, args)),
         "load_session_event_backfill" => Box::pin(std::future::ready(session::load_session_event_backfill(state, args))),
@@ -152,25 +179,53 @@ pub(crate) fn dispatch<'a>(
         "record_voice_exchange" => Box::pin(session::record_voice_exchange(state, args)),
         "create_session" => Box::pin(session::create_session(state, args)),
         "delete_session" => Box::pin(session::delete_session(state, args)),
+        // Desktop answers both names through the same session deletion.
+        "delete_persisted_session" => Box::pin(session::delete_session(state, args)),
+        "delete_all_archived_sessions" => {
+            Box::pin(session::delete_all_archived_sessions(state, args))
+        }
         "rename_session" => Box::pin(session::rename_session(state, args)),
         "archive_session" => Box::pin(session::archive_session(state, args)),
+        "unarchive_session" => Box::pin(session::unarchive_session(state, args)),
+        "list_archived_sessions" => Box::pin(session::list_archived_sessions(state, args)),
+        "get_session_lineage" => Box::pin(session::get_session_lineage(state, args)),
+        "fork_session" => Box::pin(session::fork_session(state, args)),
+        "copy_session" => Box::pin(session::copy_session(state, args)),
         "touch_session_activity" => Box::pin(session::touch_session_activity(state, args)),
         "get_session_thread_goal" => Box::pin(session::get_session_thread_goal(state, args)),
+        "activate_session_goal" => Box::pin(goal::activate_session_goal(state, args)),
+        "set_session_thread_goal_status" => {
+            Box::pin(goal::set_session_thread_goal_status(state, args))
+        }
+        "update_session_thread_goal_objective" => {
+            Box::pin(goal::update_session_thread_goal_objective(state, args))
+        }
+        "clear_session_thread_goal" => Box::pin(goal::clear_session_thread_goal(state, args)),
         "update_session_mode" => Box::pin(session::update_session_mode(state, args)),
         "update_session_model" => Box::pin(session::update_session_model(state, args)),
         "ensure_coordinator_session" => Box::pin(session::ensure_coordinator_session(state, args)),
         "get_available_modes" => Box::pin(session::get_available_modes(state, args)),
         "get_session_stats" => Box::pin(session::get_session_stats(state, args)),
+        "get_session_usage_report" => Box::pin(session::get_session_usage_report(state, args)),
         "save_session_turn" => Box::pin(session::save_session_turn(state, args)),
 
         // Snapshot / rollback
         "rollback_session_to_turn" => Box::pin(snapshot::rollback_session_to_turn(state, args)),
         "get_session_files" => Box::pin(snapshot::get_session_files(state, args)),
+        "get_session_file_diff_stats" => {
+            Box::pin(snapshot::get_session_file_diff_stats(state, args))
+        }
 
         // Dialog / tools
         "manage_dialog_queue" => Box::pin(dialog::manage_dialog_queue(state, args)),
         "start_dialog_turn" => Box::pin(dialog::start_dialog_turn(state, args)),
         "cancel_dialog_turn" => Box::pin(dialog::cancel_dialog_turn(state, args)),
+        "cancel_session" => Box::pin(dialog::cancel_session(state, args)),
+        "compact_session" => Box::pin(dialog::compact_session(state, args)),
+        "interrupt_dialog_turn" => Box::pin(dialog::interrupt_dialog_turn(state, args)),
+        "recover_interrupted_dialog_turn" => {
+            Box::pin(dialog::recover_interrupted_dialog_turn(state, args))
+        }
         "start_user_question_interaction" => Box::pin(dialog::start_user_question_interaction(state, args)),
         "submit_user_answers" => Box::pin(dialog::submit_user_answers(state, args)),
         // Per-tool interrupt. The controller renders Terminal cards for Turns
@@ -179,6 +234,8 @@ pub(crate) fn dispatch<'a>(
         // coordinator via the compatibility surface both CLI and Desktop Peer
         // Hosts share.
         "cancel_tool" => Box::pin(dialog::cancel_tool(state, args)),
+        "btw_ask_stream" => Box::pin(btw::btw_ask_stream(state, args)),
+        "btw_cancel" => Box::pin(btw::btw_cancel(args)),
         "get_session_interaction_mailbox" => Box::pin(std::future::ready(permission::get_session_interaction_mailbox(state, args))),
         "list_pending_permission_requests" => Box::pin(std::future::ready(permission::list_pending_permission_requests(state))),
         "subscribe_permission_requests" => Box::pin(std::future::ready(permission::subscribe_permission_requests())),
@@ -200,6 +257,16 @@ pub(crate) fn dispatch<'a>(
         // Git (local workspace only)
         "git_is_repository" => Box::pin(git::git_is_repository(args)),
         "git_get_repository_trust" => Box::pin(git::git_get_repository_trust(args)),
+        "git_get_repository"
+        | "git_get_repository_basic"
+        | "git_get_status"
+        | "git_get_tracked_change_count"
+        | "git_get_branches"
+        | "git_get_enhanced_branches"
+        | "git_get_commits"
+        | "git_get_diff"
+        | "git_get_changed_files"
+        | "git_resolve_revision" => Box::pin(git::read(command, args)),
 
         // Soft empty / no-op for Desktop-only subsystems
         "notify_cron_host_ready" => Box::pin(soft::notify_cron_host_ready()),
@@ -208,8 +275,14 @@ pub(crate) fn dispatch<'a>(
         "get_acp_clients" => Box::pin(soft::get_acp_clients()),
         "list_background_command_activities" => Box::pin(soft::list_background_command_activities()),
 
+        // Skills
+        "get_skill_configs" => Box::pin(skills::get_skill_configs(args)),
+        "get_mode_skill_configs" => Box::pin(skills::get_mode_skill_configs(args)),
+        "get_global_skill_settings" => Box::pin(skills::get_global_skill_settings(args)),
+
         // System
         "get_system_info" => Box::pin(system::get_system_info()),
+        "get_runtime_logging_info" => Box::pin(system::get_runtime_logging_info()),
         "get_token_usage_statistics" => Box::pin(system::get_token_usage_statistics(state, args)),
 
         // Only reachable if the registry marks a command Handled without a
@@ -226,6 +299,12 @@ pub(crate) fn dispatch<'a>(
 /// cannot be advertised as runnable here without a handler (or vice versa).
 #[cfg(test)]
 pub(crate) const HANDLED_COMMANDS: &[&str] = &[
+    "btw_ask_stream",
+    "btw_cancel",
+    "get_skill_configs",
+    "get_mode_skill_configs",
+    "get_global_skill_settings",
+    "get_runtime_logging_info",
     "terminal_execute",
     "terminal_get",
     "terminal_get_shells",
@@ -248,12 +327,23 @@ pub(crate) const HANDLED_COMMANDS: &[&str] = &[
     "delete_file",
     "delete_directory",
     "list_directory_files",
+    "create_file",
+    "explorer_get_children",
+    "explorer_get_children_paginated",
+    "explorer_get_file_tree",
+    "get_file_tree",
+    "get_file_metadata",
+    "get_file_editor_sync_hash",
+    "get_watched_paths",
+    "start_file_watch",
+    "stop_file_watch",
     "list_subagents",
     "list_manageable_subagents",
     "test_ai_config_connection",
     "refresh_models_dev_catalog_now",
     "get_models_dev_catalog_status",
     "get_model_configs",
+    "get_model_routing_status",
     "project_ai_model_reasoning_catalog",
     "retry_model_pool_member",
     "get_model_pools",
@@ -268,9 +358,27 @@ pub(crate) const HANDLED_COMMANDS: &[&str] = &[
     "get_session_permission_mode",
     "list_visible_subagents",
     "list_ai_models_by_config",
+    "probe_magpie_gateway",
     "apply_external_source_control_action_command",
     "archive_session",
     "cancel_dialog_turn",
+    "cancel_session",
+    "fork_session",
+    "delete_persisted_session",
+    "delete_all_archived_sessions",
+    "activate_session_goal",
+    "set_session_thread_goal_status",
+    "update_session_thread_goal_objective",
+    "clear_session_thread_goal",
+    "compact_session",
+    "unarchive_session",
+    "list_archived_sessions",
+    "get_session_lineage",
+    "interrupt_dialog_turn",
+    "recover_interrupted_dialog_turn",
+    "get_session_file_diff_stats",
+    "load_persisted_session_metadata",
+    "copy_session",
     "cancel_tool",
     "check_path_exists",
     "choose_external_mcp_conflict_command",
@@ -278,6 +386,7 @@ pub(crate) const HANDLED_COMMANDS: &[&str] = &[
     "cleanup_invalid_workspaces",
     "clear_project_permission_grants",
     "clear_web_search_credential",
+    "clear_decision_model_credential",
     "create_directory",
     "create_session",
     "ensure_control_conversation",
@@ -294,22 +403,41 @@ pub(crate) const HANDLED_COMMANDS: &[&str] = &[
     "get_configs",
     "get_current_workspace",
     "workspace_file_upload",
+    "html_preview_read_resource",
     "get_directory_children",
     "get_directory_children_paginated",
+    "get_file_tree",
+    "explorer_get_children",
+    "explorer_get_children_paginated",
+    "explorer_get_file_tree",
     "get_external_source_control_snapshot",
     "get_external_source_discovery_snapshot",
     "get_external_source_snapshot",
+    "get_workspace_icon",
+    "set_workspace_icon",
     "get_opened_workspaces",
     "get_recent_workspaces",
     "get_session_files",
     "get_session_stats",
+    "get_session_usage_report",
     "get_session_thread_goal",
     "get_system_info",
     "get_token_usage_statistics",
     "get_web_search_credential_status",
+    "get_decision_model_credential_status",
     "get_workspace_info",
     "git_get_repository_trust",
     "git_is_repository",
+    "git_get_repository",
+    "git_get_repository_basic",
+    "git_get_status",
+    "git_get_tracked_change_count",
+    "git_get_branches",
+    "git_get_enhanced_branches",
+    "git_get_commits",
+    "git_get_diff",
+    "git_get_changed_files",
+    "git_resolve_revision",
     "initialize_workspace_startup_state",
     "list_files",
     "get_session_interaction_mailbox",
@@ -321,12 +449,14 @@ pub(crate) const HANDLED_COMMANDS: &[&str] = &[
     "list_project_permission_grants",
     "load_session_event_backfill",
     "load_session_turn_window",
+    "load_session_trajectory",
     "load_session_turns",
     "open_workspace",
     "product_control_invoke",
     "reload_config",
     "remove_project_permission_grant",
     "rename_session",
+    "reorder_opened_workspaces",
     "respond_permission",
     "respond_permission_batch",
     "restore_session",
@@ -337,6 +467,7 @@ pub(crate) const HANDLED_COMMANDS: &[&str] = &[
     "save_session_metadata",
     "save_session_turn",
     "save_web_search_credential",
+    "save_decision_model_credential",
     "search_session_content",
     "set_config",
     "set_external_mcp_server_decision_command",

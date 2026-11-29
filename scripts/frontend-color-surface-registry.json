@@ -4,8 +4,7 @@
   "contracts": {
     "webSystem": "design-system/packages/design-tokens/src/system.tokens.json",
     "webTheme": "design-system/packages/theme-openbitfun/src/light.tokens.json",
-    "miniappAppearance": "src/shared/miniapp-appearance/contract.json",
-    "nativeMobile": "src/apps/mobile/design-system/tokens/mobile-tokens.json"
+    "miniappAppearance": "src/shared/miniapp-appearance/contract.json"
   },
   "discovery": {
     "miniappParents": [
@@ -54,7 +53,10 @@
           "src/flow_chat/assets/subagent-avatars/robot-17.svg",
           "src/flow_chat/assets/subagent-avatars/robot-18.svg",
           "src/flow_chat/assets/subagent-avatars/robot-19.svg",
-          "src/flow_chat/assets/subagent-avatars/robot-20.svg"
+          "src/flow_chat/assets/subagent-avatars/robot-20.svg",
+          "src/tools/generative-ui/components/openui",
+          "src/tools/generative-ui/components/openuiLibrary.tsx",
+          "src/tools/generative-ui/components/vendor"
         ]
       }
     },
@@ -103,17 +105,6 @@
       "audit": {
         "engine": "theme",
         "baseline": "scripts/theme-color-governance-baseline.miniapp-market.json"
-      }
-    },
-    {
-      "id": "skin-market",
-      "label": "Skin Market",
-      "kind": "canonical-web",
-      "owner": "@openbitfun/theme-openbitfun",
-      "root": "src/skin-market-web",
-      "audit": {
-        "engine": "theme",
-        "baseline": "scripts/theme-color-governance-baseline.skin-market.json"
       }
     },
     {
@@ -205,19 +196,6 @@
         "engine": "theme",
         "policy": "canonical-ui-zero",
         "packageContracts": ["@openbitfun/design-tokens", "@openbitfun/theme-openbitfun"]
-      }
-    },
-    {
-      "id": "mobile-design-preview",
-      "label": "Native mobile comparison preview",
-      "kind": "canonical-web",
-      "owner": "canonical web tokens for chrome and generated native mobile tokens for device content",
-      "root": "src/apps/mobile/design-system/preview",
-      "audit": {
-        "engine": "theme",
-        "policy": "canonical-ui-zero",
-        "packageContracts": ["@openbitfun/design-tokens", "@openbitfun/theme-openbitfun"],
-        "excludePaths": ["generated"]
       }
     },
     {
@@ -544,18 +522,6 @@
       "id": "miniapp-appearance-projection",
       "surfaceKinds": ["miniapp"],
       "command": ["node", "scripts/generate-miniapp-appearance-contract.mjs", "--check"]
-    },
-    {
-      "id": "native-mobile-token-projection",
-      "surfaceKinds": ["native-mobile"],
-      "surfaceIds": ["mobile-design-preview"],
-      "command": ["node", "scripts/mobile-ui-design-system.mjs", "--check"]
-    },
-    {
-      "id": "native-mobile-preview-assets",
-      "surfaceKinds": ["native-mobile"],
-      "surfaceIds": ["mobile-design-preview"],
-      "command": ["node", "scripts/mobile-ui-preview.mjs", "--check"]
     }
   ],
   "exclusions": [
@@ -621,34 +587,6 @@
       "kind": "generated-output",
       "owner": "PPT Live build-openbitfun.mjs",
       "reason": "Bundled JavaScript is generated from the registered PPT source owner."
-    },
-    {
-      "id": "android-template-icons",
-      "path": "src/apps/mobile/android/app/src/main/res/drawable",
-      "kind": "native-template-asset",
-      "owner": "Android resource layer",
-      "reason": "Monochrome vector templates are tinted by native semantic tokens at render time."
-    },
-    {
-      "id": "ios-template-icons",
-      "path": "src/apps/mobile/ios/OpenBitFun/Resources.xcassets",
-      "kind": "native-template-asset",
-      "owner": "iOS asset catalog",
-      "reason": "Template images and app metadata are tinted or consumed by the platform asset layer."
-    },
-    {
-      "id": "harmony-template-media",
-      "path": "src/apps/mobile/harmonyos/entry/src/main/resources/base/media",
-      "kind": "native-template-asset",
-      "owner": "HarmonyOS resource layer",
-      "reason": "Template media is tinted by semantic ResourceColor values in the native UI."
-    },
-    {
-      "id": "mobile-preview-generated",
-      "path": "src/apps/mobile/design-system/preview/generated",
-      "kind": "generated-output",
-      "owner": "scripts/mobile-ui-design-system.mjs",
-      "reason": "Preview data is generated from the native mobile token contract and checked for drift."
     },
     {
       "id": "data-tools-generated",

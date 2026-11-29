@@ -10,6 +10,7 @@
 
 pub mod account_runtime;
 pub mod bot;
+pub mod control;
 pub mod embedded_relay_host;
 pub mod lan;
 mod permission_publication;
@@ -49,6 +50,10 @@ pub mod host_stream {
 
 pub mod host_stream_subscriber {
     pub use openbitfun_services_integrations::remote_connect::host_stream_subscriber::*;
+}
+
+pub mod rpc_execution {
+    pub use openbitfun_services_integrations::remote_connect::rpc_execution::*;
 }
 
 pub mod session_records {
@@ -130,11 +135,29 @@ pub struct ConnectionResult {
 /// Handle to a running bot (Telegram, Feishu, or Weixin).
 struct BotHandle {
     stop_tx: tokio::sync::watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl BotHandle {
-    fn stop(&self) {
+    fn is_running(&self) -> bool {
+        self.task.as_ref().is_some_and(|task| !task.is_finished())
+    }
+
+    async fn stop(mut self) {
         let _ = self.stop_tx.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for BotHandle {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
@@ -232,6 +255,15 @@ impl RemoteConnectService {
         );
     }
 
+    /// Used to reject QR completions from a retired account without exposing credentials.
+    pub async fn bot_account_scope(&self) -> Option<(String, u64)> {
+        let account = self.bot_account_user_id.read().await.clone()?;
+        Some((
+            account,
+            self.bot_account_identity_epoch.load(Ordering::Acquire),
+        ))
+    }
+
     pub fn device_identity(&self) -> &DeviceIdentity {
         &self.device_identity
     }
@@ -270,8 +302,12 @@ impl RemoteConnectService {
 
     /// Resolve the endpoint and start the local host only for LAN. Every
     /// endpoint subsequently uses account login and the same device transport.
+    ///
+    /// Preparing the endpoint this service already serves changes nothing, so
+    /// asking for its invitation again never drops a connection.
     pub async fn prepare_relay(&self, method: &ConnectionMethod) -> Result<String> {
         let _lifecycle = self.relay_lifecycle.lock().await;
+        device::require_remote_control()?;
         if self.active_method.read().await.as_ref() == Some(method) {
             if let Some(url) = self.prepared_relay_url.read().await.clone() {
                 return Ok(url);
@@ -285,6 +321,18 @@ impl RemoteConnectService {
             ConnectionMethod::OpenBitFunServer => self.config.openbitfun_server_url.clone(),
             _ => anyhow::bail!("connection method does not use a relay"),
         };
+        // A restored sign-in connects device routing before any invitation is
+        // asked for, so no method is active yet. The official endpoint needs
+        // no local host: when routing already serves it, it is adopted as it
+        // is instead of being torn down and connected again.
+        if matches!(method, ConnectionMethod::OpenBitFunServer)
+            && self.active_method.read().await.is_none()
+            && self.device_routing_serves(&url).await
+        {
+            *self.prepared_relay_url.write().await = Some(url.clone());
+            *self.active_method.write().await = Some(method.clone());
+            return Ok(url);
+        }
         self.stop_relay_inner().await;
         if matches!(method, ConnectionMethod::Lan { .. }) {
             if let Err(error) = self
@@ -313,6 +361,7 @@ impl RemoteConnectService {
             return self.start_bot_connection(&method).await;
         }
         let _lifecycle = self.device_relay_lifecycle.lock().await;
+        device::require_remote_control()?;
         let device_id = self
             .authenticated_device_id
             .read()
@@ -329,12 +378,24 @@ impl RemoteConnectService {
             .await
             .clone()
             .ok_or_else(|| anyhow::anyhow!("No authenticated relay connection"))?;
-        if self.prepared_relay_url.read().await.as_deref() != Some(relay_url.as_str())
-            || self.active_method.read().await.as_ref() != Some(&method)
-        {
+        // A restored device connection uses the endpoint base, while the
+        // prepared endpoint also announces `?v=`; only the base identifies it.
+        let prepared_relay_url = self
+            .prepared_relay_url
+            .read()
+            .await
+            .clone()
+            .filter(|prepared| {
+                openbitfun_product_domains::account::relay_endpoint_base(prepared)
+                    == openbitfun_product_domains::account::relay_endpoint_base(&relay_url)
+            });
+        let Some(prepared_relay_url) = prepared_relay_url else {
+            anyhow::bail!("Relay endpoint changed; start the connection again");
+        };
+        if self.active_method.read().await.as_ref() != Some(&method) {
             anyhow::bail!("Relay endpoint changed; start the connection again");
         }
-        let qr_url = QrGenerator::build_device_url(&relay_url, &device_id)?;
+        let qr_url = QrGenerator::build_device_url(&prepared_relay_url, &device_id)?;
         Ok(ConnectionResult {
             method,
             qr_data: Some(QrGenerator::generate_png_base64_from_url(&qr_url)?),
@@ -348,6 +409,7 @@ impl RemoteConnectService {
 
     async fn start_bot_connection(&self, method: &ConnectionMethod) -> Result<ConnectionResult> {
         let _lifecycle = self.bot_lifecycle.lock().await;
+        device::require_remote_control()?;
         let account_user_id = self
             .bot_account_user_id
             .read()
@@ -363,8 +425,9 @@ impl RemoteConnectService {
                         // Stop any existing Telegram bot
                         let generation = self.bot_telegram_slot.advance();
                         if let Some(handle) = self.bot_telegram_handle.write().await.take() {
-                            handle.stop();
+                            handle.stop().await;
                         }
+                        let lease = bot::BotListenerLease::acquire("telegram")?;
 
                         let tg_bot = Arc::new(bot::telegram::TelegramBot::new_fenced(
                             bot::telegram::TelegramConfig {
@@ -390,7 +453,8 @@ impl RemoteConnectService {
 
                         *tg_bot_ref.write().await = Some(tg_bot.clone());
 
-                        tokio::spawn(async move {
+                        let task = tokio::spawn(async move {
+                            let _listener_lease = lease;
                             let mut stop_rx = stop_rx;
                             match bot_for_pair.wait_for_pairing(&mut stop_rx).await {
                                 Ok(chat_id) => {
@@ -414,7 +478,10 @@ impl RemoteConnectService {
                             }
                         });
 
-                        *self.bot_telegram_handle.write().await = Some(BotHandle { stop_tx });
+                        *self.bot_telegram_handle.write().await = Some(BotHandle {
+                            stop_tx,
+                            task: Some(task),
+                        });
 
                         "https://t.me/BotFather".to_string()
                     }
@@ -432,8 +499,9 @@ impl RemoteConnectService {
                     {
                         let generation = self.bot_feishu_slot.advance();
                         if let Some(handle) = self.bot_feishu_handle.write().await.take() {
-                            handle.stop();
+                            handle.stop().await;
                         }
+                        let lease = bot::BotListenerLease::acquire("feishu")?;
 
                         let fs_bot = Arc::new(bot::feishu::FeishuBot::new_fenced(
                             bot::feishu::FeishuConfig {
@@ -460,7 +528,8 @@ impl RemoteConnectService {
 
                         *fs_bot_ref.write().await = Some(fs_bot.clone());
 
-                        tokio::spawn(async move {
+                        let task = tokio::spawn(async move {
+                            let _listener_lease = lease;
                             let mut stop_rx = stop_rx;
                             match bot_for_pair.wait_for_pairing(&mut stop_rx).await {
                                 Ok(chat_id) => {
@@ -484,7 +553,10 @@ impl RemoteConnectService {
                             }
                         });
 
-                        *self.bot_feishu_handle.write().await = Some(BotHandle { stop_tx });
+                        *self.bot_feishu_handle.write().await = Some(BotHandle {
+                            stop_tx,
+                            task: Some(task),
+                        });
 
                         "https://open.feishu.cn/app".to_string()
                     }
@@ -505,8 +577,9 @@ impl RemoteConnectService {
                     }) if !ilink_token.is_empty() && !bot_account_id.is_empty() => {
                         let generation = self.bot_weixin_slot.advance();
                         if let Some(handle) = self.bot_weixin_handle.write().await.take() {
-                            handle.stop();
+                            handle.stop().await;
                         }
+                        let lease = bot::BotListenerLease::acquire("weixin")?;
                         if let Some(previous_bot) = self.weixin_bot.write().await.take() {
                             if let Err(err) = previous_bot.notify_stop().await {
                                 warn!("Weixin notify-stop failed during replacement: {err}");
@@ -545,7 +618,8 @@ impl RemoteConnectService {
 
                         *wx_bot_ref.write().await = Some(wx_bot.clone());
 
-                        tokio::spawn(async move {
+                        let task = tokio::spawn(async move {
+                            let _listener_lease = lease;
                             if let Err(err) = bot_for_pair.notify_start().await {
                                 warn!("Weixin notify-start failed; continuing: {err}");
                             }
@@ -574,7 +648,10 @@ impl RemoteConnectService {
                             }
                         });
 
-                        *self.bot_weixin_handle.write().await = Some(BotHandle { stop_tx });
+                        *self.bot_weixin_handle.write().await = Some(BotHandle {
+                            stop_tx,
+                            task: Some(task),
+                        });
 
                         "https://www.wechat.com".to_string()
                     }
@@ -607,6 +684,7 @@ impl RemoteConnectService {
     /// Skips the pairing step and directly starts the message loop.
     pub async fn restore_bot(&self, saved: &bot::SavedBotConnection) -> Result<()> {
         let _lifecycle = self.bot_lifecycle.lock().await;
+        device::require_remote_control()?;
         let account_user_id = self
             .bot_account_user_id
             .read()
@@ -620,8 +698,9 @@ impl RemoteConnectService {
             bot::BotConfig::Telegram { ref bot_token } => {
                 let generation = self.bot_telegram_slot.advance();
                 if let Some(handle) = self.bot_telegram_handle.write().await.take() {
-                    handle.stop();
+                    handle.stop().await;
                 }
+                let lease = bot::BotListenerLease::acquire("telegram")?;
 
                 let tg_bot = Arc::new(bot::telegram::TelegramBot::new_fenced(
                     bot::telegram::TelegramConfig {
@@ -647,12 +726,16 @@ impl RemoteConnectService {
                 *self.bot_connected_info.write().await = Some(format!("Telegram({chat_id})"));
 
                 let bot_for_loop = tg_bot.clone();
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
+                    let _listener_lease = lease;
                     info!("Telegram bot restored from persistence, starting message loop");
                     bot_for_loop.run_message_loop(stop_rx).await;
                 });
 
-                *self.bot_telegram_handle.write().await = Some(BotHandle { stop_tx });
+                *self.bot_telegram_handle.write().await = Some(BotHandle {
+                    stop_tx,
+                    task: Some(task),
+                });
                 info!("Telegram bot restored for chat_id={chat_id}");
             }
             bot::BotConfig::Feishu {
@@ -661,8 +744,9 @@ impl RemoteConnectService {
             } => {
                 let generation = self.bot_feishu_slot.advance();
                 if let Some(handle) = self.bot_feishu_handle.write().await.take() {
-                    handle.stop();
+                    handle.stop().await;
                 }
+                let lease = bot::BotListenerLease::acquire("feishu")?;
 
                 let fs_bot = Arc::new(bot::feishu::FeishuBot::new_fenced(
                     bot::feishu::FeishuConfig {
@@ -688,12 +772,16 @@ impl RemoteConnectService {
                 *self.bot_connected_info.write().await = Some(format!("Feishu({cid})"));
 
                 let bot_for_loop = fs_bot.clone();
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
+                    let _listener_lease = lease;
                     info!("Feishu bot restored from persistence, starting message loop");
                     bot_for_loop.run_message_loop(stop_rx).await;
                 });
 
-                *self.bot_feishu_handle.write().await = Some(BotHandle { stop_tx });
+                *self.bot_feishu_handle.write().await = Some(BotHandle {
+                    stop_tx,
+                    task: Some(task),
+                });
                 info!("Feishu bot restored for chat_id={}", saved.chat_id);
             }
             bot::BotConfig::Weixin {
@@ -703,8 +791,9 @@ impl RemoteConnectService {
             } => {
                 let generation = self.bot_weixin_slot.advance();
                 if let Some(handle) = self.bot_weixin_handle.write().await.take() {
-                    handle.stop();
+                    handle.stop().await;
                 }
+                let lease = bot::BotListenerLease::acquire("weixin")?;
                 if let Some(previous_bot) = self.weixin_bot.write().await.take() {
                     if let Err(err) = previous_bot.notify_stop().await {
                         warn!("Weixin notify-stop failed during restore replacement: {err}");
@@ -743,7 +832,8 @@ impl RemoteConnectService {
                 let bot_for_loop = wx_bot.clone();
                 let bot_for_notify = wx_bot.clone();
                 let bot_slot = self.bot_weixin_slot.clone();
-                tokio::spawn(async move {
+                let task = tokio::spawn(async move {
+                    let _listener_lease = lease;
                     if let Err(err) = bot_for_notify.notify_start().await {
                         warn!("Weixin notify-start failed during restore; continuing: {err}");
                     }
@@ -756,7 +846,10 @@ impl RemoteConnectService {
                     }
                 });
 
-                *self.bot_weixin_handle.write().await = Some(BotHandle { stop_tx });
+                *self.bot_weixin_handle.write().await = Some(BotHandle {
+                    stop_tx,
+                    task: Some(task),
+                });
                 info!("Weixin bot restored for chat_id={}", saved.chat_id);
             }
         }
@@ -790,22 +883,63 @@ impl RemoteConnectService {
         self.stop_bots_inner().await;
     }
 
+    /// Stop only this provider; other bots and Relay routes keep running.
+    pub async fn stop_bot(&self, bot_type: &str) -> Result<()> {
+        let _lifecycle = self.bot_lifecycle.lock().await;
+        match bot_type {
+            "telegram" => {
+                self.bot_telegram_slot.advance();
+                if let Some(handle) = self.bot_telegram_handle.write().await.take() {
+                    handle.stop().await;
+                }
+                *self.telegram_bot.write().await = None;
+            }
+            "feishu" => {
+                self.bot_feishu_slot.advance();
+                if let Some(handle) = self.bot_feishu_handle.write().await.take() {
+                    handle.stop().await;
+                }
+                *self.feishu_bot.write().await = None;
+            }
+            "weixin" => {
+                self.bot_weixin_slot.advance();
+                if let Some(handle) = self.bot_weixin_handle.write().await.take() {
+                    handle.stop().await;
+                }
+                if let Some(bot) = self.weixin_bot.write().await.take() {
+                    if let Err(error) = bot.notify_stop().await {
+                        warn!("Weixin notify-stop failed: {error}");
+                    }
+                }
+            }
+            _ => anyhow::bail!("Unknown bot type"),
+        }
+        let mut info = self.bot_connected_info.write().await;
+        if info
+            .as_deref()
+            .is_some_and(|info| info.to_ascii_lowercase().starts_with(bot_type))
+        {
+            *info = None;
+        }
+        Ok(())
+    }
+
     async fn stop_bots_inner(&self) {
         self.bot_telegram_slot.advance();
         if let Some(handle) = self.bot_telegram_handle.write().await.take() {
-            handle.stop();
+            handle.stop().await;
         }
         *self.telegram_bot.write().await = None;
 
         self.bot_feishu_slot.advance();
         if let Some(handle) = self.bot_feishu_handle.write().await.take() {
-            handle.stop();
+            handle.stop().await;
         }
         *self.feishu_bot.write().await = None;
 
         self.bot_weixin_slot.advance();
         if let Some(handle) = self.bot_weixin_handle.write().await.take() {
-            handle.stop();
+            handle.stop().await;
         }
         if let Some(weixin_bot) = self.weixin_bot.write().await.take() {
             if let Err(err) = weixin_bot.notify_stop().await {
@@ -837,12 +971,82 @@ impl RemoteConnectService {
         self.active_method.read().await.clone()
     }
 
+    /// The method this service is serving, when [`requested`] asks for the
+    /// endpoint it already serves. A caller that gets one asks for the
+    /// invitation with it ([`Self::start`]) instead of preparing the endpoint
+    /// again, which would restart a local relay and drop its devices.
+    ///
+    /// A LAN relay is one endpoint per interface it advertises. A request that
+    /// names no interface is served by whichever one is running; a request
+    /// that names one is served only when that is the interface in use, also
+    /// when it was chosen automatically at start. A request for a different
+    /// interface gets `None`.
+    pub async fn serving_method(&self, requested: &ConnectionMethod) -> Option<ConnectionMethod> {
+        let active = self.active_method.read().await.clone()?;
+        if active == *requested {
+            return Some(active);
+        }
+        let (ConnectionMethod::Lan { .. }, ConnectionMethod::Lan { ip: requested_ip }) =
+            (&active, requested)
+        else {
+            return None;
+        };
+        let Some(requested_ip) = requested_ip else {
+            return Some(active);
+        };
+        let advertised = self.prepared_relay_url.read().await.clone()?;
+        let named = lan::build_lan_relay_url_with_ip(self.config.lan_port, requested_ip).ok()?;
+        (advertised == named).then_some(active)
+    }
+
+    /// Whether authenticated device routing is up on the endpoint of [`url`].
+    async fn device_routing_serves(&self, url: &str) -> bool {
+        if self.authenticated_device_id.read().await.is_none() {
+            return false;
+        }
+        self.device_relay_url
+            .read()
+            .await
+            .as_deref()
+            .is_some_and(|connected| {
+                openbitfun_product_domains::account::relay_endpoint_base(connected)
+                    == openbitfun_product_domains::account::relay_endpoint_base(url)
+            })
+    }
+
     /// Check whether a specific bot type is currently running.
     pub async fn is_bot_running(&self, bot_type: &str) -> bool {
         match bot_type {
-            "telegram" => self.bot_telegram_handle.read().await.is_some(),
-            "feishu" => self.bot_feishu_handle.read().await.is_some(),
-            "weixin" => self.bot_weixin_handle.read().await.is_some(),
+            "telegram" => self
+                .bot_telegram_handle
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(BotHandle::is_running),
+            "feishu" => self
+                .bot_feishu_handle
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(BotHandle::is_running),
+            "weixin" => self
+                .bot_weixin_handle
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(BotHandle::is_running),
+            _ => false,
+        }
+    }
+
+    pub async fn bot_requires_login(&self, bot_type: &str) -> bool {
+        match bot_type {
+            "weixin" => self
+                .weixin_bot
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|bot| bot.requires_login()),
             _ => false,
         }
     }
@@ -863,14 +1067,18 @@ impl RemoteConnectService {
     /// active (i.e. `start_device_connection` has been called and not yet
     /// disconnected).
     pub async fn is_device_connected(&self) -> bool {
-        let client = self.device_relay_client.read().await.clone();
-        let Some(client) = client else {
-            return false;
-        };
+        self.account_socket_serves_device().await == Some(true)
+    }
+
+    /// A controller-only connection receives account presence and peer events
+    /// without advertising a routable machine on the Relay.
+    pub async fn account_socket_serves_device(&self) -> Option<bool> {
+        let client = self.device_relay_client.read().await.clone()?;
         matches!(
             client.connection_state().await,
             relay_client::ConnectionState::Connected | relay_client::ConnectionState::Reconnecting
         )
+        .then(|| client.serves_device())
     }
 
     pub async fn device_relay_url(&self) -> Option<String> {
@@ -886,11 +1094,14 @@ impl RemoteConnectService {
     ///
     /// `notifier` delivers host stream hints to subscribed controllers; the host
     /// adapter owns pairwise encryption and the routing lease, so it supplies it.
+    /// A host priority registers a machine socket and arbitrates local hosts.
+    /// With no priority, the endpoint only receives controller events.
     pub async fn start_device_connection(
         &self,
         relay_url: &str,
-        token: &str,
+        session: &AccountSession,
         device_name: &str,
+        host_priority: Option<relay_client::DeviceRoutingPriority>,
         notifier: Arc<dyn host_stream::HostStreamNotifier>,
     ) -> Result<(
         tokio::sync::mpsc::Receiver<relay_client::RelayEvent>,
@@ -901,9 +1112,15 @@ impl RemoteConnectService {
         // Disconnect previous device connection if any.
         self.stop_device_connection_inner().await;
 
-        let (client, mut event_rx) = RelayClient::new();
+        let (client, mut event_rx) = match host_priority {
+            Some(priority) => RelayClient::new_device_host(priority),
+            None => RelayClient::new_controller(),
+        };
+        let client = client.with_account_session(session);
         client.connect(relay_url).await?;
-        client.connect_authenticated(token, device_name).await?;
+        client
+            .connect_authenticated(&session.token, device_name)
+            .await?;
 
         // Wait for AuthOk (or AuthError) before proceeding so that the
         // device is registered as online on the relay before the caller
@@ -924,9 +1141,11 @@ impl RemoteConnectService {
                     if let Err(e) = DeviceIdentity::adopt_account_device_id(&device_id) {
                         log::warn!("Failed to adopt AuthOk device_id: {e}");
                     }
-                    let hub = start_host_stream_hub(notifier.clone());
-                    if let Some(previous) = self.host_stream_hub.write().await.replace(hub) {
-                        previous.close();
+                    if host_priority.is_some() {
+                        let hub = start_host_stream_hub(notifier.clone());
+                        if let Some(previous) = self.host_stream_hub.write().await.replace(hub) {
+                            previous.close();
+                        }
                     }
                     authenticated_device_id = Some(device_id);
                 }
@@ -1066,6 +1285,26 @@ impl RemoteConnectService {
         encrypted_data: &str,
         nonce: &str,
     ) -> Result<bool> {
+        self.send_device_message_if_connection_guarded(
+            expected_connection_id,
+            target_device_id,
+            correlation_id,
+            encrypted_data,
+            nonce,
+            || Ok(()),
+        )
+        .await
+    }
+
+    pub async fn send_device_message_if_connection_guarded(
+        &self,
+        expected_connection_id: u64,
+        target_device_id: &str,
+        correlation_id: &str,
+        encrypted_data: &str,
+        nonce: &str,
+        before_send: impl Fn() -> Result<()>,
+    ) -> Result<bool> {
         let _lifecycle = self.device_relay_lifecycle.lock().await;
         if *self.active_device_connection_id.read().await != Some(expected_connection_id) {
             return Ok(false);
@@ -1078,7 +1317,13 @@ impl RemoteConnectService {
             .ok_or_else(|| anyhow::anyhow!("device routing not connected"))?;
         drop(_lifecycle);
         client
-            .send_device_message(target_device_id, correlation_id, encrypted_data, nonce)
+            .send_device_message_guarded(
+                target_device_id,
+                correlation_id,
+                encrypted_data,
+                nonce,
+                before_send,
+            )
             .await?;
         Ok(true)
     }
@@ -1129,22 +1374,31 @@ pub async fn handle_host_stream_command(
                     crate::service_agent_runtime::CoreServiceAgentRuntime::load_relay_history_batch(&request.stream_id, before)
                 }).await;
                 return Some(match page {
-                    Ok(page) => RemoteResponse::StreamPage { page },
+                    Ok(page) => RemoteResponse::StreamPage {
+                        page,
+                        subscription_id: request.subscription_id.clone(),
+                    },
                     Err(error) => RemoteResponse::Error {
                         message: error.to_string(),
                     },
                 });
             }
             Some(match hub.read(source_device_id, request) {
-                Ok(page) => RemoteResponse::StreamPage { page },
+                Ok(page) => RemoteResponse::StreamPage {
+                    page,
+                    subscription_id: request.subscription_id.clone(),
+                },
                 Err(error) => RemoteResponse::Error {
                     message: error.to_string(),
                 },
             })
         }
-        RemoteCommand::UnsubscribeStream { stream_id } => {
+        RemoteCommand::UnsubscribeStream {
+            stream_id,
+            subscription_id,
+        } => {
             if let Some(hub) = hub {
-                hub.unsubscribe(source_device_id, stream_id);
+                hub.unsubscribe_scoped(source_device_id, stream_id, subscription_id.as_deref());
             }
             Some(RemoteResponse::StreamUnsubscribed {
                 stream_id: stream_id.clone(),
@@ -1289,5 +1543,54 @@ pub fn notify_session_catalog_event(event: &openbitfun_events::AgenticEvent) {
             | AgenticEvent::DialogTurnCancelled { .. }
     ) {
         crate::service::session::SessionMetadataStore::notify_catalog_changed();
+    }
+}
+
+#[cfg(test)]
+mod listener_lifecycle_tests {
+    use super::BotHandle;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    struct Released(Arc<AtomicBool>);
+    impl Drop for Released {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_listener_release_before_restart() {
+        let released = Arc::new(AtomicBool::new(false));
+        let guard = Released(released.clone());
+        let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        let handle = BotHandle {
+            stop_tx,
+            task: Some(task),
+        };
+        assert!(handle.is_running());
+        handle.stop().await;
+        assert!(released.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn completed_listener_is_reported_stopped() {
+        let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async {});
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let handle = BotHandle {
+            stop_tx,
+            task: Some(task),
+        };
+        assert!(!handle.is_running());
+        handle.stop().await;
     }
 }

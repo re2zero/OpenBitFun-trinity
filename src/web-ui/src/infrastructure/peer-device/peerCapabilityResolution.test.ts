@@ -2,9 +2,14 @@ import { describe, expect, it } from 'vitest';
 
 import {
   canCopySessionsOnSurface,
+  canForkSessionsOnSurface,
+  canInterruptRecoverablyOnSurface,
+  canUseSshNoneAuthOnSurface,
+  canViewPullRequestsOnSurface,
   canQueryToolCatalogOnSurface,
   canSubmitUserQuestionsOnSurface,
   canQuerySubscriptionQuotaOnSurface,
+  usesTerminalCursorReplay,
 } from './peerCapabilityResolution';
 import type { PeerHostCapabilities } from './PeerConnectionManager';
 
@@ -23,12 +28,39 @@ function caps(overrides: Partial<PeerHostCapabilities>): PeerHostCapabilities {
   };
 }
 
+describe('canViewPullRequestsOnSurface', () => {
+  it('keeps local and legacy Desktop PR viewers available', () => {
+    expect(canViewPullRequestsOnSurface(false, null)).toBe(true);
+    expect(canViewPullRequestsOnSurface(true, caps({ hostKind: 'desktop' }))).toBe(true);
+  });
+
+  it('uses the external URL for CLI, unknown and unprobed peers', () => {
+    expect(canViewPullRequestsOnSurface(true, null)).toBe(false);
+    expect(canViewPullRequestsOnSurface(true, caps({ hostKind: null }))).toBe(false);
+    expect(canViewPullRequestsOnSurface(true, caps({ hostKind: 'cli' }))).toBe(false);
+  });
+
+  it('prefers negotiated support over host kind', () => {
+    expect(canViewPullRequestsOnSurface(true, caps({ hostKind: 'cli', reviewPlatformV1: true }))).toBe(true);
+    expect(canViewPullRequestsOnSurface(true, caps({ hostKind: 'desktop', reviewPlatformV1: false }))).toBe(false);
+  });
+});
+
 it('requires explicit host allowance-query capability and never falls back to controller credentials', () => {
   expect(canQuerySubscriptionQuotaOnSurface(false, null)).toBe(true);
   expect(canQuerySubscriptionQuotaOnSurface(true, null)).toBe(false);
   expect(canQuerySubscriptionQuotaOnSurface(true, caps({ hostKind: 'desktop' }))).toBe(false);
   expect(canQuerySubscriptionQuotaOnSurface(true, caps({ hostKind: 'cli' }))).toBe(false);
   expect(canQuerySubscriptionQuotaOnSurface(true, caps({ subscriptionQuotaV1: true }))).toBe(true);
+});
+
+describe('canUseSshNoneAuthOnSurface', () => {
+  it('requires the negotiated capability on a peer surface', () => {
+    expect(canUseSshNoneAuthOnSurface(false, null)).toBe(true);
+    expect(canUseSshNoneAuthOnSurface(true, null)).toBe(false);
+    expect(canUseSshNoneAuthOnSurface(true, { sshNoneAuthV1: false } as PeerHostCapabilities)).toBe(false);
+    expect(canUseSshNoneAuthOnSurface(true, { sshNoneAuthV1: true } as PeerHostCapabilities)).toBe(true);
+  });
 });
 
 describe('canCopySessionsOnSurface', () => {
@@ -38,6 +70,26 @@ describe('canCopySessionsOnSurface', () => {
     expect(canCopySessionsOnSurface(true, caps({ hostKind: 'desktop' }))).toBe(false);
     expect(canCopySessionsOnSurface(true, caps({ hostKind: 'cli' }))).toBe(false);
     expect(canCopySessionsOnSurface(true, caps({ wholeSessionCopyV1: true }))).toBe(true);
+  });
+});
+
+describe('canForkSessionsOnSurface', () => {
+  it('trusts every Desktop host and only CLI hosts that advertise forking', () => {
+    expect(canForkSessionsOnSurface(false, null)).toBe(true);
+    expect(canForkSessionsOnSurface(true, null)).toBe(true);
+    expect(canForkSessionsOnSurface(true, caps({ hostKind: 'desktop' }))).toBe(true);
+    expect(canForkSessionsOnSurface(true, caps({ hostKind: 'cli' }))).toBe(false);
+    expect(canForkSessionsOnSurface(true, caps({ hostKind: 'cli', sessionForkV1: true }))).toBe(true);
+  });
+});
+
+describe('canInterruptRecoverablyOnSurface', () => {
+  it('keeps older hosts of both kinds on hard cancellation', () => {
+    expect(canInterruptRecoverablyOnSurface(false, null)).toBe(true);
+    expect(canInterruptRecoverablyOnSurface(true, null)).toBe(false);
+    expect(canInterruptRecoverablyOnSurface(true, caps({ hostKind: 'desktop' }))).toBe(false);
+    expect(canInterruptRecoverablyOnSurface(true, caps({ hostKind: 'cli' }))).toBe(false);
+    expect(canInterruptRecoverablyOnSurface(true, caps({ recoverableInterruptionV1: true }))).toBe(true);
   });
 });
 
@@ -110,4 +162,22 @@ it('requires advertised Grok quota support from a peer', () => {
   expect(canQueryGrokQuotaOnSurface(true, null)).toBe(false);
   expect(canQueryGrokQuotaOnSurface(true, { subscriptionQuotaV1: true } as PeerHostCapabilities)).toBe(false);
   expect(canQueryGrokQuotaOnSurface(true, { grokQuotaV1: true } as PeerHostCapabilities)).toBe(true);
+});
+
+describe('usesTerminalCursorReplay', () => {
+  const capabilities = (fields: Record<string, unknown>) => fields as unknown as PeerHostCapabilities;
+
+  it('follows the typed capability', () => {
+    expect(usesTerminalCursorReplay(capabilities({ terminalCursorReplayV1: true, hostKind: 'cli' }))).toBe(true);
+  });
+
+  it('resolves an older host through its kind', () => {
+    expect(usesTerminalCursorReplay(capabilities({ terminalCursorReplayV1: false, hostKind: 'cli' }))).toBe(true);
+    expect(usesTerminalCursorReplay(capabilities({ terminalCursorReplayV1: false, hostKind: 'desktop' }))).toBe(false);
+  });
+
+  it('stays on terminal_event while the host is unknown or local', () => {
+    expect(usesTerminalCursorReplay(capabilities({ hostKind: null }))).toBe(false);
+    expect(usesTerminalCursorReplay(undefined)).toBe(false);
+  });
 });

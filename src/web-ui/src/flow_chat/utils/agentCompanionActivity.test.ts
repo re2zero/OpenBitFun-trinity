@@ -1,9 +1,19 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flowChatStore } from '../store/FlowChatStore';
 import { stateMachineManager } from '../state-machine/SessionStateMachineManager';
 import { ProcessingPhase, SessionExecutionEvent, SessionExecutionState } from '../state-machine/types';
 import type { DialogTurn, Session } from '../types/flow-chat';
 import { buildAgentCompanionActivity } from './agentCompanionActivity';
+
+const background = vi.hoisted(() => ({ rows: [] as unknown[] }));
+vi.mock('../services/crossDeviceSessions', () => ({
+  listBackgroundDeviceSessions: () => background.rows,
+  subscribeCrossDeviceSessions: () => () => undefined,
+}));
+vi.mock('@/infrastructure/account/deviceDirectory', () => ({
+  resolveDeviceName: (id: string) => (id === 'peer-a' ? 'Studio Mac' : id),
+  useDeviceDirectory: { getState: () => ({ localId: null }) },
+}));
 
 function hasLoneSurrogate(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
@@ -238,6 +248,42 @@ describe('buildAgentCompanionActivity', () => {
     expect(activity.tasks[0].latestOutput?.endsWith('...')).toBe(false);
   });
 
+  it('cleans only a bounded tail of a long reply with the same visible result', async () => {
+    // Oracle: the whole-text cleanup the companion applied before windowing.
+    const wholeText = (markdown: string) => markdown
+      .replace(/```[\s\S]*?```/g, match => match.replace(/```[^\n]*\n?|```/g, ' '))
+      .replace(/`([^`]*)`/g, '$1')
+      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+      .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+      .replace(/^\s{0,3}>\s?/gm, '')
+      .replace(/^\s*[-*+]\s+/gm, '')
+      .replace(/^\s*\d+\.\s+/gm, '')
+      .replace(/[*_~]{1,3}/g, '')
+      .replace(/<[^>]+>/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(-512);
+    const block = (index: number) => `## Part ${index}\n\nSome **bold** and \`code\` with a [link](https://example.com/${index}).\n\n- item _${index}_\n> quoted\n\n`;
+    const longFence = '```ts\n' + 'const value = `x` * 2; // **not bold**\n'.repeat(200) + '```\n';
+    const documents = [
+      Array.from({ length: 300 }, (_, index) => block(index)).join(''),
+      // The window starts inside a fence that opened long before it.
+      Array.from({ length: 40 }, (_, index) => block(index)).join('') + longFence + 'Closing words.',
+      Array.from({ length: 40 }, (_, index) => block(index)).join('') + '```ts\n' + 'still streaming code\n'.repeat(400),
+      // Mostly link targets: the window cleans below the visible budget.
+      Array.from({ length: 400 }, (_, index) => `[x](https://example.com/${'p'.repeat(60)}/${index}) `).join(''),
+    ];
+    await putStateMachineInStreaming();
+    for (const content of documents) {
+      flowChatStore.setState(() => ({
+        sessions: new Map([['session-1', createStreamingSessionWithText(content)]]),
+        activeSessionId: 'session-1',
+      }));
+      expect(buildAgentCompanionActivity().tasks[0].latestOutput).toBe(wholeText(content));
+    }
+  });
+
   it('keeps truncated latest output well-formed for desktop pet events', async () => {
     const content = '\uD83D\uDE00' + 'a'.repeat(511);
     flowChatStore.setState(() => ({
@@ -383,5 +429,34 @@ describe('buildAgentCompanionActivity', () => {
 
     expect(activity.tasks).toHaveLength(1);
     expect(activity.tasks[0].state).not.toBe('attention');
+  });
+
+  it('adds other devices sessions that need attention, run, or finished unread', () => {
+    const row = (sessionId: string, activity: Record<string, unknown> | undefined) => ({
+      surfaceId: 'peer-a',
+      workspaceId: 'ws-1',
+      session: { sessionId, sessionName: `Remote ${sessionId}`, turnCount: 1, createdAt: 1, lastActiveAt: 2 },
+      activity: activity && { sessionId, execution: 'idle', pendingApprovals: 0, pendingQuestions: 0, ...activity },
+    });
+    background.rows = [
+      row('r-approval', { execution: 'running', pendingApprovals: 1 }),
+      row('r-running', { execution: 'running' }),
+      row('r-done', { unreadCompletion: 'completed' }),
+      row('r-idle', {}),
+      row('r-unknown', undefined),
+    ];
+    try {
+      const activity = buildAgentCompanionActivity();
+      expect(activity.tasks.map(task => [task.sessionId, task.state])).toEqual([
+        ['r-approval', 'attention'],
+        ['r-running', 'running'],
+        ['r-done', 'completed'],
+      ]);
+      expect(activity.tasks.every(task => task.surfaceId === 'peer-a' && task.workspaceId === 'ws-1'
+        && task.deviceName === 'Studio Mac' && task.canReply === false)).toBe(true);
+      expect(activity.mood).toBe('waiting');
+    } finally {
+      background.rows = [];
+    }
   });
 });

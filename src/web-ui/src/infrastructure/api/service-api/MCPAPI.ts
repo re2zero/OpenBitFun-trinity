@@ -78,6 +78,7 @@ export interface MCPResource {
 
 export interface MCPResourceContent {
   uri: string;
+  text?: string;
   content?: string;
   blob?: string;
   mimeType?: string;
@@ -435,9 +436,13 @@ export class MCPAPI {
    */
   static async sendMCPAppMessage(request: {
     serverId: string;
+    signal?: AbortSignal;
     [key: string]: unknown;
   }): Promise<Record<string, unknown>> {
-    return api.invoke('send_mcp_app_message', { request });
+    const { signal, ...payload } = request;
+    return signal
+      ? api.invoke('send_mcp_app_message', { request: payload }, { signal })
+      : api.invoke('send_mcp_app_message', { request: payload });
   }
 
   static async submitMCPInteractionResponse(

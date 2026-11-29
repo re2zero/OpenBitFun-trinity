@@ -1,14 +1,31 @@
+import { supportsBtwModelDefaults } from '@/infrastructure/config/services/btwModelDefaults';
 import { modelSelectionsConfigPath } from '@/infrastructure/config/services/modelSelections';
 import '@/app/scenes/settings/pages/ai/ModelSettingsPage.scss';
 import { ModelDiscoveryPicker, type ModelDiscoveryOption } from './ModelDiscoveryPicker';
 import { ModelPoolsSection } from './ModelPoolsSection';
+import { MagpieSourceSection } from './MagpieSourceSection';
+import { isMagpieModel } from '@/infrastructure/config/services/magpieModels';
 import { ModelPoolCardActions } from './ModelPoolCardActions';
 import { ZcodeSubscriptionGroup } from './ZcodeSubscriptionGroup';
+import { SubscriptionProviderPicker } from './SubscriptionProviderPicker';
 import { OpenCodeModelQuota } from './OpenCodeModelQuota';
+import {
+  endpointPresetsForFormat,
+  findSelectedEndpointPreset,
+  previewRequestUrl,
+  remapBaseUrlForFormat,
+  resolveRequestUrl,
+} from './modelRequestUrl';
 import { SubscriptionQuotaPanel } from './SubscriptionQuotaPanel';
+import { SubscriptionAuthorizationExpiry } from './SubscriptionAuthorizationExpiry';
+import { SubscriptionCapsuleList } from './SubscriptionCapsuleList';
+import { SubscriptionProviderBrowser } from './SubscriptionProviderBrowser';
+import { ProductBrandIcon } from '@/shared/ui/ProductBrandIcon';
+import { getProductBrandIcon } from '@/shared/ui/productBrandIcons';
 import { SubscriptionAccountList, SubscriptionServiceGroup } from './SubscriptionServiceGroup';
-import { managedSubscriptionAccounts, modelsUsingSubscriptionAccount, groupSubscriptionServices, isRetiredSubscriptionProvider, isZcodeProvider, preferredZcodeProvider, subscriptionManagerAccounts } from './subscriptionServices';
+import { managedSubscriptionAccounts, modelsUsingSubscriptionAccount, groupSubscriptionServices, isRetiredSubscriptionProvider, isZcodeProvider, preferredZcodeProvider, subscriptionManagerAccounts, subscriptionAccountBadge, subscriptionAccountLabel, countSubscriptionServices, subscriptionLoginPlaceholder, subscriptionRemovalKeys, retainedSubscriptionAccountId } from './subscriptionServices';
 import { aiApi, systemAPI } from '@/infrastructure/api';
+import { agentAPI, type ModelRoutingStatus } from '@/infrastructure/api/service-api/AgentAPI';
 import type {
   SubscriptionAccount,
   SubscriptionAccountInstance,
@@ -28,10 +45,13 @@ import {
   ConfigRetryState,
 } from '@/infrastructure/config/components/common';
 import DefaultModelConfig from '@/infrastructure/config/components/DefaultModelConfig';
+import { ModelRouterSettings } from '@/infrastructure/config/components/ModelRouterSettings';
+import { ImageGenerationAcquisitionRow, ImageGenerationDefaultSlot, ImageGenerationDialogs, ImageGenerationModelCard } from '@/infrastructure/config/components/image-generation/ImageGenerationSection';
+import { useImageGenerationSettings } from '@/infrastructure/config/components/image-generation/useImageGenerationSettings';
+import { matchesImageModel } from '@/infrastructure/config/components/image-generation/imageModels';
 import ModelTagsField from '@/infrastructure/config/components/ModelTagsField';
 import {
   configsNeedingAutoTest,
-  providerConnectionChanged,
   stableJson,
 } from '@/infrastructure/config/components/modelConnectionTestPlan';
 import { ModelDiscoveryCoordinator } from '@/infrastructure/config/components/modelDiscoveryCoordinator';
@@ -74,8 +94,10 @@ import {
   getProviderGroupKey,
   getProviderInstanceId,
   getProviderTemplateId,
+  groupModelConfigsByProvider,
   PROVIDER_INSTANCE_METADATA_KEY,
   removeProviderModelConfigs,
+  type ProviderModelGroup,
 } from '@/infrastructure/config/services/modelConfigs';
 import { normalizeProviderBaseUrl } from '@/infrastructure/config/services/providerCatalog';
 import {
@@ -90,7 +112,6 @@ import {
   ReasoningCatalogProjection,
   ReasoningConfig,
 } from '@/infrastructure/config/types';
-import { supportsResponsesReasoning } from '@/infrastructure/config/utils/reasoning';
 import {
   canonicalReasoningConfig,
   cloneReasoningConfig,
@@ -98,7 +119,9 @@ import {
 } from '@/infrastructure/config/utils/reasoningPresets';
 import { i18nService, useI18n } from '@/infrastructure/i18n';
 import { getActiveSurfaceScope, onSurfaceActivated } from '@/infrastructure/peer-device/deviceSurface';
+import { ResponsesRequestSettingsFields } from '@/infrastructure/config/components/ResponsesRequestSettingsFields';
 import { usePeerDeviceModeOptional } from '@/infrastructure/peer-device/peerDeviceContextState';
+import { peerHostRefusalMessage } from '@/infrastructure/peer-device/peerHostRefusal';
 import { canEditAccountPoolsOnSurface, canEditChannelRoutingOnSurface, canQuerySubscriptionQuotaOnSurface, canQueryModelQuotaOnSurface, canQueryGrokQuotaOnSurface } from '@/infrastructure/peer-device/peerCapabilityResolution';
 import { isPeerDeviceModeActive } from '@/infrastructure/peer-device/peerModeFlag';
 import { isTauriRuntime } from '@/infrastructure/runtime';
@@ -107,7 +130,7 @@ import { useNotification } from '@/shared/notification-system';
 import type { ProviderRegion } from '@/shared/types';
 import { translateConnectionTestMessage } from '@/shared/utils/aiConnectionTestMessages';
 import { createLogger } from '@/shared/utils/logger';
-import {
+import { captureConfirmationAnchor,
   Button,
   Capsule,
   Card,
@@ -119,10 +142,10 @@ import {
   Dialog,
   DialogBody,
   DialogClose,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogHeaderActions,
+  DialogHeaderLeading,
   DialogHeading,
   DialogTitle,
   Disclosure,
@@ -142,11 +165,12 @@ import {
   Tooltip,
   type ComboboxOption,
 } from '@openbitfun/ui';
-import { AlertTriangle, EyeOff, FolderOpen, Loader, Wifi } from 'lucide-react';
+import { AlertTriangle, EyeOff, FolderOpen, Loader, Undo2, Wifi } from 'lucide-react';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 
 const log = createLogger('ModelSettings');
 const MODELS_DEV_DOWNLOAD_URL = 'https://models.dev/api.json';
+const NEW_MODEL_CONTEXT_WINDOW_TOKENS = 200_000;
 
 /** Rows the preset picker shows before the user searches or expands the list. */
 const COLLAPSED_PROVIDER_COUNT = 6;
@@ -179,12 +203,7 @@ interface SelectedModelDraft {
   };
 }
 
-interface ProviderGroup {
-  key: string;
-  providerName: string;
-  providerId?: string;
-  models: AIModelConfigType[];
-}
+type ProviderGroup = ProviderModelGroup<AIModelConfigType>;
 
 interface SubscriptionLoginPanelState {
   provider: SubscriptionProvider;
@@ -238,10 +257,6 @@ function subscriptionLoginCancelledError(): Error {
   return error;
 }
 
-function isResponsesProvider(provider?: string): boolean {
-  return supportsResponsesReasoning(provider);
-}
-
 function createModelDraft(
   modelName: string,
   baseConfig?: Partial<AIModelConfigType>,
@@ -257,7 +272,7 @@ function createModelDraft(
     modelName: trimmedModelName,
     manualRequestFormat: overrides?.manualRequestFormat ?? baseConfig?.provider,
     category: overrides?.category ?? baseConfig?.category ?? 'general_chat',
-    contextWindow: overrides?.contextWindow ?? baseConfig?.context_window ?? 300000,
+    contextWindow: overrides?.contextWindow ?? baseConfig?.context_window ?? NEW_MODEL_CONTEXT_WINDOW_TOKENS,
     maxTokens: overrides?.maxTokens ?? baseConfig?.max_tokens,
     reasoning,
     requestSettings: overrides?.requestSettings ?? getModelEditorRequestSettings(baseConfig),
@@ -344,59 +359,36 @@ function dedupeSelectedModelDraftsByModelName(drafts: SelectedModelDraft[]): Sel
   return out;
 }
 
-/**
- * Compute the stored request URL from a base URL and provider format.
- * For Gemini, stores the bare base without the /v1beta/models/... suffix;
- * the backend dynamically appends /v1beta/models/{model}:streamGenerateContent?alt=sse.
- */
-function resolveRequestUrl(baseUrl: string, provider: string, _modelName = ''): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, '');
-  if (trimmed.endsWith('#')) {
-    return trimmed.slice(0, -1).replace(/\/+$/, '');
-  }
-  if (provider === 'openai') {
-    return trimmed.endsWith('chat/completions') ? trimmed : `${trimmed}/chat/completions`;
-  }
-  if (isResponsesProvider(provider)) {
-    return trimmed.endsWith('responses') ? trimmed : `${trimmed}/responses`;
-  }
-  if (provider === 'anthropic') {
-    if (trimmed.endsWith('/messages')) return trimmed;
-    return trimmed.endsWith('/v1') ? `${trimmed}/messages` : `${trimmed}/v1/messages`;
-  }
-  if (provider === 'gemini') {
-    return geminiBaseUrl(trimmed);
-  }
-  return trimmed;
-}
-
-/** Strip /v1beta/models/... or /models/... suffix from a gemini URL to get the bare host+path root. */
-function geminiBaseUrl(url: string): string {
-  return url
-    .replace(/\/v1beta(?:\/models(?:\/[^/?#]*(?::(?:stream)?[Gg]enerateContent)?(?:\?[^]*)?)?)?$/, '')
-    .replace(/\/models(?:\/[^/?#]*(?::(?:stream)?[Gg]enerateContent)?(?:\?[^]*)?)?$/, '')
-    .replace(/\/+$/, '');
-}
-
-/**
- * Build a human-readable preview URL for display in the UI.
- * For Gemini, show the full streaming endpoint with a model placeholder when needed.
- */
-function previewRequestUrl(baseUrl: string, provider: string, modelName?: string): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, '');
-  if (provider === 'gemini' && !trimmed.endsWith('#')) {
-    const model = modelName?.trim();
-    return `${geminiBaseUrl(trimmed)}/v1beta/models/${model ? encodeURIComponent(model) : '{model}'}:streamGenerateContent?alt=sse`;
-  }
-  return resolveRequestUrl(baseUrl, provider);
-}
-
 function hasHttpUrlScheme(value: string): boolean {
   return /^https?:\/\//i.test(value.trim());
 }
 
 function normalizeComparableString(value: string | undefined): string {
   return (value || '').trim();
+}
+
+// Normalize effective defaults only for comparison; retain the saved shape.
+function comparableRequestSettings(config: Partial<AIModelConfigType>): ModelEditorRequestSettings {
+  return {
+    ...getModelEditorRequestSettings(config),
+    custom_headers: config.custom_headers || {},
+    custom_headers_mode: config.custom_headers_mode || 'merge',
+    custom_request_body: normalizeComparableString(config.custom_request_body),
+    custom_request_body_mode: config.custom_request_body_mode || 'merge',
+  };
+}
+
+// Only editable provider values belong in the baseline. Request URLs are derived,
+// and opening disclosures or reselecting a default must not create a draft.
+function providerEditorSnapshot(config: Partial<AIModelConfigType>): string {
+  return stableJson({
+    name: normalizeComparableString(config.name),
+    provider: config.provider || 'openai',
+    base_url: normalizeComparableString(config.base_url),
+    api_key: normalizeComparableString(config.api_key),
+    auth: config.auth || { type: 'api_key' },
+    ...comparableRequestSettings(config),
+  });
 }
 
 function modelDraftHasUnsavedChanges(
@@ -417,7 +409,7 @@ function modelDraftHasUnsavedChanges(
     draft.maxTokens !== persisted.max_tokens ||
     stableJson(normalizeChannelRouting(draft.channelRouting)) !== stableJson(normalizeChannelRouting(persisted.channel_routing)) ||
     stableJson(draft.reasoning) !== stableJson(canonicalReasoningConfig(persisted)) ||
-    stableJson(draft.requestSettings) !== stableJson(getModelEditorRequestSettings(persisted)) ||
+    stableJson(comparableRequestSettings(draft.requestSettings)) !== stableJson(comparableRequestSettings(persisted)) ||
     (draft.userTags !== undefined && stableJson(draft.userTags) !== stableJson(getModelUserTags(persisted)))
   );
 }
@@ -434,6 +426,7 @@ const ModelSettingsPage: React.FC = () => {
   const { t, i18n } = useI18n('settings/models');
   const { t: tDefault } = useI18n('settings/default-model');
   const { t: tComponents } = useI18n('components');
+  const { t: tMedia } = useI18n('settings/media');
   const subscriptionName = useCallback((account: SubscriptionAccount): string => {
     const labels: Record<SubscriptionProvider, string> = {
       codex: t('subscriptionAuth.products.codex'),
@@ -456,6 +449,28 @@ const ModelSettingsPage: React.FC = () => {
       ? `${subscriptionName(account)} · ${subscriptionRegionName(account.provider)}`
       : subscriptionName(account)
   ), [subscriptionName, subscriptionRegionName]);
+  // A slot's product name alone cannot distinguish a signed-in account from a
+  // signed-out slot that kept the same identity, so every surface that lists a
+  // slot next to a product also has to state its region, slot and state.
+  const subscriptionAccountStateText = useCallback((account: SubscriptionAccount, enabled: boolean) => {
+    switch (subscriptionAccountBadge(account, enabled)) {
+      case 'disabled': return t('subscriptionAuth.pool.disabled');
+      case 'vaultUnavailable': return t('subscriptionAuth.accountState.vaultUnavailable');
+      case 'reauthenticationRequired': return t('subscriptionAuth.accountState.reauthenticationRequired');
+      case 'notSignedIn': return t('subscriptionAuth.notSignedIn');
+      default: return undefined;
+    }
+  }, [t]);
+  const subscriptionAccountDescriptor = useCallback((
+    account: SubscriptionAccount,
+    accountId: string,
+    enabled: boolean,
+  ): string => subscriptionAccountLabel(account, accountId, {
+    region: subscriptionRegionName(account.provider),
+    identity: account.account?.trim() || t('subscriptionAuth.accountIdentityUnavailable'),
+    marker: t('subscriptionAuth.accountMarker', { marker: accountId.slice(-8) }),
+    state: subscriptionAccountStateText(account, enabled),
+  }), [subscriptionAccountStateText, subscriptionRegionName, t]);
 
   const peerDevice = usePeerDeviceModeOptional();
   const modelDiscoverySurface = peerDevice?.peerMode.active ? peerDevice.peerMode.deviceId : 'local';
@@ -468,14 +483,20 @@ const ModelSettingsPage: React.FC = () => {
   const initialIdle = timeoutSeed.get<number | null>('ai.stream_idle_timeout_secs', null);
   const initialTtft = timeoutSeed.get<number | null>('ai.stream_ttft_timeout_secs', null);
   const [aiModels, setAiModels] = useState<AIModelConfigType[]>(modelSeed.get<AIModelConfigType[] | null>('ai.models', null) ?? []);
+  const imageSettings = useImageGenerationSettings();
   const [poolDefaults, setPoolDefaults] = useState<DefaultModelsConfig>(modelSeed.get<DefaultModelsConfig | null>('ai.default_models', null) ?? {});
   const [poolQuery, setPoolQuery] = useState('');
-  const [poolCapability, setPoolCapability] = useState<ModelCapability | ''>('');
+  const [poolCapability, setPoolCapability] = useState<ModelCapability | 'image_generation' | ''>('');
   const [poolProvider, setPoolProvider] = useState('');
   const [showTagSyncNotice, setShowTagSyncNotice] = useState(false);
   const [showSubscriptionManager, setShowSubscriptionManager] = useState(false);
+  const [subscriptionDialogMode, setSubscriptionDialogMode] = useState<'import' | 'accounts'>('import');
   const [showProviderManager, setShowProviderManager] = useState(false);
+  const [routerSettingsScope, setRouterSettingsScope] = useState<ReturnType<typeof getActiveSurfaceScope> | null>(null);
+  const [routerAvailability, setRouterAvailability] = useState<{ surfaceKey: string; status: ModelRoutingStatus } | null>(null);
   const [subscriptionLoadError, setSubscriptionLoadError] = useState(false);
+  /** Set when the rendered peer host does not offer subscription accounts at all. */
+  const [subscriptionUnavailable, setSubscriptionUnavailable] = useState<string | null>(null);
   const [isConfigLoading, setIsConfigLoading] = useState(!modelSeed.loaded);
   const [configLoadError, setConfigLoadError] = useState(false);
   const [proxyLoadState, setProxyLoadState] = useState<'loading' | 'ready' | 'error'>(proxySeed.loaded ? 'ready' : 'loading');
@@ -489,6 +510,11 @@ const ModelSettingsPage: React.FC = () => {
   const [isEditing, setIsEditing] = useState(false);
   const [isEditorSaving, setIsEditorSaving] = useState(false);
   const [editingConfig, setEditingConfig] = useState<Partial<AIModelConfigType> | null>(null);
+  const newProviderInitialSnapshotRef = React.useRef<string | null>(null);
+  const initializeNewProvider = useCallback((config: Partial<AIModelConfigType>) => {
+    newProviderInitialSnapshotRef.current = providerEditorSnapshot(config);
+    setEditingConfig(config);
+  }, []);
   const [editingTargetKey, setEditingTargetKey] = useState<string | null>(null);
   const [draftCloseConfirmOpen, setDraftCloseConfirmOpen] = useState(false);
   const [draftConflictConfirmOpen, setDraftConflictConfirmOpen] = useState(false);
@@ -499,11 +525,29 @@ const ModelSettingsPage: React.FC = () => {
   const [expandedProviderGroupKeys, setExpandedProviderGroupKeys] = useState<Set<string>>(new Set());
   const notification = useNotification();
 
+  useEffect(() => {
+    if (!routerSettingsScope) return;
+    const close = () => setRouterSettingsScope(null);
+    if (!routerSettingsScope.isCurrent()) { close(); return; }
+    routerSettingsScope.signal.addEventListener('abort', close, { once: true });
+    return () => routerSettingsScope.signal.removeEventListener('abort', close);
+  }, [routerSettingsScope]);
+
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
 
   const [creationMode, setCreationMode] = useState<'selection' | 'form' | null>(null);
   const [providerQuery, setProviderQuery] = useState('');
   const [showAllProviders, setShowAllProviders] = useState(false);
+  const providerSelectionRef = React.useRef<HTMLDivElement | null>(null);
+  const returnProviderFocusIdRef = React.useRef<string | null>(null);
+  useEffect(() => {
+    if (creationMode !== 'selection' || !returnProviderFocusIdRef.current) return;
+    const providerId = returnProviderFocusIdRef.current;
+    const trigger = Array.from(providerSelectionRef.current?.querySelectorAll<HTMLButtonElement>('button[data-provider-id]') || [])
+      .find(button => button.dataset.providerId === providerId);
+    trigger?.focus();
+    returnProviderFocusIdRef.current = null;
+  }, [creationMode]);
 
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
   const [proxyConfig, setProxyConfig] = useState<ProxyConfig>(initialProxy);
@@ -599,6 +643,16 @@ const ModelSettingsPage: React.FC = () => {
     }
   }, [isEditing, managingSubscriptionProvider]);
   const accountSurface = React.useSyncExternalStore(onSurfaceActivated, getActiveSurfaceScope, getActiveSurfaceScope);
+  const routingSurfaceKey = accountSurface.key('model-routing-availability');
+  const routerAvailable = routerAvailability?.surfaceKey === routingSurfaceKey
+    && routerAvailability.status.apiVersion === 1 && routerAvailability.status.available === true;
+  useEffect(() => {
+    let active = true;
+    void agentAPI.getModelRoutingStatus().then(status => {
+      if (active && accountSurface.isCurrent()) setRouterAvailability({ surfaceKey: accountSurface.key('model-routing-availability'), status });
+    }).catch(() => { if (active && accountSurface.isCurrent()) setRouterAvailability(null); });
+    return () => { active = false; };
+  }, [accountSurface]);
   const [accountDataKey, setAccountDataKey] = useState<string | null>(null);
   const [storedSubscriptionAccounts, setSubscriptionAccounts] = useState<SubscriptionAccount[]>([]);
   const [storedAccountInstances, setAccountInstances] = useState<SubscriptionAccountInstance[]>([]);
@@ -623,6 +677,7 @@ const ModelSettingsPage: React.FC = () => {
     Boolean(peerDevice?.peerMode.active),
     peerDevice?.currentPeerCapabilities ?? null,
   );
+  const canEditResponses = !peerDevice?.peerMode.active || peerDevice.currentPeerCapabilities?.responsesWebsocketV1 === true;
   const canEditChannelRouting = canEditChannelRoutingOnSurface(
     Boolean(peerDevice?.peerMode.active),
     peerDevice?.currentPeerCapabilities ?? null,
@@ -635,11 +690,34 @@ const ModelSettingsPage: React.FC = () => {
   const [subscriptionLoginClock, setSubscriptionLoginClock] = useState(() => Date.now());
   const [subscriptionLoginAccountId, setSubscriptionLoginAccountId] = useState<string | null>(null);
   const [subscriptionLogoutRequest, setSubscriptionLogoutRequest] = useState<SubscriptionLogoutRequest | null>(null);
+  const [deleteAnchor, setDeleteAnchor] = useState<ReturnType<typeof captureConfirmationAnchor>>(undefined);
   const [deleteRequest, setDeleteRequest] = useState<DeleteRequest | null>(null);
   const modelDiscoveryRef = React.useRef(new ModelDiscoveryCoordinator());
   const editorSavingRef = React.useRef(false);
   const pendingEditorOpenRef = React.useRef<PendingEditorOpen | null>(null);
   const activeConnectionTestsRef = React.useRef<Record<string, ActiveConnectionTest>>({});
+  const connectionTestEpochRef = React.useRef(accountSurface.epoch);
+  useEffect(() => {
+    const invalidate = () => {
+      activeConnectionTestsRef.current = {};
+      setTestingConfigs({});
+      setTestResults({});
+    };
+    connectionTestEpochRef.current = accountSurface.epoch;
+    invalidate();
+    const unsubscribe = configManager.onConfigChange(path => {
+      if (!accountSurface.isCurrent()) return;
+      if (!path || path === 'ai' || [
+        'ai.model_routing', 'ai.proxy', 'ai.stream_idle_timeout_secs', 'ai.stream_ttft_timeout_secs',
+      ].some(owner => path === owner || path.startsWith(`${owner}.`))) invalidate();
+    });
+    accountSurface.signal.addEventListener('abort', invalidate);
+    return () => {
+      unsubscribe();
+      accountSurface.signal.removeEventListener('abort', invalidate);
+      activeConnectionTestsRef.current = {};
+    };
+  }, [accountSurface]);
 
   const requestFormatOptions = useMemo(
     () => [
@@ -854,6 +932,7 @@ const ModelSettingsPage: React.FC = () => {
     const isCurrent = () => scope.isCurrent() && requestId === subscriptionAccountsReadRef.current;
     setIsLoadingSubscriptions(true);
     setSubscriptionLoadError(false);
+    setSubscriptionUnavailable(null);
     try {
       const items = await aiApi.listSubscriptionAccounts();
       if (!isCurrent()) return;
@@ -879,12 +958,22 @@ const ModelSettingsPage: React.FC = () => {
       }
     } catch (e) {
       if (!isCurrent()) return;
+      // A host that does not offer subscription accounts is not a transient
+      // failure: say so instead of offering a retry that cannot succeed.
+      const unavailable = peerHostRefusalMessage(e, t);
+      if (unavailable) {
+        setSubscriptionAccounts([]);
+        setAccountInstances([]);
+        setSubscriptionUnavailable(unavailable);
+        log.debug('Subscription accounts are unavailable on this host', { error: String(e) });
+        return;
+      }
       setSubscriptionLoadError(true);
       log.warn('list_subscription_accounts failed', { error: String(e) });
     } finally {
       if (isCurrent()) setIsLoadingSubscriptions(false);
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     const refresh = () => { void refreshSubscriptionAccounts(); };
@@ -982,12 +1071,17 @@ const ModelSettingsPage: React.FC = () => {
     const persistedModels = editingConfig.id
       ? aiModels.filter(model => model.id === editingConfig.id)
       : aiModels.filter(model => editingProviderModelIds.has(model.id || ''));
-    if (persistedModels.length === 0) return true;
+    if (persistedModels.length === 0) {
+      // Missing persisted records remain dirty; only new editors have a baseline.
+      if (!editingTargetKey?.startsWith('new-provider:')) return true;
+      return selectedModelDrafts.length > 0
+        || providerEditorSnapshot(editingConfig) !== newProviderInitialSnapshotRef.current;
+    }
 
     const persisted = persistedModels[0];
     const comparableConfig = { ...persisted, ...editingConfig } as AIModelConfigType;
-    const providerFieldsChanged = providerConnectionChanged(persisted, comparableConfig)
-      || normalizeComparableString(editingConfig.name) !== normalizeComparableString(getProviderDisplayName(persisted));
+    const providerFieldsChanged = providerEditorSnapshot(comparableConfig)
+      !== providerEditorSnapshot({ ...persisted, name: getProviderDisplayName(persisted) });
     const draftFieldsChanged = selectedModelDrafts.some(draft => modelDraftHasUnsavedChanges(draft, aiModels));
     const persistedIds = new Set(persistedModels.map(model => model.id).filter(Boolean));
     const draftIds = new Set(selectedModelDrafts.map(draft => draft.configId).filter(Boolean));
@@ -995,7 +1089,7 @@ const ModelSettingsPage: React.FC = () => {
       || Array.from(persistedIds).some(id => !draftIds.has(id));
 
     return providerFieldsChanged || draftFieldsChanged || selectionChanged;
-  }, [aiModels, editingConfig, editingProviderModelIds, isAddingCustomModel, manualModelInput, selectedModelDrafts]);
+  }, [aiModels, editingConfig, editingProviderModelIds, editingTargetKey, isAddingCustomModel, manualModelInput, selectedModelDrafts]);
 
   const createDraftsFromConfigs = (configs: AIModelConfigType[]) => (
     configs.map(config => createModelDraft(config.model_name, config, {
@@ -1153,9 +1247,11 @@ const ModelSettingsPage: React.FC = () => {
     setShowModelValidation(false);
     const settings = draft.requestSettings;
     setShowAdvancedSettings(
-      !!settings.skip_ssl_verify
+      !!settings.responses || !!settings.responses_defaults
+      || !!settings.skip_ssl_verify
       || settings.custom_request_body_mode === 'trim'
       || !!settings.custom_request_body?.trim()
+      || settings.max_images_per_request !== undefined
       || Object.keys(settings.custom_headers || {}).length > 0,
     );
   };
@@ -1415,7 +1511,7 @@ const ModelSettingsPage: React.FC = () => {
       setShowApiKey(false);
       setSelectedProviderId(null);
       setEditingTargetKey(targetKey);
-      setEditingConfig({
+      initializeNewProvider({
         name: subscriptionConnectionName(account),
         provider: account.suggested_format,
         base_url: account.provider === 'opencode' ? 'https://opencode.ai/zen/v1' : account.suggested_base_url,
@@ -1425,7 +1521,7 @@ const ModelSettingsPage: React.FC = () => {
         api_key: '',
         model_name: '',
         enabled: true,
-        context_window: 300000,
+        context_window: NEW_MODEL_CONTEXT_WINDOW_TOKENS,
         category: 'multimodal',
         capabilities: getCapabilitiesByCategory('multimodal'),
         recommended_for: [],
@@ -1443,7 +1539,7 @@ const ModelSettingsPage: React.FC = () => {
       setCreationMode('form');
       setIsEditing(true);
     });
-  }, [requestEditorOpen, resetRemoteModelDiscovery, subscriptionConnectionName]);
+  }, [initializeNewProvider, requestEditorOpen, resetRemoteModelDiscovery, subscriptionConnectionName]);
 
   const loginCoordinatorRef = React.useRef(new SubscriptionLoginCoordinator());
   const subscriptionLoginMountedRef = React.useRef(true);
@@ -1624,6 +1720,7 @@ const ModelSettingsPage: React.FC = () => {
         });
         setManagingSubscriptionProvider(null);
       }
+      if (showSubscriptionManager && subscriptionDialogMode === 'import') setShowSubscriptionManager(false);
       notification.success(t('subscriptionAuth.loginSuccess'));
     } catch (e) {
       if (!scope.isCurrent()) return;
@@ -1702,6 +1799,10 @@ const ModelSettingsPage: React.FC = () => {
             error: String(e),
           });
           notification.error(t('subscriptionAuth.loginFailed', { error: String(e) }));
+          // A refused second copy of an already connected account is reported as
+          // a failure, so every failed attempt has to show what the host really
+          // holds instead of keeping a placeholder slot on screen.
+          await refreshSubscriptionAccounts();
         }
       }
     } finally {
@@ -1711,7 +1812,7 @@ const ModelSettingsPage: React.FC = () => {
         }
       }
     }
-  }, [notification, pollSubscriptionLogin, refreshSubscriptionAccounts, t]);
+  }, [notification, pollSubscriptionLogin, refreshSubscriptionAccounts, showSubscriptionManager, subscriptionDialogMode, t]);
 
   const handleCancelSubscriptionLogin = useCallback(async (provider: SubscriptionProvider) => {
     const operation = loginCoordinatorRef.current.requestCancel(provider);
@@ -1765,6 +1866,10 @@ const ModelSettingsPage: React.FC = () => {
     const request = subscriptionLogoutRequest;
     if (!request) return;
     const scope = getActiveSurfaceScope();
+    // A slot without a credential is not signed out again: the host forgets it,
+    // which is how a leftover row from an earlier sign-out gets cleared.
+    const forgetting = !request.account.connected;
+    const removal = subscriptionRemovalKeys(forgetting);
     try {
       const result = request.accountId === request.account.provider
         ? await aiApi.logoutSubscriptionAccount(request.account.provider)
@@ -1796,12 +1901,17 @@ const ModelSettingsPage: React.FC = () => {
         });
         notification.warning(t('subscriptionAuth.logoutCleanupPending'));
       } else {
-        notification.success(t('subscriptionAuth.logoutSuccess'));
+        notification.success(t(removal.success));
       }
     } catch (e) {
       if (scope.isCurrent()) notification.error(t('subscriptionAuth.logoutFailed', { error: String(e) }));
     }
   }, [notification, refreshSubscriptionAccounts, subscriptionLogoutRequest, t]);
+
+  // The removal dialog has to describe what the confirming click will do.
+  const subscriptionRemovalCopy = subscriptionRemovalKeys(
+    !!subscriptionLogoutRequest && !subscriptionLogoutRequest.account.connected,
+  );
 
   const handleSubscriptionRefresh = useCallback(async (provider: SubscriptionProvider, accountId: string = provider) => {
     const scope = getActiveSurfaceScope();
@@ -1841,19 +1951,21 @@ const ModelSettingsPage: React.FC = () => {
     // Dynamically get translated name
     const providerName = t(`providers.${template.id}.name`);
 
-    setEditingConfig({
+    initializeNewProvider({
       name: providerName,
       base_url: template.baseUrl,
       request_url: '',
-      api_key: '',
+      // Magpie accepts an app identity as the key on loopback. A remote
+      // gateway requires the user's gateway key in its place.
+      api_key: providerId === 'magpie' ? 'magpie-openbitfun' : '',
       model_name: '',
       provider: template.format,
       enabled: true,
-      context_window: 300000,
+      context_window: NEW_MODEL_CONTEXT_WINDOW_TOKENS,
       category: 'multimodal',
       capabilities: getCapabilitiesByCategory('multimodal'),
       recommended_for: [],
-      metadata: {},
+      metadata: providerId === 'magpie' ? { model_source: 'magpie' } : {},
       inline_think_in_text: true,
     });
     // Provider templates supply available choices, never an implicit selection.
@@ -1871,15 +1983,15 @@ const ModelSettingsPage: React.FC = () => {
     setShowApiKey(false);
     setSelectedProviderId(null);
     setEditingTargetKey('new-provider:custom');
-    setEditingConfig({
+    initializeNewProvider({
       name: '',
-      base_url: 'https://open.bigmodel.cn/api/paas/v4',
-      request_url: resolveRequestUrl('https://open.bigmodel.cn/api/paas/v4', 'openai'),
+      base_url: '',
+      request_url: '',
       api_key: '',
       model_name: '',
       provider: 'openai',
       enabled: true,
-      context_window: 300000,
+      context_window: NEW_MODEL_CONTEXT_WINDOW_TOKENS,
       category: 'multimodal',
       capabilities: getCapabilitiesByCategory('multimodal'),
       recommended_for: [],
@@ -1922,7 +2034,7 @@ const ModelSettingsPage: React.FC = () => {
         model_name: '',
         provider: config.provider,
         enabled: true,
-        context_window: config.context_window || 300000,
+        context_window: config.context_window || NEW_MODEL_CONTEXT_WINDOW_TOKENS,
         max_tokens: config.max_tokens,
         category: config.category || 'general_chat',
         capabilities: config.capabilities || getCapabilitiesByCategory(config.category || 'general_chat'),
@@ -1934,6 +2046,7 @@ const ModelSettingsPage: React.FC = () => {
         skip_ssl_verify: config.skip_ssl_verify ?? false,
         custom_request_body: config.custom_request_body,
         custom_request_body_mode: config.custom_request_body_mode,
+        responses_defaults: config.responses_defaults,
         auth: config.auth || { type: 'api_key' },
       });
       if (subscriptionProviderOf(config.auth)) void refreshSubscriptionAccounts();
@@ -1942,6 +2055,7 @@ const ModelSettingsPage: React.FC = () => {
         !!config.skip_ssl_verify ||
         config.custom_request_body_mode === 'trim' ||
         (!!config.custom_request_body && config.custom_request_body.trim() !== '') ||
+        configuredProviderModels.some(model => model.max_images_per_request !== undefined) ||
         (!!config.custom_headers && Object.keys(config.custom_headers).length > 0)
       );
       setCreationMode('form');
@@ -1974,7 +2088,8 @@ const ModelSettingsPage: React.FC = () => {
         hasCustomHeaders ||
         hasCustomBody ||
         config.custom_request_body_mode === 'trim' ||
-        !!config.skip_ssl_verify
+        !!config.skip_ssl_verify ||
+        config.max_images_per_request !== undefined
       );
       setIsEditing(true);
     });
@@ -1984,7 +2099,8 @@ const ModelSettingsPage: React.FC = () => {
     const configId = config.id;
     if (!configId || !connectionTestSupported) return;
 
-    const signature = stableJson(config);
+    const scope = getActiveSurfaceScope();
+    const signature = stableJson([scope.key('model-connection-test'), config]);
     const activeTest = activeConnectionTestsRef.current[configId];
     if (activeTest?.signature === signature) return;
 
@@ -1995,7 +2111,7 @@ const ModelSettingsPage: React.FC = () => {
 
     try {
       const result = await aiApi.testAIConfigConnection(config);
-      if (activeConnectionTestsRef.current[configId]?.token !== token) return;
+      if (!scope.isCurrent() || activeConnectionTestsRef.current[configId]?.token !== token) return;
 
       const baseMessage = result.success ? t('messages.testSuccess') : t('messages.testFailed');
       let message = baseMessage + (result.response_time_ms ? ` (${result.response_time_ms}ms)` : '');
@@ -2015,7 +2131,7 @@ const ModelSettingsPage: React.FC = () => {
         [configId]: { success: result.success, message },
       }));
     } catch (error) {
-      if (activeConnectionTestsRef.current[configId]?.token !== token) return;
+      if (!scope.isCurrent() || activeConnectionTestsRef.current[configId]?.token !== token) return;
       const message = `${t('messages.testFailed')}\n${t('messages.errorDetails')}: ${error}`;
       setTestResults(previous => ({
         ...previous,
@@ -2023,7 +2139,7 @@ const ModelSettingsPage: React.FC = () => {
       }));
       log.warn('Model connection test failed', { configId, error });
     } finally {
-      if (activeConnectionTestsRef.current[configId]?.token === token) {
+      if (scope.isCurrent() && activeConnectionTestsRef.current[configId]?.token === token) {
         delete activeConnectionTestsRef.current[configId];
         setTestingConfigs(previous => ({ ...previous, [configId]: false }));
       }
@@ -2175,6 +2291,13 @@ const ModelSettingsPage: React.FC = () => {
           channel_routing: normalizeChannelRouting(draft.channelRouting),
         };
       });
+      if (!canEditResponses && configsToSave.some(config => {
+        const existing = aiModels.find(model => model.id === config.id);
+        return stableJson([config.responses, config.responses_defaults]) !== stableJson([existing?.responses, existing?.responses_defaults]);
+      })) {
+        notification.warning(t('advancedSettings.responses.unsupported'));
+        return false;
+      }
       let previousModelsBeforeSave: AIModelConfigType[] = [];
       const updatedModels = await configManager.updateConfig<AIModelConfigType[]>('ai.models', current => {
         previousModelsBeforeSave = current;
@@ -2271,20 +2394,23 @@ const ModelSettingsPage: React.FC = () => {
   };
 
   const inspectModelReferenceCount = async (modelIds: string[]): Promise<number> => {
-    const [defaultModels, taskModels, agentModelDefaults] = await Promise.all([
+    const [defaultModels, taskModels, agentModelDefaults, btwDefaults] = await Promise.all([
       configManager.getConfig<unknown>('ai.default_models'),
       configManager.getConfig<unknown>('ai.task_models'),
       configManager.getConfig<unknown>(modelSelectionsConfigPath()),
+      supportsBtwModelDefaults() ? configManager.getConfig<unknown>('ai.btw') : undefined,
     ]);
     const ids = new Set(modelIds);
-    return [defaultModels, taskModels, agentModelDefaults]
+    return [defaultModels, taskModels, agentModelDefaults, btwDefaults]
       .reduce<number>((count, value) => count + countModelConfigReferences(value, ids), 0);
   };
 
-  const requestDelete = async (config: AIModelConfigType) => {
+  const requestDelete = async (config: AIModelConfigType, trigger?: HTMLElement) => {
+    const anchor = captureConfirmationAnchor(trigger);
     if (!config.id) return;
     try {
       const referenceCount = await inspectModelReferenceCount([config.id]);
+      setDeleteAnchor(anchor);
       setDeleteRequest({ kind: 'model', config, modelIds: [config.id], referenceCount });
     } catch (error) {
       log.error('Failed to inspect model references before deletion', { configId: config.id, error });
@@ -2494,13 +2620,25 @@ const ModelSettingsPage: React.FC = () => {
     setIsEditing(false);
   };
 
+  const discardEditingDraftAndClose = () => {
+    const returnToProviderSelection = editingTargetKey?.startsWith('new-provider:')
+      && !editingTargetKey.startsWith('new-provider:subscription:');
+    closeEditingModal();
+    if (returnToProviderSelection) {
+      returnProviderFocusIdRef.current = selectedProviderId || 'custom';
+      setCreationMode('selection');
+      setProviderQuery(providerQuery);
+      setShowAllProviders(showAllProviders);
+    }
+  };
+
   const requestCloseEditingModal = () => {
     if (editorSavingRef.current) return;
     if (editingModalHasUnsavedChanges) {
       setDraftCloseConfirmOpen(true);
       return;
     }
-    closeEditingModal();
+    discardEditingDraftAndClose();
   };
 
   const continueEditingCurrentDraft = () => {
@@ -2569,23 +2707,7 @@ const ModelSettingsPage: React.FC = () => {
     && editingModalHasUnsavedChanges;
 
   const providerGroups = useMemo<ProviderGroup[]>(() => {
-    const grouped = aiModels.reduce<Map<string, ProviderGroup>>((map, model) => {
-      const groupKey = getProviderGroupKey(model);
-      const providerName = getProviderDisplayName(model);
-      const existingGroup = map.get(groupKey);
-      if (existingGroup) {
-        existingGroup.models.push(model);
-        return map;
-      }
-
-      map.set(groupKey, {
-        key: groupKey,
-        providerName,
-        providerId: getProviderTemplateId(model),
-        models: [model],
-      });
-      return map;
-    }, new Map());
+    const grouped = groupModelConfigsByProvider(aiModels);
 
     return Array.from(grouped.values()).sort((a, b) => {
       const indexA = a.providerId ? providerOrder.indexOf(a.providerId) : -1;
@@ -2599,8 +2721,22 @@ const ModelSettingsPage: React.FC = () => {
     });
   }, [aiModels, providerOrder]);
 
-  const apiProviderGroups = providerGroups.filter(group => !subscriptionProviderOf(group.models[0].auth));
-  const subscriptionProviderGroups = providerGroups.filter(group => !!subscriptionProviderOf(group.models[0].auth));
+  const apiProviderGroups = providerGroups.filter(group => !subscriptionProviderOf(group.models[0].auth) && !isMagpieModel(group.models[0]));
+  const subscriptionProviderGroups = providerGroups
+    .filter(group => !!subscriptionProviderOf(group.models[0].auth))
+    .map(group => {
+      const accountLabels = availableSubscriptionAccounts
+        .filter(({ account, accountId }) => modelsUsingSubscriptionAccount(group.models, account.provider, accountId).length > 0)
+        .map(({ account, accountId, enabled }) => subscriptionAccountDescriptor(account, accountId, enabled));
+      return { ...group, label: [group.providerName, ...accountLabels].join(' · ') };
+    });
+  // One ZCode account must not read as two imported services just because both
+  // of its regions, or two of its slots, own models.
+  const subscriptionServiceCount = countSubscriptionServices(subscriptionProviderGroups.flatMap(group => (
+    group.models
+      .map(model => subscriptionProviderOf(model.auth))
+      .filter((provider): provider is SubscriptionProvider => provider !== undefined)
+  )));
   const editingProviderGroup = providerGroups.find(group => editingTargetKey === `provider:${group.key}`);
   const unconfiguredSubscriptionAccounts = availableSubscriptionAccounts.filter(({ account, accountId }) => (
     !modelsUsingSubscriptionAccount(aiModels, account.provider, accountId).length
@@ -2623,6 +2759,7 @@ const ModelSettingsPage: React.FC = () => {
   const poolRoles = useMemo(() => [
     { modelId: poolDefaults.primary, label: tDefault('core.primary.label') },
     { modelId: poolDefaults.fast, label: tDefault('core.fast.label') },
+    { modelId: poolDefaults.economy, label: tDefault('core.economy.label') },
     { modelId: poolDefaults.image_understanding, label: tDefault('optional.capabilities.image_understanding.label') },
     { modelId: poolDefaults.speech_recognition, label: tDefault('optional.capabilities.speech_recognition.label') },
   ], [poolDefaults, tDefault]);
@@ -2651,9 +2788,10 @@ const ModelSettingsPage: React.FC = () => {
         : undefined;
       providers.set(getPoolProviderKey(model), label || getProviderDisplayName(model));
     });
+    imageSettings.media.image_services.forEach(service => providers.set(`image:${service.dialect}`, tMedia(`dialect.${service.dialect === 'chatgpt_codex' ? 'chatgptCodex' : service.dialect === 'dashscope_native' ? 'dashscopeNative' : 'openaiImages'}.name`)));
     return [...providers].map(([value, label]) => ({ value, label }))
       .sort((a, b) => a.label.localeCompare(b.label));
-  }, [aiModels, importedSubscriptions]);
+  }, [aiModels, importedSubscriptions, imageSettings.media.image_services, tMedia]);
   const subscriptionModelCount = aiModels.filter(model => !!subscriptionProviderOf(model.auth)).length;
   const visiblePoolModels = useMemo(() => {
     const query = poolQuery.trim().toLowerCase();
@@ -2661,6 +2799,7 @@ const ModelSettingsPage: React.FC = () => {
       model.id === poolDefaults.primary ? 0 : model.id === poolDefaults.fast ? 1 : 2
     );
     return aiModels.filter(model => {
+      if (poolCapability === 'image_generation') return false;
       if (poolCapability && !getEffectiveModelCapabilities(model).includes(poolCapability)) return false;
       if (poolProvider && getPoolProviderKey(model) !== poolProvider) return false;
       const labels = poolRoles.filter(role => role.modelId && role.modelId === model.id).map(role => role.label);
@@ -2668,17 +2807,32 @@ const ModelSettingsPage: React.FC = () => {
         .join(' ').toLowerCase().includes(query);
     }).sort((a, b) => priority(a) - priority(b));
   }, [aiModels, poolQuery, poolCapability, poolProvider, poolRoles, poolDefaults]);
+  const visibleImageModels = imageSettings.media.image_services.filter(service => matchesImageModel(service, poolQuery, poolCapability, poolProvider));
 
   if (creationMode === 'selection') {
     return (
       <ConfigPageLayout className="openbitfun-model-settings" data-openbitfun-component="model-settings" data-openbitfun-part="root" data-openbitfun-view="selection">
         <ConfigPageHeader
+          className="openbitfun-model-settings__selection-header"
           title={t('providerSelection.title')}
-          subtitle={t('providerSelection.subtitle')}
+          extra={(
+            <div className="openbitfun-model-settings__selection-actions" data-openbitfun-component="model-settings" data-openbitfun-part="selectionActions">
+              <Tooltip content={t('actions.back')} trigger="hover-focus">
+                <IconButton
+                  variant="quiet"
+                  size="sm"
+                  aria-label={t('actions.back')}
+                  data-testid="settings-model-provider-back-btn"
+                  icon={<Icon glyph={Undo2} size="sm" />}
+                  onClick={() => setCreationMode(null)}
+                />
+              </Tooltip>
+            </div>
+          )}
         />
 
         <ConfigPageContent className="openbitfun-model-settings__content openbitfun-model-settings__content--selection">
-          <div className="openbitfun-model-settings__provider-selection" data-openbitfun-component="model-settings" data-openbitfun-part="providerSelection">
+          <div ref={providerSelectionRef} className="openbitfun-model-settings__provider-selection" data-openbitfun-component="model-settings" data-openbitfun-part="providerSelection">
 
             <button
               type="button"
@@ -2785,12 +2939,6 @@ const ModelSettingsPage: React.FC = () => {
                 </button>
               )}
             </div>
-
-            <div className="openbitfun-model-settings__selection-actions" data-openbitfun-component="model-settings" data-openbitfun-part="selectionActions">
-              <Button variant="fill" size="sm" onClick={() => setCreationMode(null)}>
-                {t('actions.cancel')}
-              </Button>
-            </div>
           </div>
         </ConfigPageContent>
       </ConfigPageLayout>
@@ -2800,6 +2948,18 @@ const ModelSettingsPage: React.FC = () => {
   const renderEditingForm = () => {
     if (!isEditing || !editingConfig) return null;
     const isFromTemplate = !editingConfig.id && !!currentTemplate;
+    // Presets are filtered by the request format so the picker only chooses a
+    // host/plan; the format select stays the single owner of the API format.
+    const endpointPresetOptions = isFromTemplate
+      ? endpointPresetsForFormat(currentTemplate?.baseUrlOptions, editingConfig.provider || 'openai')
+      : [];
+    const selectedEndpointPreset = findSelectedEndpointPreset(
+      endpointPresetOptions,
+      editingConfig.base_url || '',
+      editingConfig.provider || 'openai',
+    );
+    const showEndpointPresetPicker = endpointPresetOptions.length > 1
+      || (endpointPresetOptions.length === 1 && !selectedEndpointPreset);
     const zenOAuth = isOpenCodeZenOAuth(editingConfig);
     const routeConfig = editingConfig;
     const automaticOpenCodeRouting = zenOAuth || isOpenCodeApiKeyConfig(routeConfig);
@@ -3072,13 +3232,15 @@ const ModelSettingsPage: React.FC = () => {
         ? aiModels.filter(model => model.channel_routing?.fallback_model_ids.includes(savedModelId))
         : [];
       if (backupFor.length > 0 && fallbackIds.length === 0) {
-        return renderModelField(
-          t('channelRouting.label'),
-          <span className="openbitfun-model-settings__connection-value">
-            {t('channelRouting.isBackupOf', {
+        return (
+          <ConfigPageRow
+            label={t('channelRouting.label')}
+            description={t('channelRouting.isBackupOf', {
               names: backupFor.map(model => `${getProviderDisplayName(model)} · ${model.model_name}`).join(', '),
             })}
-          </span>,
+          >
+            {null}
+          </ConfigPageRow>
         );
       }
       const modelLabel = (id: string) => {
@@ -3105,67 +3267,109 @@ const ModelSettingsPage: React.FC = () => {
       return (
         <>
           <ConfigPageRow
+            className="openbitfun-model-settings__channel-route-row"
+            data-has-fallbacks={fallbackIds.length > 0 ? 'true' : undefined}
             label={t('channelRouting.label')}
             description={t('channelRouting.hint')}
-            align="start"
+            align="center"
           >
             <div className="openbitfun-model-settings__channel-route" data-testid="settings-model-channel-route">
+              <div className="openbitfun-model-settings__channel-route-picker">
+                {candidates.length > 0 || fallbackIds.length > 0 ? (
+                  <Select
+                    aria-label={t('channelRouting.add')}
+                    placeholder={t('channelRouting.add')}
+                    leading={<Icon name="plus" size="sm" />}
+                    popupWidth="content"
+                    disabled={isEditorSaving || candidates.length === 0}
+                    value=""
+                    onValueChange={value => {
+                      const id = String(value);
+                      if (id) updateRouting({ fallback_model_ids: [...fallbackIds, id] });
+                    }}
+                    options={candidates.map(model => ({
+                      value: model.id as string,
+                      label: `${getProviderDisplayName(model)} · ${model.model_name}`,
+                    }))}
+                    size="sm"
+                  />
+                ) : (
+                  <span className="openbitfun-model-settings__channel-route-empty">
+                    {t('channelRouting.noCandidates')}
+                  </span>
+                )}
+              </div>
               {fallbackIds.length > 0 && (
-                <FieldGroup>
-                  {fallbackIds.map((id, index) => (
-                    <div key={id} className="openbitfun-model-settings__account-pool-item">
-                      <span className="openbitfun-model-settings__channel-route-index">{index + 1}.</span>
-                      <OverflowText className="openbitfun-model-settings__subscription-account-name">
-                        {modelLabel(id)}
-                      </OverflowText>
-                      <ToolbarGroup>
-                        <IconButton
-                          size="xs"
-                          variant="quiet"
-                          aria-label={t('subscriptionAuth.pool.moveUp')}
-                          icon={<Icon name="arrow-up" size="sm" />}
-                          disabled={index === 0}
-                          onClick={() => updateRouting({ fallback_model_ids: moveItem(fallbackIds, index, -1) })}
-                        />
-                        <IconButton
-                          size="xs"
-                          variant="quiet"
-                          aria-label={t('subscriptionAuth.pool.moveDown')}
-                          icon={<Icon name="arrow-down" size="sm" />}
-                          disabled={index === fallbackIds.length - 1}
-                          onClick={() => updateRouting({ fallback_model_ids: moveItem(fallbackIds, index, 1) })}
-                        />
-                        <IconButton
-                          size="xs"
-                          variant="quiet"
-                          aria-label={t('channelRouting.remove')}
-                          icon={<Icon name="delete" size="sm" />}
-                          onClick={() => updateRouting({ fallback_model_ids: fallbackIds.filter(item => item !== id) })}
-                        />
-                      </ToolbarGroup>
-                    </div>
-                  ))}
-                </FieldGroup>
-              )}
-              {candidates.length > 0 ? (
-                <Select
-                  aria-label={t('channelRouting.add')}
-                  placeholder={t('channelRouting.add')}
-                  value=""
-                  onValueChange={value => {
-                    const id = String(value);
-                    if (id) updateRouting({ fallback_model_ids: [...fallbackIds, id] });
-                  }}
-                  options={candidates.map(model => ({
-                    value: model.id as string,
-                    label: `${getProviderDisplayName(model)} · ${model.model_name}`,
-                  }))}
-                  size="sm"
-                />
-              ) : (
-                <span className="openbitfun-model-settings__connection-value">
-                  {t('channelRouting.noCandidates')}
-                </span>
+                <ol className="openbitfun-model-settings__channel-route-list">
+                  {fallbackIds.map((id, index) => {
+                    const model = aiModels.find(item => item.id === id);
+                    const providerName = model ? getProviderDisplayName(model) : undefined;
+                    const fullLabel = model ? `${providerName} · ${model.model_name}` : id;
+                    return (
+                      <li key={id} className="openbitfun-model-settings__channel-route-item">
+                        <span className="openbitfun-model-settings__channel-route-index" aria-hidden="true">
+                          {i18nService.formatNumber(index + 1)}
+                        </span>
+                        <div className="openbitfun-model-settings__channel-route-summary">
+                          {model ? (
+                            <OverflowText
+                              behavior="marquee"
+                              title={fullLabel}
+                              className="openbitfun-model-settings__channel-route-name"
+                            >
+                              <span className="openbitfun-model-settings__channel-route-provider">{providerName}</span>
+                              <span className="openbitfun-model-settings__channel-route-separator" aria-hidden="true">·</span>
+                              <span className="openbitfun-model-settings__channel-route-model">{model.model_name}</span>
+                            </OverflowText>
+                          ) : (
+                            <>
+                              <OverflowText className="openbitfun-model-settings__channel-route-name is-missing">
+                                {id}
+                              </OverflowText>
+                              <StatusPill tone="warning">{t('channelRouting.missing')}</StatusPill>
+                            </>
+                          )}
+                        </div>
+                        <ToolbarGroup className="openbitfun-model-settings__channel-route-actions">
+                          {fallbackIds.length > 1 && (
+                            <>
+                              <Tooltip content={t('subscriptionAuth.pool.moveUp')}>
+                                <IconButton
+                                  size="xs"
+                                  variant="quiet"
+                                  aria-label={t('subscriptionAuth.pool.moveUp')}
+                                  icon={<Icon name="arrow-up" size="sm" />}
+                                  disabled={isEditorSaving || index === 0}
+                                  onClick={() => updateRouting({ fallback_model_ids: moveItem(fallbackIds, index, -1) })}
+                                />
+                              </Tooltip>
+                              <Tooltip content={t('subscriptionAuth.pool.moveDown')}>
+                                <IconButton
+                                  size="xs"
+                                  variant="quiet"
+                                  aria-label={t('subscriptionAuth.pool.moveDown')}
+                                  icon={<Icon name="arrow-down" size="sm" />}
+                                  disabled={isEditorSaving || index === fallbackIds.length - 1}
+                                  onClick={() => updateRouting({ fallback_model_ids: moveItem(fallbackIds, index, 1) })}
+                                />
+                              </Tooltip>
+                            </>
+                          )}
+                          <Tooltip content={t('channelRouting.remove')}>
+                            <IconButton
+                              size="xs"
+                              variant="quiet"
+                              aria-label={t('channelRouting.remove')}
+                              icon={<Icon name="delete" size="sm" />}
+                              disabled={isEditorSaving}
+                              onClick={() => updateRouting({ fallback_model_ids: fallbackIds.filter(item => item !== id) })}
+                            />
+                          </Tooltip>
+                        </ToolbarGroup>
+                      </li>
+                    );
+                  })}
+                </ol>
               )}
             </div>
           </ConfigPageRow>
@@ -3173,6 +3377,8 @@ const ModelSettingsPage: React.FC = () => {
             t('channelRouting.mode'),
             <Select
               aria-label={t('channelRouting.mode')}
+              popupWidth="content"
+              disabled={isEditorSaving}
               value={routing?.manual_channel || '__auto__'}
               onValueChange={value => updateRouting({ manual_channel: value === '__auto__' ? null : String(value) })}
               options={modeOptions}
@@ -3282,7 +3488,6 @@ const ModelSettingsPage: React.FC = () => {
     const authOptions: ComboboxOption[] = [
       { value: 'api_key', label: t('subscriptionAuth.options.apiKey') },
       { value: 'subscription:codex', label: t('subscriptionAuth.options.codex') },
-      { value: 'subscription:antigravity', label: t('subscriptionAuth.options.antigravity') },
       { value: 'subscription:grok', label: t('subscriptionAuth.options.grok') },
       { value: 'subscription:hermes', label: t('subscriptionAuth.options.hermes') },
       { value: 'subscription:zcode', label: t('subscriptionAuth.options.zcode') },
@@ -3411,6 +3616,7 @@ const ModelSettingsPage: React.FC = () => {
             ?? { missing: true as const, account_id: id }),
         ...providerInstances.filter(instance => !selectedAccounts.includes(instance.account_id)),
       ];
+      const showAccountSelection = ordered.length > 1;
       return (
         <div className="openbitfun-model-settings__connection-row openbitfun-model-settings__connection-row--single openbitfun-model-settings__subscription-account-row">
           <ConfigPageRow label={t('subscriptionAuth.pool.label')} align="start" wide>
@@ -3429,7 +3635,7 @@ const ModelSettingsPage: React.FC = () => {
                       ? t('subscriptionAuth.pool.missing')
                       : subscriptionStatusLabels[state];
                   const accountName = instance ? instanceLabel(instance) : entry.account_id;
-                  const checkboxId = `${accountSelectionId}-${entry.account_id}`;
+                  const checkboxId = showAccountSelection ? `${accountSelectionId}-${entry.account_id}` : undefined;
                   const accountLabel = <label htmlFor={checkboxId} className="openbitfun-model-settings__account-pool-label">
                     <OverflowText className="openbitfun-model-settings__subscription-account-name">{accountName}</OverflowText>
                   </label>;
@@ -3453,7 +3659,7 @@ const ModelSettingsPage: React.FC = () => {
                       />
                     </ToolbarGroup>
                   ) : null;
-                  const accountSelection = (
+                  const accountSelection = showAccountSelection ? (
                     <Checkbox
                       className="openbitfun-model-settings__account-pool-choice"
                       id={checkboxId}
@@ -3465,7 +3671,7 @@ const ModelSettingsPage: React.FC = () => {
                         ? [...selectedAccounts, entry.account_id]
                         : selectedAccounts.filter(id => id !== entry.account_id))}
                     />
-                  );
+                  ) : null;
                   return (
                     <div key={entry.account_id} className="openbitfun-model-settings__account-pool-entry" data-testid="settings-model-account-pool-item">
                       <div className="openbitfun-model-settings__account-pool-content">
@@ -3474,7 +3680,7 @@ const ModelSettingsPage: React.FC = () => {
                             identity={`${instance.upstream_account_id || ''}:${instance.account.expires_at || ''}`}
                             active={isEditing && checked && !managingSubscriptionProvider}
                             supported={canQuerySubscriptionQuota && (instance.account.provider !== 'grok' || canQueryGrokQuotaOnSurface(Boolean(peerDevice?.peerMode.active), peerDevice?.currentPeerCapabilities ?? null))}
-                            refreshVersion={quotaRefreshVersions[instance.account.provider]} compact
+                            refreshVersion={quotaRefreshVersions[instance.account.provider]} compact inline
                             accountLabel={accountLabel} headerLeading={accountSelection} headerActions={orderActions} />
                         ) : (
                           <div className="openbitfun-model-settings__account-pool-item">
@@ -3567,7 +3773,7 @@ const ModelSettingsPage: React.FC = () => {
             identity={`${matchedSubscription.account || ''}:${matchedSubscription.expires_at || ''}`}
             active={isEditing && !managingSubscriptionProvider}
             supported={canQuerySubscriptionQuota && (selectedSubscriptionProvider !== 'grok' || canQueryGrokQuotaOnSurface(Boolean(peerDevice?.peerMode.active), peerDevice?.currentPeerCapabilities ?? null))}
-            refreshVersion={quotaRefreshVersions[selectedSubscriptionProvider]} compact />
+            refreshVersion={quotaRefreshVersions[selectedSubscriptionProvider]} compact inline />
         )}
         {subscriptionAccountHint && (
           <div className="openbitfun-model-settings__subscription-account-hint" aria-live="polite">
@@ -3579,7 +3785,8 @@ const ModelSettingsPage: React.FC = () => {
 
     const apiKeyRequired = !isOpenCodeZenApiKeyConfig(editingConfig);
     const renderApiKeyRow = (label: string) => (
-      <ConfigPageRow label={label} required={apiKeyRequired} align="center" wide>
+      <ConfigPageRow label={label} required={apiKeyRequired} align="center" wide
+        description={selectedProviderId === 'magpie' ? t('magpie.keyHint') : undefined}>
         <Input
           data-testid="settings-model-api-key-input"
           hideNativePasswordReveal
@@ -3605,9 +3812,10 @@ const ModelSettingsPage: React.FC = () => {
       return (
         <FieldGroup
           data-testid="settings-model-editor"
-          appearance="subtle"
+          className="openbitfun-model-settings__single-model-fields"
+          appearance="plain"
           dividers={false}
-          fieldSurface="default"
+          fieldSurface="filled"
         >
           <ConfigPageRow label={t('form.modelName')} required align="center">
             <Input
@@ -3626,20 +3834,43 @@ const ModelSettingsPage: React.FC = () => {
       );
     };
 
+    const selectedRequestFormat = automaticOpenCodeRouting && singleModelEditorDraft
+      ? resolveOpenCodeModelRoute(routeConfig, singleModelEditorDraft.modelName, remoteModelOptions)?.format
+        || singleModelEditorDraft.manualRequestFormat || editingConfig.provider
+      : editingConfig.provider;
+    const showResponsesSettings = ['response', 'responses'].includes(selectedRequestFormat ?? '')
+      || (isProviderScopedEditing && automaticOpenCodeRouting);
     const renderAdvancedSettings = () => (
-      !authIsSubscription && (
+      (!authIsSubscription || showResponsesSettings) && (
         <Disclosure
+          data-testid="settings-model-advanced-toggle"
           summary={t('advancedSettings.title')}
-          description={isProviderScopedEditing ? t('advancedSettings.description') : undefined}
           className={isProviderScopedEditing
             ? 'openbitfun-model-settings__advanced-settings'
             : 'openbitfun-model-settings__single-model-advanced'}
-          contentInnerClassName={isProviderScopedEditing ? undefined : 'openbitfun-model-settings__single-model-advanced-content'}
+          renderHeader={isProviderScopedEditing ? trigger => (
+            <button {...trigger} data-overflow-trigger className="openbitfun-model-settings__advanced-settings-trigger">
+              <Icon name="chevron-right" size="sm" aria-hidden="true"
+                className="openbitfun-model-settings__advanced-settings-indicator" />
+              <span className="openbitfun-model-settings__advanced-settings-heading">
+                <OverflowText className="openbitfun-model-settings__advanced-settings-title">{t('advancedSettings.title')}</OverflowText>
+              </span>
+            </button>
+          ) : undefined}
+          contentInnerClassName="openbitfun-model-settings__advanced-settings-content"
           open={showAdvancedSettings}
           onOpenChange={setShowAdvancedSettings}
         >
           {showAdvancedSettings && (
-            <FieldGroup appearance={isProviderScopedEditing ? 'plain' : 'subtle'} dividers={false}>
+            <FieldGroup appearance="plain" dividers={false} fieldSurface="filled">
+              {showResponsesSettings && (
+                <ResponsesRequestSettingsFields
+                  value={isProviderScopedEditing ? requestSettings.responses_defaults : requestSettings.responses ?? requestSettings.responses_defaults}
+                  supported={canEditResponses}
+                  onChange={responses => updateRequestSettings(isProviderScopedEditing ? { responses_defaults: responses } : { responses })}
+                  onReset={!isProviderScopedEditing && requestSettings.responses ? () => updateRequestSettings({ responses: undefined }) : undefined} />
+              )}
+              {!authIsSubscription && <>
               {(editingConfig.provider === 'openai' || editingConfig.provider === 'anthropic') && (
                 <ConfigPageRow
                   label={t('advancedSettings.inlineThinkInText.label')}
@@ -3653,6 +3884,28 @@ const ModelSettingsPage: React.FC = () => {
                   />
                 </ConfigPageRow>
               )}
+              <ConfigPageRow
+                label={t('advancedSettings.maxImagesPerRequest.label')}
+                description={t('advancedSettings.maxImagesPerRequest.hint')}
+                align="center"
+              >
+                <Input
+                  aria-label={t('advancedSettings.maxImagesPerRequest.label')}
+                  data-testid="settings-model-image-limit"
+                  type="number"
+                  min={1}
+                  step={1}
+                  size="sm"
+                  value={requestSettings.max_images_per_request ?? ''}
+                  onChange={event => {
+                    const value = event.target.value;
+                    const count = Number(value);
+                    if (value === '' || (Number.isSafeInteger(count) && count > 0)) {
+                      updateRequestSettings({ max_images_per_request: value === '' ? undefined : count });
+                    }
+                  }}
+                />
+              </ConfigPageRow>
               <ConfigPageRow
                 label={t('advancedSettings.skipSslVerify.label')}
                 description={requestSettings.skip_ssl_verify ? (
@@ -3819,6 +4072,7 @@ const ModelSettingsPage: React.FC = () => {
                   })()}
                 </div>
               </ConfigPageRow>
+              </>}
             </FieldGroup>
           )}
         </Disclosure>
@@ -3838,11 +4092,9 @@ const ModelSettingsPage: React.FC = () => {
             {isProviderScopedEditing && (
               <ConfigPageSection
                 title={t('editProviderSettingsTitle')}
-                description={t(authIsSubscription
-                  ? 'subscriptionAuth.editorDescription'
-                  : providerIdentityLocked ? 'editConfiguredProviderSubtitle' : 'editProviderSubtitle')}
                 className="openbitfun-model-settings__edit-section openbitfun-model-settings__connection-section"
-                fieldSurface="default"
+                bodySurface={false}
+                fieldSurface="filled"
               >
                 <div className={[
                   'openbitfun-model-settings__connection-row',
@@ -3890,11 +4142,22 @@ const ModelSettingsPage: React.FC = () => {
                             onValueChange={(value) => {
                               const provider = value as string;
                               resetRemoteModelDiscovery();
-                              setEditingConfig(prev => ({
-                                ...prev,
-                                provider,
-                                request_url: resolveRequestUrl(prev?.base_url || '', provider, prev?.model_name || '')
-                              }));
+                              setEditingConfig(prev => {
+                                // Saved providers move too, but only while their URL is still a preset.
+                                const base_url = remapBaseUrlForFormat(
+                                  currentTemplate?.baseUrlOptions,
+                                  prev?.base_url || '',
+                                  prev?.provider || 'openai',
+                                  provider,
+                                  currentTemplate?.baseUrl,
+                                );
+                                return {
+                                  ...prev,
+                                  provider,
+                                  base_url,
+                                  request_url: resolveRequestUrl(base_url, provider, prev?.model_name || '')
+                                };
+                              });
                             }}
                             placeholder={t('form.providerPlaceholder')}
                             options={requestFormatOptions}
@@ -3906,23 +4169,22 @@ const ModelSettingsPage: React.FC = () => {
                     <ConfigPageRow label={t('form.baseUrl')} required wide className="openbitfun-model-settings__endpoint-row">
                       <div className="openbitfun-model-settings__control-stack">
                         <div className="openbitfun-model-settings__endpoint-inputs">
-                          {isFromTemplate && currentTemplate?.baseUrlOptions && currentTemplate.baseUrlOptions.length > 0 && (
+                          {showEndpointPresetPicker && (
                             <Combobox
+                              data-testid="settings-model-endpoint-preset-select"
                               invalid={showModelValidation && missingModelFields.baseUrl}
-                              value={currentTemplate.baseUrlOptions.some(opt => opt.url === editingConfig.base_url) ? editingConfig.base_url : ''}
+                              value={selectedEndpointPreset?.url ?? ''}
                               onValueChange={(value) => {
-                                const selectedOption = currentTemplate.baseUrlOptions!.find(opt => opt.url === value);
-                                const newProvider = selectedOption?.format || editingConfig.provider || 'openai';
+                                const url = value as string;
                                 resetRemoteModelDiscovery();
                                 setEditingConfig(prev => ({
                                   ...prev,
-                                  base_url: value as string,
-                                  request_url: resolveRequestUrl(value as string, newProvider, editingConfig.model_name || ''),
-                                  provider: newProvider
+                                  base_url: url,
+                                  request_url: resolveRequestUrl(url, prev?.provider || 'openai', prev?.model_name || ''),
                                 }));
                               }}
                               placeholder={t('form.baseUrl')}
-                              options={currentTemplate.baseUrlOptions.map(opt => ({
+                              options={endpointPresetOptions.map(opt => ({
                                 label: opt.note || requestFormatLabelMap[opt.format] || opt.format,
                                 value: opt.url,
                               }))}
@@ -3944,7 +4206,7 @@ const ModelSettingsPage: React.FC = () => {
                               }));
                             }}
                             onFocus={(e) => e.target.select()}
-                            placeholder={isFromTemplate ? currentTemplate?.baseUrl : 'https://open.bigmodel.cn/api/paas/v4/chat/completions'}
+                            placeholder={isFromTemplate ? currentTemplate?.baseUrl : t('form.baseUrlPlaceholder')}
                             size="sm"
                           />
                         </div>
@@ -3966,40 +4228,38 @@ const ModelSettingsPage: React.FC = () => {
             {isProviderScopedEditing ? (
               <ConfigPageSection
                 title={t('title')}
-                className="openbitfun-model-settings__edit-section"
-                fieldSurface="default"
-              >
-                <ConfigPageRow label={t('form.modelSelection')} required wide className="openbitfun-model-settings__model-selection-row">
-                  <div className="openbitfun-model-settings__control-stack">
-                    <div className="openbitfun-model-settings__model-selection-actions">
-                      <ModelDiscoveryPicker
-                        open={modelPickerOpen}
-                        onOpenChange={handleModelSelectionOpenChange}
-                        options={fetchedOrPresetModelOptions}
-                        value={selectedModelValues}
-                        onValueChange={value => syncSelectedModelDrafts(value, editingConfig, false)}
-                        loading={isFetchingRemoteModels}
-                        fetched={remoteModelOptions.length > 0}
-                        hint={modelFetchHint}
-                        error={!!remoteModelsError}
-                        invalid={showModelValidation && missingModelFields.model}
-                        onRefresh={() => void fetchRemoteModels(editingConfig, true)}
-                      />
-                      <Button
-                        ref={manualModelAddButtonRef}
-                        data-testid="settings-model-add-custom-btn"
-                        variant="outline"
-                        size="xs"
-                        disabled={isEditorSaving || isAddingCustomModel}
-                        onClick={startManualModelDraft}
-                      >
-                        {t('providerSelection.addCustomModel')}
-                      </Button>
-                    </div>
-                    {renderSelectedModelRows()}
+                className="openbitfun-model-settings__edit-section openbitfun-model-settings__model-section"
+                bodySurface={false}
+                fieldSurface="filled"
+                extra={(
+                  <div className="openbitfun-model-settings__model-selection-actions">
+                    <ModelDiscoveryPicker
+                      open={modelPickerOpen}
+                      onOpenChange={handleModelSelectionOpenChange}
+                      options={fetchedOrPresetModelOptions}
+                      value={selectedModelValues}
+                      onValueChange={value => syncSelectedModelDrafts(value, editingConfig, false)}
+                      loading={isFetchingRemoteModels}
+                      fetched={remoteModelOptions.length > 0}
+                      hint={modelFetchHint}
+                      error={!!remoteModelsError}
+                      invalid={showModelValidation && missingModelFields.model}
+                      onRefresh={() => void fetchRemoteModels(editingConfig, true)}
+                    />
+                    <Button
+                      ref={manualModelAddButtonRef}
+                      data-testid="settings-model-add-custom-btn"
+                      variant="fill"
+                      size="xs"
+                      disabled={isEditorSaving || isAddingCustomModel}
+                      onClick={startManualModelDraft}
+                    >
+                      {t('providerSelection.addCustomModel')}
+                    </Button>
                   </div>
-                </ConfigPageRow>
-                {renderAdvancedSettings()}
+                )}
+              >
+                {renderSelectedModelRows()}
               </ConfigPageSection>
             ) : (
               <>
@@ -4007,6 +4267,7 @@ const ModelSettingsPage: React.FC = () => {
                 {renderAdvancedSettings()}
               </>
             )}
+            {isProviderScopedEditing && renderAdvancedSettings()}
           </div>
 
         </div>
@@ -4014,32 +4275,120 @@ const ModelSettingsPage: React.FC = () => {
     );
   };
 
-  const renderSubscriptionManagerContent = (provider?: SubscriptionProvider) => {
-    const accounts = subscriptionManagerAccounts(subscriptionAccounts, provider, providerIdentityLocked);
-    const managed = managedSubscriptionAccounts(accounts, accountInstances, subscriptionLoginPanel
-      ? { provider: subscriptionLoginPanel.provider, accountId: subscriptionLoginAccountId || subscriptionLoginPanel.provider } : null);
+  const renderSubscriptionLoginPanel = (loginPanel: SubscriptionLoginPanelState) => {
+    const remainingSeconds = loginPanel?.deadlineMs
+      ? Math.max(0, Math.ceil((loginPanel.deadlineMs - subscriptionLoginClock) / 1000))
+      : 0;
+    const countdown = `${Math.floor(remainingSeconds / 60)}:${String(remainingSeconds % 60).padStart(2, '0')}`;
+    return (
+      <div
+        className={`openbitfun-model-settings__subscription-login-panel openbitfun-model-settings__subscription-login-panel--${loginPanel.status}`}
+        data-openbitfun-component="model-settings"
+        data-openbitfun-part="subscriptionPanel"
+        data-openbitfun-status={loginPanel.status}
+        role={loginPanel.status === 'failed' ? 'alert' : undefined}
+      >
+        <div className="openbitfun-model-settings__subscription-login-summary" data-openbitfun-component="model-settings" data-openbitfun-part="subscriptionSummary">
+          <strong role={loginPanel.status === 'failed' ? undefined : 'status'}>
+            {loginPanel.status === 'failed'
+              ? t('subscriptionAuth.loginNeedsRetry')
+              : loginPanel.status === 'cancelling'
+                ? t('subscriptionAuth.loginCancelling')
+                : t('subscriptionAuth.loginPending')}
+          </strong>
+          {loginPanel.status === 'pending' && (
+            <>
+              <span>
+                {t(!loginPanel.userCode
+                  ? 'subscriptionAuth.browserInstructions'
+                  : 'subscriptionAuth.deviceInstructions')}
+              </span>
+              <span>{t('subscriptionAuth.timeRemaining', { time: countdown })}</span>
+            </>
+          )}
+          {loginPanel.status === 'failed' && loginPanel.error && (
+            <span>{t('subscriptionAuth.loginFailedInline', { error: loginPanel.error })}</span>
+          )}
+        </div>
+
+        {loginPanel.status === 'pending' && loginPanel.userCode && (
+          <div className="openbitfun-model-settings__subscription-code" data-openbitfun-component="model-settings" data-openbitfun-part="subscriptionCode">
+            <span>{t('subscriptionAuth.verificationCode')}</span>
+            <code>{loginPanel.userCode}</code>
+          </div>
+        )}
+
+        {loginPanel.status === 'pending' && (
+          <div className="openbitfun-model-settings__subscription-login-actions" data-openbitfun-component="model-settings" data-openbitfun-part="subscriptionActions">
+            {loginPanel.userCode && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void handleCopySubscriptionCode(loginPanel.userCode!)}
+              >
+                {t('subscriptionAuth.copyCode')}
+              </Button>
+            )}
+            {loginPanel.authorizationUrl && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void handleOpenSubscriptionAuthorization(loginPanel.authorizationUrl)}
+                leadingIcon={<Icon name="arrow-up-right" size="sm" aria-hidden="true" />}
+              >
+                {t('subscriptionAuth.openAuthorization')}
+              </Button>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderSubscriptionManagerContent = (provider?: SubscriptionProvider, filter: SubscriptionProvider | 'all' = 'all') => {
+    const importing = !provider && subscriptionDialogMode === 'import';
+    const browsingAccounts = !provider && !importing;
+    const accounts = subscriptionManagerAccounts(subscriptionAccounts, provider, providerIdentityLocked)
+      .filter(account => !importing || !isRetiredSubscriptionProvider(account.provider))
+      .filter(account => filter === 'all' || (isZcodeProvider(filter) ? isZcodeProvider(account.provider) : account.provider === filter));
+    // An in-flight sign-in owns a placeholder row so the new slot is visible
+    // before the host stores it. Once that attempt has failed the placeholder
+    // must go: the retry panel still targets the same slot, but a stale
+    // "not signed in" row would sit next to the account that is signed in.
+    const managed = managedSubscriptionAccounts(
+      accounts,
+      accountInstances,
+      subscriptionLoginPlaceholder(subscriptionLoginPanel, subscriptionLoginAccountId),
+    );
+    const signedInAccounts = managed.filter(item => item.account.connected);
     const startAccount = (target: SubscriptionProvider) => {
       const canAdd = canEditAccountPools && accountInstances.some(instance => instance.account.provider === target && instance.supports_multiple_accounts !== false);
       const hasAccount = managed.some(item => item.account.provider === target);
-      void handleSubscriptionLogin(target, canAdd && hasAccount ? newAccountSlotId(target) : undefined);
+      const retrySlot = importing && subscriptionLoginPanel?.provider === target && subscriptionLoginPanel.status === 'failed'
+        ? subscriptionLoginAccountId : null;
+      // A provider-card login reauthenticates a retained signed-out slot. The
+      // account manager's explicit Add account action remains the path for a
+      // genuinely new slot.
+      const retainedSlot = importing ? retainedSubscriptionAccountId(managed, target) : undefined;
+      void handleSubscriptionLogin(target, retrySlot
+        ? (retrySlot === target ? undefined : retrySlot)
+        : retainedSlot
+          ? (retainedSlot === target ? undefined : retainedSlot)
+          : canAdd && hasAccount ? newAccountSlotId(target) : undefined);
     };
     const renderAccount = (account: SubscriptionAccount, groupedRegion = false, slot: string = account.provider, enabled = true) => {
       const retiredAccount = isRetiredSubscriptionProvider(account.provider);
-      const descriptionParts: string[] = [slot === account.provider ? t('subscriptionAuth.pool.defaultAccount') : t('subscriptionAuth.accountMarker', { marker: slot.slice(-8) })];
+      const showQuota = account.connected && enabled && !account.vault_unavailable && !retiredAccount;
+      const authorizationExpiry = !retiredAccount && account.connected && account.expires_at
+        ? account.expires_at
+        : null;
+      const descriptionParts: string[] = browsingAccounts && isZcodeProvider(account.provider) ? [subscriptionRegionName(account.provider)] : [];
+      if (slot !== account.provider) descriptionParts.push(t('subscriptionAuth.accountMarker', { marker: slot.slice(-8) }));
       if (!enabled) descriptionParts.push(t('subscriptionAuth.pool.disabled'));
       if (retiredAccount) {
         descriptionParts.push(t('subscriptionAuth.retiredProvider'));
-      } else if (account.connected && account.expires_at) {
-        descriptionParts.push(
-          t('subscriptionAuth.expiresAt', {
-            time: i18nService.formatDate(new Date(account.expires_at * 1000), {
-              dateStyle: 'medium',
-              timeStyle: 'short',
-            }),
-          }),
-        );
       } else if (account.connected) {
-        descriptionParts.push(t('subscriptionAuth.tokenValid'));
+        if (!authorizationExpiry) descriptionParts.push(t('subscriptionAuth.tokenValid'));
       } else if (account.vault_unavailable) {
         descriptionParts.push(t('subscriptionAuth.vaultUnavailable'));
       } else if (account.reauthentication_required) {
@@ -4053,22 +4402,30 @@ const ModelSettingsPage: React.FC = () => {
       const loginPanel = subscriptionLoginPanel?.provider === account.provider && (subscriptionLoginAccountId || account.provider) === slot
         ? subscriptionLoginPanel
         : null;
-      const remainingSeconds = loginPanel?.deadlineMs
-        ? Math.max(0, Math.ceil((loginPanel.deadlineMs - subscriptionLoginClock) / 1000))
-        : 0;
-      const countdown = `${Math.floor(remainingSeconds / 60)}:${String(remainingSeconds % 60).padStart(2, '0')}`;
-      return (
+
+      const renderRow = (plan: React.ReactNode = null, quota: React.ReactNode = null, quotaLoading = false) => (
         <React.Fragment key={slot}>
           <ConfigPageRow
-            label={`${groupedRegion ? `${subscriptionRegionName(account.provider)} · ` : ''}${account.account || t(loginPanel ? 'subscriptionAuth.newAccount' : 'subscriptionAuth.accountIdentityUnavailable')}`}
-            description={descriptionParts.map((part) => (
-              <span
-                key={part}
-                className="openbitfun-model-settings__cli-description-line"
-              >
-                {part}
-              </span>
-            ))}
+            label={<span className="openbitfun-model-settings__cli-account-heading">
+              {browsingAccounts && <span className="openbitfun-model-settings__subscription-provider-logo"
+                role="img" aria-label={subscriptionName(account)} data-provider-logo={account.provider}>
+                {getProductBrandIcon(account.provider)
+                  ? <ProductBrandIcon productId={account.provider} />
+                  : subscriptionName(account).slice(0, 1)}
+              </span>}
+              <span>{`${groupedRegion ? `${subscriptionRegionName(account.provider)} · ` : ''}${account.account || t(loginPanel ? 'subscriptionAuth.newAccount' : 'subscriptionAuth.accountIdentityUnavailable')}`}</span>
+              {plan}
+            </span>}
+            description={<>
+              {(showQuota || authorizationExpiry) && (
+                <div className="openbitfun-model-settings__cli-account-summary">
+                  {quota}
+                  {authorizationExpiry && <SubscriptionAuthorizationExpiry expiresAt={authorizationExpiry}
+                    active={showSubscriptionManager || !!managingSubscriptionProvider} />}
+                </div>
+              )}
+              {descriptionParts.length > 0 && <span className="openbitfun-model-settings__cli-description-line">{descriptionParts.join(' · ')}</span>}
+            </>}
             className="openbitfun-model-settings__cli-account"
             align="center"
           >
@@ -4079,8 +4436,8 @@ const ModelSettingsPage: React.FC = () => {
                     <Button
                       size="sm"
                       variant="outline"
-                      loading={isRefreshing}
-                      disabled={anyLoginInProgress || isRefreshing}
+                      loading={isRefreshing || quotaLoading}
+                      disabled={anyLoginInProgress || isRefreshing || quotaLoading}
                       onClick={() => void handleSubscriptionRefresh(account.provider, slot)}
                     >
                       {t('subscriptionAuth.refresh')}
@@ -4116,17 +4473,29 @@ const ModelSettingsPage: React.FC = () => {
                   {t('subscriptionAuth.retryVault')}
                 </Button>
               ) : (
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={isLoggingIn}
-                  disabled={anyLoginInProgress}
-                  onClick={() => void handleSubscriptionLogin(account.provider, slot === account.provider ? undefined : slot)}
-                >
-                  {t(loginPanel?.status === 'failed'
-                    ? 'subscriptionAuth.retryLogin'
-                    : 'subscriptionAuth.login')}
-                </Button>
+                <>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={isLoggingIn}
+                    disabled={anyLoginInProgress}
+                    onClick={() => void handleSubscriptionLogin(account.provider, slot === account.provider ? undefined : slot)}
+                  >
+                    {t(loginPanel?.status === 'failed'
+                      ? 'subscriptionAuth.retryLogin'
+                      : 'subscriptionAuth.login')}
+                  </Button>
+                  {!retiredAccount && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={anyLoginInProgress || !modelConfigReady}
+                      onClick={() => requestSubscriptionLogout(account, slot)}
+                    >
+                      {t('subscriptionAuth.forget')}
+                    </Button>
+                  )}
+                </>
               )}
               {isLoggingIn && (
                 <Button
@@ -4141,81 +4510,19 @@ const ModelSettingsPage: React.FC = () => {
             </div>
           </ConfigPageRow>
 
-          {account.connected && enabled && !account.vault_unavailable && !retiredAccount && (
-            <SubscriptionQuotaPanel
-              key={`${modelDiscoverySurface}:${slot}:quota`}
-              provider={account.provider} accountId={slot}
-              identity={`${account.account || ''}:${account.expires_at || ''}`}
-              active={showSubscriptionManager || !!managingSubscriptionProvider}
-              supported={canQuerySubscriptionQuota && (account.provider !== 'grok' || canQueryGrokQuotaOnSurface(Boolean(peerDevice?.peerMode.active), peerDevice?.currentPeerCapabilities ?? null))}
-              refreshVersion={quotaRefreshVersions[account.provider]}
-            />
-          )}
-          {loginPanel && (
-            <div
-              className={`openbitfun-model-settings__subscription-login-panel openbitfun-model-settings__subscription-login-panel--${loginPanel.status}`}
-              data-openbitfun-component="model-settings"
-              data-openbitfun-part="subscriptionPanel"
-              data-openbitfun-status={loginPanel.status}
-              role={loginPanel.status === 'failed' ? 'alert' : undefined}
-            >
-              <div className="openbitfun-model-settings__subscription-login-summary" data-openbitfun-component="model-settings" data-openbitfun-part="subscriptionSummary">
-                <strong>
-                  {loginPanel.status === 'failed'
-                    ? t('subscriptionAuth.loginNeedsRetry')
-                    : loginPanel.status === 'cancelling'
-                      ? t('subscriptionAuth.loginCancelling')
-                      : t('subscriptionAuth.loginPending')}
-                </strong>
-                {loginPanel.status === 'pending' && (
-                  <>
-                    <span>
-                      {t(!loginPanel.userCode
-                        ? 'subscriptionAuth.browserInstructions'
-                        : 'subscriptionAuth.deviceInstructions')}
-                    </span>
-                    <span>{t('subscriptionAuth.timeRemaining', { time: countdown })}</span>
-                  </>
-                )}
-                {loginPanel.status === 'failed' && loginPanel.error && (
-                  <span>{t('subscriptionAuth.loginFailedInline', { error: loginPanel.error })}</span>
-                )}
-              </div>
-
-              {loginPanel.status === 'pending' && loginPanel.userCode && (
-                <div className="openbitfun-model-settings__subscription-code" data-openbitfun-component="model-settings" data-openbitfun-part="subscriptionCode">
-                  <span>{t('subscriptionAuth.verificationCode')}</span>
-                  <code>{loginPanel.userCode}</code>
-                </div>
-              )}
-
-              {loginPanel.status === 'pending' && (
-                <div className="openbitfun-model-settings__subscription-login-actions" data-openbitfun-component="model-settings" data-openbitfun-part="subscriptionActions">
-                  {loginPanel.userCode && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => void handleCopySubscriptionCode(loginPanel.userCode!)}
-                    >
-                      {t('subscriptionAuth.copyCode')}
-                    </Button>
-                  )}
-                  {loginPanel.authorizationUrl && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => void handleOpenSubscriptionAuthorization(loginPanel.authorizationUrl)}
-                      leadingIcon={<Icon name="arrow-up-right" size="sm" aria-hidden="true" />}
-                    >
-                      {t('subscriptionAuth.openAuthorization')}
-                    </Button>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
+          {loginPanel && renderSubscriptionLoginPanel(loginPanel)}
         </React.Fragment>
       );
+      return showQuota ? <SubscriptionQuotaPanel
+        key={`${modelDiscoverySurface}:${slot}:quota`}
+        provider={account.provider} accountId={slot}
+        identity={`${account.account || ''}:${account.expires_at || ''}`}
+        active={showSubscriptionManager || !!managingSubscriptionProvider}
+        supported={canQuerySubscriptionQuota && (account.provider !== 'grok' || canQueryGrokQuotaOnSurface(Boolean(peerDevice?.peerMode.active), peerDevice?.currentPeerCapabilities ?? null))}
+        refreshVersion={quotaRefreshVersions[account.provider]}
+        inline
+        renderInline={({ plan, quota, loading }) => renderRow(plan, quota, loading)}
+      /> : renderRow();
     };
     return (
       <div className="openbitfun-model-settings__subscription-content">
@@ -4223,12 +4530,42 @@ const ModelSettingsPage: React.FC = () => {
           <ConfigRetryState message={t('acquisition.loadFailed')} retryLabel={t('messages.retry')}
             loading={isLoadingSubscriptions} onRetry={() => void refreshSubscriptionAccounts()} />
         )}
-        {isLoadingSubscriptions && <p className="openbitfun-model-settings__dialog-status" role="status">{t('messages.loading')}</p>}
-        {!isLoadingSubscriptions && !subscriptionLoadError && accounts.length === 0 && (
-          <ConfigEmptyState icon={<Wifi aria-hidden="true" />} description={t(provider ? 'subscriptionAuth.serviceUnavailable' : 'acquisition.noServices')} />
+        {subscriptionUnavailable && !isLoadingSubscriptions && (
+          <ConfigEmptyState icon={<Wifi aria-hidden="true" />} description={subscriptionUnavailable} />
         )}
-        <div className="openbitfun-model-settings__cli-discovery" data-openbitfun-component="model-settings" data-openbitfun-part="subscriptionArea">
-          {groupSubscriptionServices(accounts).map(group => isZcodeProvider(group[0].provider) ? (
+        {isLoadingSubscriptions && <p className="openbitfun-model-settings__dialog-status" role="status">{t('messages.loading')}</p>}
+        {!isLoadingSubscriptions && !subscriptionLoadError && !subscriptionUnavailable && (browsingAccounts ? signedInAccounts.length === 0 : accounts.length === 0) && (
+          <ConfigEmptyState icon={<Wifi aria-hidden="true" />} description={t(browsingAccounts ? 'acquisition.noSignedInAccounts' : provider ? 'subscriptionAuth.serviceUnavailable' : 'acquisition.noServices')} />
+        )}
+        {importing ? <SubscriptionProviderPicker
+          key={accountSurface.key('subscription-provider-picker')}
+          options={groupSubscriptionServices(accounts).map(group => ({
+            provider: group[0].provider,
+            title: subscriptionName(group[0]),
+            description: t(`subscriptionAuth.details.${isZcodeProvider(group[0].provider) ? 'zcode' : group[0].provider}`),
+            ...(isZcodeProvider(group[0].provider) ? {
+              regions: group.map(account => ({
+                provider: account.provider,
+                label: subscriptionRegionName(account.provider),
+                shortLabel: t(account.provider === 'zcode_cn' ? 'subscriptionAuth.regionsShort.bigmodel' : 'subscriptionAuth.regionsShort.zai'),
+              })),
+            } : {}),
+          }))}
+          disabled={isLoadingSubscriptions || subscriptionLoadError}
+          loginStatus={subscriptionLoginPanel}
+          onLogin={startAccount}
+          onCancel={target => { void handleCancelSubscriptionLogin(target); }}
+          onBack={() => { setSubscriptionLoginPanel(null); setSubscriptionLoginAccountId(null); }}
+          renderAuthorization={target => subscriptionLoginPanel?.provider === target
+            ? renderSubscriptionLoginPanel(subscriptionLoginPanel) : null}
+        /> : <div className="openbitfun-model-settings__cli-discovery" data-openbitfun-component="model-settings" data-openbitfun-part="subscriptionArea">
+          {browsingAccounts ? signedInAccounts.length > 0 && (
+            <FieldGroup appearance="subtle" dividers={false} className="openbitfun-model-settings__signed-in-accounts">
+              <SubscriptionAccountList accounts={signedInAccounts}
+                renderAccount={item => renderAccount(item.account, false, item.accountId, item.enabled)} />
+            </FieldGroup>
+          )
+            : groupSubscriptionServices(accounts).map(group => isZcodeProvider(group[0].provider) ? (
             <ZcodeSubscriptionGroup
               key={`${modelDiscoverySurface}:${provider || 'all'}:zcode`}
               accounts={group.map(account => ({ ...account, connected: managed.some(item => item.account.provider === account.provider && item.account.connected) }))}
@@ -4276,15 +4613,16 @@ const ModelSettingsPage: React.FC = () => {
                 renderAccount={item => renderAccount(item.account, false, item.accountId, item.enabled)} />
             </SubscriptionServiceGroup>
           ))}
-        </div>
+        </div>}
       </div>
     );
   };
 
   const renderModelCollectionItem = (config: AIModelConfigType, presentation: 'row' | 'card' = 'row') => {
     const isExpanded = expandedIds.has(config.id || '');
-    const testResult = config.id ? testResults[config.id] : null;
-    const isTesting = config.id ? !!testingConfigs[config.id] : false;
+    const currentActivation = connectionTestEpochRef.current === accountSurface.epoch;
+    const testResult = currentActivation && config.id ? testResults[config.id] : null;
+    const isTesting = currentActivation && config.id ? !!testingConfigs[config.id] : false;
     const providerDisplayName = getProviderDisplayName(config);
     const modelDisplayName = getModelDisplayName(config);
     const modelLabel = config.model_name || modelDisplayName;
@@ -4413,7 +4751,7 @@ const ModelSettingsPage: React.FC = () => {
               aria-label={t('actions.delete')}
               tone="danger"
               size="sm"
-              onClick={() => void requestDelete(config)}
+              onClick={event => void requestDelete(config, event.currentTarget)}
               icon={<Icon name="delete" size="sm" />}
             />
           </Tooltip>
@@ -4438,15 +4776,15 @@ const ModelSettingsPage: React.FC = () => {
               title={(
                 <div className="openbitfun-model-settings__pool-card-title">
                   <OverflowText>{modelLabel}</OverflowText>
-                  {(roles.length > 0 || tags.length > 0) && (
-                    <div className="openbitfun-model-settings__pool-tags">
-                      {roles.map(role => <StatusPill key={role.label} tone="neutral">{role.label}</StatusPill>)}
-                      {tags.map(tag => <StatusPill key={tag} tone="neutral">{tag}</StatusPill>)}
-                    </div>
-                  )}
                   {(isTesting || testResult) && badge}
                 </div>
               )}
+              description={(roles.length > 0 || tags.length > 0) ? (
+                <div className="openbitfun-model-settings__pool-tags">
+                  {roles.map(role => <StatusPill key={role.label} tone="neutral">{role.label}</StatusPill>)}
+                  {tags.map(tag => <StatusPill key={tag} tone="neutral">{tag}</StatusPill>)}
+                </div>
+              ) : undefined}
             />
             <CardFooter align="between" className="openbitfun-model-settings__pool-card-footer">
               <OverflowText className="openbitfun-model-settings__pool-card-source">
@@ -4459,7 +4797,7 @@ const ModelSettingsPage: React.FC = () => {
                 connectionTestSupported={connectionTestSupported}
                 onEdit={() => handleEdit(config)}
                 onTest={() => void handleTest(config)}
-                onDelete={() => void requestDelete(config)}
+                onDelete={trigger => void requestDelete(config, trigger)}
                 onEnabledChange={enabled => void handleToggleEnabled(config, enabled)}
               />
             </CardFooter>
@@ -4593,12 +4931,22 @@ const ModelSettingsPage: React.FC = () => {
   const proxyPlaceholder = proxyLoadState === 'loading'
     ? t('messages.loading')
     : proxyLoadState === 'error' ? tDefault('messages.loadFailed') : undefined;
+  const showProviderBrandHeader = !!editingConfig && !editingConfig.id
+    && !modelPanelDraft && !reasoningPanelDraft && !managingSubscriptionProvider;
+  const editorProviderId = editingConfig
+    ? subscriptionProviderOf(editingConfig.auth) || selectedProviderId || getProviderTemplateId(editingConfig)
+    : undefined;
+  const editorBrandId = editorProviderId === 'openai' ? 'codex'
+    : editorProviderId === 'anthropic' ? 'claude-code' : editorProviderId;
+  const editorUsesSubscription = !!editingConfig && !!subscriptionProviderOf(editingConfig.auth);
+  const editorProviderName = editingTargetKey === 'new-provider:custom' && !editorUsesSubscription
+    ? t('providerSelection.customTitle')
+    : editingConfig ? getProviderDisplayName(editingConfig) : t('newProvider');
 
   return (
     <ConfigPageLayout className="openbitfun-model-settings" data-openbitfun-component="model-settings" data-openbitfun-part="root" data-openbitfun-view="settings">
       <ConfigPageHeader
         title={t('title')}
-        subtitle={t('subtitle')}
       />
 
       <ConfigPageContent className="openbitfun-model-settings__content">
@@ -4654,6 +5002,9 @@ const ModelSettingsPage: React.FC = () => {
               </ul>
             ) : <span className="openbitfun-model-settings__pool-caption">{t('acquisition.noneConfigured')}</span>}
           </ConfigPageRow>
+          <MagpieSourceSection models={aiModels} ready={modelConfigReady} onModelsChange={setAiModels}
+            onManual={() => requestEditorOpen('new-provider:magpie', () => handleSelectProvider('magpie'))}
+            onRemoveModel={(config, trigger) => { void requestDelete(config, trigger); }} />
           <ConfigPageRow multiline className="openbitfun-model-settings__acquisition-row"
             label={(
               <div className="openbitfun-model-settings__import-row">
@@ -4662,14 +5013,14 @@ const ModelSettingsPage: React.FC = () => {
                   {modelConfigReady && subscriptionProviderGroups.length > 0 && (
                     <span className="openbitfun-model-settings__pool-caption">
                       {t('acquisition.importedSummary', {
-                        providers: i18nService.formatNumber(subscriptionProviderGroups.length),
+                        providers: i18nService.formatNumber(subscriptionServiceCount),
                         models: i18nService.formatNumber(subscriptionModelCount),
                       })}
                     </span>
                   )}
                 </div>
-                <Button size="sm" onClick={() => setShowSubscriptionManager(true)}>
-                  {t('acquisition.import')}
+                <Button size="sm" onClick={() => { setSubscriptionDialogMode('import'); setShowSubscriptionManager(true); }} leadingIcon={<Icon name="plus" size="sm" />}>
+                  {t('acquisition.addSubscription')}
                 </Button>
               </div>
             )}
@@ -4680,7 +5031,9 @@ const ModelSettingsPage: React.FC = () => {
                   loading={isLoadingSubscriptions} onRetry={() => void refreshSubscriptionAccounts()} />
               )}
               {subscriptionProviderGroups.length > 0 || unconfiguredSubscriptionAccounts.length > 0 ? (
-                <ul className="openbitfun-model-settings__import-summary" aria-label={t('acquisition.subscriptions')}>
+                <SubscriptionCapsuleList key={accountSurface.key('subscription-capsules')}
+                  label={t('acquisition.subscriptions')} moreLabel={t('acquisition.more')}
+                  onMore={() => { setSubscriptionDialogMode('accounts'); setShowSubscriptionManager(true); }}>
                   {subscriptionProviderGroups.map(group => (
                     <li key={group.key} className="openbitfun-model-settings__import-item">
                       <Capsule size="sm" actionPlacement="reserved" action={(
@@ -4698,41 +5051,38 @@ const ModelSettingsPage: React.FC = () => {
                         </Tooltip>
                       )}>
                         <Button size="sm" variant="outline" className="openbitfun-model-settings__source-pill"
-                          aria-label={t('acquisition.configureProvider', { provider: group.providerName })}
+                          aria-label={t('acquisition.configureProvider', { provider: group.label })}
                           onClick={() => handleEditProvider(group.models[0])}>
-                          {group.providerName}
+                          {group.label}
                         </Button>
                       </Capsule>
                     </li>
                   ))}
                   {unconfiguredSubscriptionAccounts.map(({ account, accountId, enabled }) => (
                     <li key={`${account.provider}:${accountId}`} className="openbitfun-model-settings__import-item" data-account-id={accountId}>
-                      <Button size="sm" variant="outline" onClick={() => setShowSubscriptionManager(true)}>
-                        {subscriptionName(account)} · {account.account || t('subscriptionAuth.accountIdentityUnavailable')}
-                        {accountId !== account.provider ? ` · ${t('subscriptionAuth.accountMarker', { marker: accountId.slice(-8) })}` : ''}
-                        {!enabled ? ` · ${t('subscriptionAuth.pool.disabled')}`
-                          : account.vault_unavailable ? ` · ${t('subscriptionAuth.accountState.vaultUnavailable')}`
-                            : account.reauthentication_required ? ` · ${t('subscriptionAuth.accountState.reauthenticationRequired')}`
-                              : !account.connected ? ` · ${t('subscriptionAuth.notSignedIn')}` : ''}
+                      <Button size="sm" variant="outline" onClick={() => { setSubscriptionDialogMode('accounts'); setShowSubscriptionManager(true); }}>
+                        {subscriptionName(account)} · {subscriptionAccountDescriptor(account, accountId, enabled)}
                       </Button>
                     </li>
                   ))}
-                </ul>
+                </SubscriptionCapsuleList>
               ) : !modelConfigReady ? pendingConfigSummary
                 : isLoadingSubscriptions ? <ConfigLoadingState label={t('subscriptionAuth.loadingAccount')} variant="list" />
                   : !subscriptionLoadError && <span className="openbitfun-model-settings__pool-caption">{t('acquisition.noneImported')}</span>}
             </div>
           </ConfigPageRow>
+          <ImageGenerationAcquisitionRow settings={imageSettings} />
         </ConfigPageSection>
 
         <ConfigPageSection title={t('sections.selectionModes')}>
           <ConfigPageRow className="openbitfun-model-settings__mode-row" label={t('selectionModes.smart')} description={t('selectionModes.smartHint')} align="center">
-            <StatusPill tone="neutral">{t('selectionModes.unavailable')}</StatusPill>
+            <Button size="sm" data-testid="settings-smart-mode-configure" disabled={!modelConfigReady || !routerAvailable}
+              onClick={() => { if (routerAvailable) setRouterSettingsScope(getActiveSurfaceScope()); }}>
+              {t(routerAvailable ? 'selectionModes.configure' : 'selectionModes.unavailable')}
+            </Button>
           </ConfigPageRow>
 
         </ConfigPageSection>
-
-        <ModelPoolsSection models={aiModels} />
 
         <div>
           <ConfigPageSection title={t('sections.pool')} bodySurface={false}
@@ -4767,6 +5117,7 @@ const ModelSettingsPage: React.FC = () => {
             )}>
             <div className="openbitfun-model-settings__pool-slots">
               <DefaultModelConfig compact models={aiModels} defaultModels={poolDefaults}
+                imageGenerationSlot={<ImageGenerationDefaultSlot settings={imageSettings} />}
                 loading={isConfigLoading} disabled={configLoadError} onDefaultModelsChange={setPoolDefaults} />
             </div>
             {hasSuspendedEditorDraft && (
@@ -4779,11 +5130,12 @@ const ModelSettingsPage: React.FC = () => {
                 onChange={event => setPoolQuery(event.target.value)} placeholder={t('pool.search')}
                 aria-label={t('pool.search')} />
               <Select size="sm" value={poolCapability} aria-label={t('pool.capabilityFilter')}
-                onValueChange={value => setPoolCapability(String(value) as ModelCapability | '')}
+                onValueChange={value => setPoolCapability(String(value) as ModelCapability | 'image_generation' | '')}
                 options={[
                   { value: '', label: t('pool.allCapabilities') },
                   { value: 'text_chat', label: t('capabilities.text_chat') },
                   { value: 'image_understanding', label: t('capabilities.image_understanding') },
+                  { value: 'image_generation', label: tMedia('title') },
                   { value: 'speech_recognition', label: t('capabilities.speech_recognition') },
                   { value: 'function_calling', label: t('capabilities.function_calling') },
                 ]} />
@@ -4794,12 +5146,19 @@ const ModelSettingsPage: React.FC = () => {
             </div>
             {!modelConfigReady ? (
               renderSectionLoadState(isConfigLoading ? 'loading' : 'error', loadConfig)
-            ) : aiModels.length > 0 ? (
+            ) : aiModels.length + imageSettings.media.image_services.length > 0 ? (
               <>
-                {visiblePoolModels.length > 0 ? (
+                {visiblePoolModels.length + visibleImageModels.length > 0 ? (
                   <div className="openbitfun-model-settings__pool-grid" data-openbitfun-component="model-settings"
                     data-openbitfun-part="collection" data-testid="settings-model-pool">
                     {visiblePoolModels.map(config => renderModelCollectionItem(config, 'card'))}
+                    {visibleImageModels.map(service => <ImageGenerationModelCard key={`image:${service.id}`} settings={imageSettings} service={service}
+                      actions={<ModelPoolCardActions modelLabel={service.name || service.model_name || 'ChatGPT'} enabled={service.enabled}
+                        disabled={imageSettings.saving || Boolean(imageSettings.testingId)}
+                        isTesting={imageSettings.testingId === service.id} connectionTestSupported={connectionTestSupported}
+                        testLabel={tMedia('wizard.test.billed')} onTest={() => void imageSettings.test(service)}
+                        onEdit={() => imageSettings.openEdit(service)} onDelete={() => void imageSettings.remove(service)}
+                        onEnabledChange={enabled => void imageSettings.toggle(service, enabled)} />} />)}
                   </div>
                 ) : (
                   <ConfigEmptyState icon={<Wifi aria-hidden="true" />} description={t('pool.noMatches')}
@@ -4809,17 +5168,18 @@ const ModelSettingsPage: React.FC = () => {
             ) : (
               <ConfigEmptyState data-openbitfun-component="model-settings" data-openbitfun-part="empty"
                 icon={<Wifi aria-hidden="true" />} description={t('pool.empty')}
-                actions={<Button size="sm" onClick={() => setShowSubscriptionManager(true)}>{t('acquisition.import')}</Button>} />
+                actions={<Button size="sm" onClick={() => { setSubscriptionDialogMode('import'); setShowSubscriptionManager(true); }} leadingIcon={<Icon name="plus" size="sm" />}>{t('acquisition.addSubscription')}</Button>} />
             )}
           </ConfigPageSection>
         </div>
+
+        <ModelPoolsSection models={aiModels} />
 
         <Disclosure summary={t('sections.more')} className="openbitfun-model-settings__more-settings"
           contentInnerClassName="openbitfun-model-settings__more-content">
           <div className="openbitfun-model-settings__advanced-sections">
             <ConfigPageSection
               title={t('streamIdleTimeout.title')}
-              description={t('streamIdleTimeout.effectiveNextRound')}
             >
               <ConfigPageRow
                 label={streamTtftTimeoutLabel}
@@ -4866,7 +5226,6 @@ const ModelSettingsPage: React.FC = () => {
 
             <ConfigPageSection
               title={tDefault('sections.proxy')}
-              description={t('proxy.enableHint')}
             >
               <ConfigPageRow label={t('proxy.enable')} align="center">
                 {proxyLoadState === 'ready' ? <Switch
@@ -4924,29 +5283,54 @@ const ModelSettingsPage: React.FC = () => {
         </Disclosure>
       </ConfigPageContent>
 
+      <ImageGenerationDialogs settings={imageSettings} />
+
       <Dialog open={showSubscriptionManager}
         className="openbitfun-model-settings__subscription-dialog"
-        onOpenChange={open => { if (!open && !loggingInProvider) setShowSubscriptionManager(false); }} size="xl">
+        preset="panel"
+        onOpenChange={open => {
+          if (open || loggingInProvider) return;
+          setShowSubscriptionManager(false);
+          if (subscriptionDialogMode === 'import') {
+            setSubscriptionLoginPanel(null);
+            setSubscriptionLoginAccountId(null);
+          }
+        }}>
         <DialogHeader>
           <DialogHeading>
-            <DialogTitle>{t('acquisition.importTitle')}</DialogTitle>
-            <DialogDescription>{t('subscriptionAuth.sectionDescription')}</DialogDescription>
+            <DialogTitle>{subscriptionDialogMode === 'import' && subscriptionLoginPanel
+              ? t('subscriptionAuth.loginTitle', { provider: t(`subscriptionAuth.products.${isZcodeProvider(subscriptionLoginPanel.provider) ? 'zcode' : subscriptionLoginPanel.provider}`) })
+              : t(subscriptionDialogMode === 'import' ? 'acquisition.importTitle' : 'subscriptionAuth.manageAccount')}</DialogTitle>
           </DialogHeading>
           <DialogHeaderActions>
-            <Tooltip content={t('subscriptionAuth.rescan')}>
+            {subscriptionDialogMode === 'accounts' && <Tooltip content={t('subscriptionAuth.rescan')}>
               <IconButton size="sm" aria-label={t('subscriptionAuth.rescan')}
                 onClick={() => void refreshSubscriptionAccounts(true)} disabled={isLoadingSubscriptions}
                 icon={<Icon name="refresh" size="sm" />} />
-            </Tooltip>
+            </Tooltip>}
             <DialogClose disabled={!!loggingInProvider} />
           </DialogHeaderActions>
         </DialogHeader>
         <DialogBody>
-          {renderSubscriptionManagerContent()}
+          {subscriptionDialogMode === 'accounts' ? (
+            <SubscriptionProviderBrowser key={accountSurface.key('subscription-browser')}
+              disabled={!!loggingInProvider}
+              providers={groupSubscriptionServices(availableSubscriptionAccounts.filter(item => item.account.connected).map(item => item.account)).map(group => ({
+                value: isZcodeProvider(group[0].provider) ? 'zcode' : group[0].provider,
+                label: subscriptionName(group[0]),
+                icon: getProductBrandIcon(group[0].provider)
+                  ? <ProductBrandIcon productId={group[0].provider} size="100%" /> : undefined,
+              }))}>
+              {filter => renderSubscriptionManagerContent(undefined, filter)}
+            </SubscriptionProviderBrowser>
+          ) : renderSubscriptionManagerContent()}
         </DialogBody>
       </Dialog>
 
-      <Dialog open={showProviderManager} onOpenChange={setShowProviderManager} size="xl">
+      {routerAvailable && routerSettingsScope?.isCurrent() && <ModelRouterSettings models={aiModels} initialStatus={routerAvailability?.status}
+        onClose={() => setRouterSettingsScope(null)} onSaved={() => { void loadConfig(); }} />}
+
+      <Dialog open={showProviderManager} onOpenChange={setShowProviderManager} preset="panel">
         <DialogHeader>
           <DialogHeading><DialogTitle>{t('pool.manageConnections')}</DialogTitle></DialogHeading>
           <DialogClose />
@@ -4956,7 +5340,6 @@ const ModelSettingsPage: React.FC = () => {
             className="openbitfun-model-settings__models-section"
             bodySurface={false}
             title={tDefault('sections.providers')}
-            description={t('providersDescription')}
             extra={(
               <Tooltip content={t('actions.addProvider')}>
                 <IconButton
@@ -5064,13 +5447,13 @@ const ModelSettingsPage: React.FC = () => {
         </DialogBody>
       </Dialog>
 
-      <Dialog open={showTagSyncNotice} onOpenChange={setShowTagSyncNotice} size="sm">
+      <Dialog open={showTagSyncNotice} onOpenChange={setShowTagSyncNotice} preset="panel">
         <DialogHeader>
           <DialogHeading><DialogTitle>{t('pool.syncTags')}</DialogTitle></DialogHeading>
           <DialogClose />
         </DialogHeader>
         <DialogBody><p>{t('pool.recommendationsUnavailable')}</p></DialogBody>
-        <DialogFooter>
+        <DialogFooter appearance="floating">
           <Button size="sm" variant="primary" onClick={() => setShowTagSyncNotice(false)}>{t('pool.acknowledge')}</Button>
         </DialogFooter>
       </Dialog>
@@ -5078,18 +5461,20 @@ const ModelSettingsPage: React.FC = () => {
       <Dialog
         open={showModelsDevDetails}
         onOpenChange={(nextOpen) => { if (!nextOpen) setShowModelsDevDetails(false); }}
-        size="sm"
+        preset="panel"
       >
         <DialogHeader>
           <DialogHeading>
             <DialogTitle>{t('modelsDevCatalog.detailsTitle')}</DialogTitle>
           </DialogHeading>
-          <Tooltip content={t('modelsDevCatalog.refreshNow')}>
-            <IconButton size="sm" aria-label={t('modelsDevCatalog.refreshNow')}
-              loading={isRefreshingModelsDev} onClick={() => void handleRefreshModelsDev()}
-              icon={<Icon name="refresh" size="sm" />} />
-          </Tooltip>
-          <DialogClose />
+          <DialogHeaderActions>
+            <Tooltip content={t('modelsDevCatalog.refreshNow')}>
+              <IconButton size="sm" aria-label={t('modelsDevCatalog.refreshNow')}
+                loading={isRefreshingModelsDev} onClick={() => void handleRefreshModelsDev()}
+                icon={<Icon name="refresh" size="sm" />} />
+            </Tooltip>
+            <DialogClose />
+          </DialogHeaderActions>
         </DialogHeader>
         <DialogBody inset="none">
           <div className="openbitfun-model-settings__catalog-details">
@@ -5171,12 +5556,12 @@ const ModelSettingsPage: React.FC = () => {
       <Dialog
         open={!!subscriptionLogoutRequest}
         onOpenChange={(nextOpen) => { if (!nextOpen) setSubscriptionLogoutRequest(null); }}
-        size="sm"
+        preset="panel"
         closeOnPointerOutside={false}
       >
         <DialogHeader>
           <DialogHeading>
-            <DialogTitle>{t('subscriptionAuth.logoutConfirmTitle')}</DialogTitle>
+            <DialogTitle>{t(subscriptionRemovalCopy.title)}</DialogTitle>
           </DialogHeading>
           <DialogClose />
         </DialogHeader>
@@ -5198,10 +5583,10 @@ const ModelSettingsPage: React.FC = () => {
                 </ul>
               </ScrollArea>
             )}
-            <p>{t('subscriptionAuth.logoutConsequence')}</p>
+            <p>{t(subscriptionRemovalCopy.consequence)}</p>
           </div>
         </DialogBody>
-        <DialogFooter>{(
+        <DialogFooter appearance="floating">{(
           <>
             <Button
               size="sm"
@@ -5216,7 +5601,7 @@ const ModelSettingsPage: React.FC = () => {
               tone="danger"
               onClick={() => void confirmSubscriptionLogout()}
             >
-              {t('subscriptionAuth.confirmLogout')}
+              {t(subscriptionRemovalCopy.confirm)}
             </Button>
           </>
         )}</DialogFooter>
@@ -5230,61 +5615,61 @@ const ModelSettingsPage: React.FC = () => {
           }
         }}
         className="openbitfun-model-settings__editor-dialog"
-        size={editingConfig?.id ? 'lg' : 'xl'}
+        preset="panel"
       >
-        <DialogHeader className={modelPanelDraft && !reasoningPanelDraft
-          ? 'openbitfun-model-settings__model-editor-header'
-          : undefined}>
-          <ToolbarGroup
-            className="openbitfun-model-settings__editor-heading-group"
-            gap={modelPanelDraft && !reasoningPanelDraft ? 'sm' : 'md'}
-          >
-            {(modelPanelDraft || managingSubscriptionProvider) && !reasoningPanelDraft && (
+        <DialogHeader>
+          {(modelPanelDraft || managingSubscriptionProvider) && !reasoningPanelDraft && (
+            <DialogHeaderLeading>
               <IconButton
                 variant="quiet"
-                size={modelPanelDraft ? 'xs' : 'sm'}
+                size="sm"
                 aria-label={t('actions.back')}
                 data-testid="settings-model-back-btn"
                 icon={<Icon name="chevron-left" size="sm" />}
                 onClick={managingSubscriptionProvider ? finishSubscriptionManagement : finishModelPanel}
                 disabled={isEditorSaving || !!loggingInProvider}
               />
-            )}
-            <DialogHeading>
-              <DialogTitle>{managingSubscriptionProvider
-                ? t('subscriptionAuth.manageAccount')
-                : reasoningPanelDraft
-                ? t('reasoningPresets.dialogTitle', {
-                  provider: editingConfig?.name?.trim()
-                    || currentTemplate?.name
-                    || editingConfig?.provider
-                    || '',
-                  model: reasoningPanelDraft.modelName,
-                })
-                : modelPanelDraft && editingConfig
-                  ? t('modelEditorTitle', {
-                    model: modelPanelDraft.modelName || t('editModel'),
-                    provider: getProviderDisplayName(editingConfig),
-                  })
-                : singleModelEditorDraft
-                  ? singleModelEditorDraft.modelName || t('editModel')
-                  : (providerIdentityLocked
-                    ? t('editProvider')
-                    : (currentTemplate ? `${t('newProvider')} - ${currentTemplate.name}` : t('newProvider')))}</DialogTitle>
-              {editingConfig && !modelPanelDraft && (singleModelEditorDraft || managingSubscriptionProvider) && !reasoningPanelDraft && (
-                <DialogDescription>{getProviderDisplayName(editingConfig)}</DialogDescription>
-              )}
-            </DialogHeading>
-          </ToolbarGroup>
-          {managingSubscriptionProvider && (
-            <IconButton size="sm" aria-label={t('subscriptionAuth.rescan')}
-              onClick={() => void refreshSubscriptionAccounts(true)} disabled={isLoadingSubscriptions || !!loggingInProvider}
-              icon={<Icon name="refresh" size="sm" />} />
+            </DialogHeaderLeading>
           )}
-          <DialogClose disabled={isEditorSaving || !!(managingSubscriptionProvider && loggingInProvider)} />
+          <DialogHeading>
+            <DialogTitle className={showProviderBrandHeader ? 'sr-only' : undefined}>{managingSubscriptionProvider
+              ? t('subscriptionAuth.manageAccount')
+              : reasoningPanelDraft
+              ? t('reasoningPresets.dialogTitle', {
+                provider: editingConfig?.name?.trim()
+                  || currentTemplate?.name
+                  || editingConfig?.provider
+                  || '',
+                model: reasoningPanelDraft.modelName,
+              })
+              : modelPanelDraft && editingConfig
+                ? t('modelEditorTitle', {
+                  model: modelPanelDraft.modelName || t('editModel'),
+                  provider: getProviderDisplayName(editingConfig),
+                })
+              : singleModelEditorDraft
+                ? singleModelEditorDraft.modelName || t('editModel')
+                : (providerIdentityLocked
+                  ? t('editProvider')
+                  : (currentTemplate ? `${t('newProvider')} - ${currentTemplate.name}` : t('newProvider')))}</DialogTitle>
+            {showProviderBrandHeader && <div className="openbitfun-model-settings__provider-editor-brand"
+              role={editorUsesSubscription ? 'img' : 'heading'} aria-level={editorUsesSubscription ? undefined : 2}
+              aria-label={editorProviderName} data-testid="settings-provider-editor-brand">
+              {!editorUsesSubscription ? editorProviderName : editorBrandId && getProductBrandIcon(editorBrandId)
+                ? <ProductBrandIcon productId={editorBrandId} size={64} />
+                : <span aria-hidden="true">{editorProviderName.slice(0, 1)}</span>}
+            </div>}
+          </DialogHeading>
+          <DialogHeaderActions>
+            {managingSubscriptionProvider && (
+              <IconButton size="sm" aria-label={t('subscriptionAuth.rescan')}
+                onClick={() => void refreshSubscriptionAccounts(true)} disabled={isLoadingSubscriptions || !!loggingInProvider}
+                icon={<Icon name="refresh" size="sm" />} />
+            )}
+            <DialogClose disabled={isEditorSaving || !!(managingSubscriptionProvider && loggingInProvider)} />
+          </DialogHeaderActions>
         </DialogHeader>
         <DialogBody
-          inset="none"
           aria-busy={isEditorSaving}
           {...(isEditorSaving ? { inert: '' } : {})}
         >
@@ -5347,7 +5732,7 @@ const ModelSettingsPage: React.FC = () => {
                   onClick={() => modelPanelDraft ? finishModelPanel() : void handleSave()}
                   loading={isEditorSaving}
                 >
-                  {t(modelPanelDraft ? 'actions.done' : 'actions.save')}
+                  {t('actions.save')}
                 </Button>
               </>
             )}
@@ -5358,7 +5743,8 @@ const ModelSettingsPage: React.FC = () => {
         open={draftCloseConfirmOpen}
         onOpenChange={(open) => { if (!open) setDraftCloseConfirmOpen(false); }}
         onConfirm={preserveEditingDraftAndClose}
-        onSecondary={closeEditingModal}
+        onSecondary={discardEditingDraftAndClose}
+        secondaryActionPlacement="start"
         title={t('draftClose.title')}
         message={t('draftClose.message')}
         confirmText={t('draftClose.keepAndClose')}
@@ -5381,6 +5767,7 @@ const ModelSettingsPage: React.FC = () => {
         type="warning"
       />
       <ConfirmDialog
+        anchor={deleteRequest?.kind === 'model' ? deleteAnchor : undefined}
         open={!!deleteRequest}
         onOpenChange={(open) => { if (!open) setDeleteRequest(null); }}
         onConfirm={handleDelete}

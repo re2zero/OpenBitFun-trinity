@@ -175,10 +175,9 @@ test('openbitfun sync mirrors both products and their checksums', () => {
   assert.match(syncScript, /WEBSITE_RELEASE_DIR.*linux-binaries-v1\.json/);
   assert.match(syncScript, /mirror_dispatch_macos_cli_archives/);
   assert.match(syncScript, /x86_64-apple-darwin aarch64-apple-darwin/);
-  assert.match(syncScript, /WEBSITE_RELEASE_DIR.*relay-image\.json/);
 });
 
-test('release sync pins Relay and Linux metadata to the updater release during latest rotation', (t) => {
+test('release sync pins Linux metadata to the updater release during latest rotation', (t) => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'openbitfun-release-metadata-'));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const urls = path.join(temp, 'urls');
@@ -187,7 +186,6 @@ test('release sync pins Relay and Linux metadata to the updater release during l
     source "$SYNC_SCRIPT"
     flock() { return 0; }
     curl() { printf '%s' "$TEST_LATEST_JSON"; }
-    mirror_relay_image_descriptor() { printf '%s\\n' "$GITHUB_RELAY_IMAGE_URL" >> "$TEST_URLS"; }
     mirror_linux_binaries() { printf '%s\\n' "$GITHUB_LINUX_BINARIES_URL" >> "$TEST_URLS"; }
     mirror_dispatch_macos_cli_archives() { :; }
     download_asset() { :; }
@@ -211,7 +209,7 @@ test('release sync pins Relay and Linux metadata to the updater release during l
   });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(fs.readFileSync(urls, 'utf8').trim().split('\n'), [
-    `${releaseBase}/relay-image.json`, `${releaseBase}/linux-binaries-v1.json`,
+    `${releaseBase}/linux-binaries-v1.json`,
   ]);
 });
 
@@ -488,13 +486,9 @@ test('pruning keeps the two newest SemVer releases and drops a newer-looking bet
   fs.rmSync(temp, { recursive: true, force: true });
 });
 
-test('openbitfun sync lock and cron use the in-repo script, not a server-only copy', () => {
+test('openbitfun sync uses the in-repo script and an overridable lock', () => {
   const syncScript = fs.readFileSync(
     path.join(repoRoot, 'scripts/openbitfun-release-sync.sh'),
-    'utf8'
-  );
-  const cronFile = fs.readFileSync(
-    path.join(repoRoot, 'deploy/openbitfun-host/release-sync.cron'),
     'utf8'
   );
   assert.match(
@@ -511,16 +505,6 @@ test('openbitfun sync lock and cron use the in-repo script, not a server-only co
     syncScript,
     /LOCK_FILE="\/root\/repos\/OpenBitFun-AutoUpdate\/sync\.lock"/,
     'a hardcoded AutoUpdate lock forces every new host to recreate a server-only tree'
-  );
-  assert.match(
-    cronFile,
-    /\/root\/repos\/OpenBitFun\/scripts\/openbitfun-release-sync\.sh/,
-    'installed crontab must invoke the OpenBitFun checkout, not a detached copy'
-  );
-  assert.doesNotMatch(
-    cronFile,
-    /OpenBitFun-AutoUpdate/,
-    'the crontab file must not revive the server-only AutoUpdate copy'
   );
   assert.match(
     syncScript,

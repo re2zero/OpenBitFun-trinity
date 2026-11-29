@@ -16,11 +16,8 @@ import { createLogger } from '@/shared/utils/logger';
 import { sendDebugProbe } from '@/shared/utils/debugProbe';
 import { elapsedMs, nowMs } from '@/shared/utils/timing';
 import { globalEventBus } from '@/infrastructure/event-bus';
-import { isSamePath } from '@/shared/utils/pathUtils';
-import {
-  isPeerDeviceModeActive,
-  PEER_MODE_FILE_SYNC_POLL_MS,
-} from '@/infrastructure/peer-device/peerModeFlag';
+import { dirnameAbsolutePath, isSamePath } from '@/shared/utils/pathUtils';
+import { startEditorFileSyncPolling } from '../utils/fileSyncPolling';
 import { LoadingState } from '@openbitfun/ui';
 import { useI18n } from '@/infrastructure/i18n';
 import {
@@ -39,9 +36,6 @@ import 'katex/dist/katex.min.css';
 import 'highlight.js/styles/github-dark.css';
 
 const log = createLogger('MarkdownEditor');
-
-
-const FILE_SYNC_POLL_INTERVAL_MS = 1000;
 
 function getPollOffsetMs(filePath: string): number {
   let hash = 0;
@@ -145,15 +139,7 @@ const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     hasChangesRef.current = hasChanges;
   }, [hasChanges]);
 
-  const basePath = React.useMemo(() => {
-    if (!filePath) return undefined;
-    const normalizedPath = filePath.replace(/\\/g, '/');
-    const lastSlashIndex = normalizedPath.lastIndexOf('/');
-    if (lastSlashIndex >= 0) {
-      return normalizedPath.substring(0, lastSlashIndex);
-    }
-    return undefined;
-  }, [filePath]);
+  const basePath = filePath ? dirnameAbsolutePath(filePath).replace(/\\/g, '/') || undefined : undefined;
 
   useEffect(() => {
     isUnmountedRef.current = false;
@@ -418,35 +404,10 @@ const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     if (!filePath || !isActiveTab) {
       return;
     }
-    const tick = () => {
-      void checkMarkdownDisk();
-    };
-    const pollOffsetMs = getPollOffsetMs(filePath);
-    const pollIntervalMs = isPeerDeviceModeActive()
-      ? PEER_MODE_FILE_SYNC_POLL_MS
-      : FILE_SYNC_POLL_INTERVAL_MS;
-    let intervalId: number | null = null;
-    const timeoutId = window.setTimeout(() => {
-      tick();
-      intervalId = window.setInterval(tick, pollIntervalMs + pollOffsetMs);
-    }, 250 + pollOffsetMs);
-    const onPeerModeChanged = () => {
-      if (intervalId !== null) {
-        window.clearInterval(intervalId);
-      }
-      const nextIntervalMs = isPeerDeviceModeActive()
-        ? PEER_MODE_FILE_SYNC_POLL_MS
-        : FILE_SYNC_POLL_INTERVAL_MS;
-      intervalId = window.setInterval(tick, nextIntervalMs + pollOffsetMs);
-    };
-    window.addEventListener('peer-mode:changed', onPeerModeChanged);
-    return () => {
-      window.clearTimeout(timeoutId);
-      if (intervalId !== null) {
-        window.clearInterval(intervalId);
-      }
-      window.removeEventListener('peer-mode:changed', onPeerModeChanged);
-    };
+    return startEditorFileSyncPolling(
+      () => { void checkMarkdownDisk(); },
+      getPollOffsetMs(filePath),
+    );
   }, [checkMarkdownDisk, filePath, isActiveTab]);
 
   useEffect(() => {

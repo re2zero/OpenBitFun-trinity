@@ -16,6 +16,7 @@ use super::persistence::{
 use super::WorktreeTopologyFreshness;
 use crate::infrastructure::storage::{PersistenceService, StorageOptions};
 use crate::infrastructure::{try_get_path_manager_arc, PathManager};
+use crate::legacy_migration::legacy_assistant_workspace_root;
 use crate::service::bootstrap::{
     ensure_workspace_gitignore_ignores_openbitfun, initialize_workspace_persona_files,
 };
@@ -33,7 +34,7 @@ use log::{info, warn};
 use openbitfun_core_types::product_identity::product_id;
 use openbitfun_services_core::workspace_identity::{
     canonicalize_local_workspace_root, local_workspace_roots_equal,
-    normalize_remote_workspace_path, remote_workspace_stable_id,
+    normalize_remote_workspace_path, remote_workspace_stable_id_for_connection,
 };
 
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs;
 use tokio::sync::RwLock;
+
+#[cfg(feature = "workspace-icons")]
+#[path = "icons.rs"]
+mod icons;
 
 const MAX_WORKSPACE_NAME_CHARS: usize = 80;
 
@@ -67,6 +72,8 @@ pub struct WorkspaceCreateOptions {
     pub scan_options: ScanOptions,
     pub auto_set_current: bool,
     pub add_to_recent: bool,
+    /// See [`crate::service::workspace::manager::WorkspaceOpenOptions::promote_if_opened`].
+    pub promote_if_opened: bool,
     pub workspace_kind: WorkspaceKind,
     pub assistant_id: Option<String>,
     pub display_name: Option<String>,
@@ -94,6 +101,7 @@ impl Default for WorkspaceCreateOptions {
             scan_options: ScanOptions::default(),
             auto_set_current: true,
             add_to_recent: true,
+            promote_if_opened: true,
             workspace_kind: WorkspaceKind::Normal,
             assistant_id: None,
             display_name: None,
@@ -133,6 +141,43 @@ struct AssistantWorkspaceDescriptor {
     path: PathBuf,
     assistant_id: Option<String>,
     display_name: String,
+}
+
+/// Assistant workspace layout check against one personal-assistant root.
+///
+/// A path belongs to the layout when it is the default `<root>/workspace`
+/// directory or a named `<root>/workspace-<id>` sibling. Comparison is
+/// literal, matching how those directories are created and how their paths
+/// are persisted in workspace records; the directory does not need to exist.
+/// The current root and the pre-rename root are checked with the same layout
+/// rules, so records written before the brand migration stay recognizable.
+fn assistant_descriptor_in_root(
+    path: &Path,
+    assistant_root: &Path,
+) -> Option<AssistantWorkspaceDescriptor> {
+    if path == assistant_root.join("workspace") {
+        return Some(AssistantWorkspaceDescriptor {
+            path: path.to_path_buf(),
+            assistant_id: None,
+            display_name: WorkspaceService::assistant_display_name(None),
+        });
+    }
+
+    if path.parent()? != assistant_root {
+        return None;
+    }
+
+    let file_name = path.file_name()?.to_string_lossy();
+    let assistant_id = file_name.strip_prefix("workspace-")?;
+    if assistant_id.trim().is_empty() {
+        return None;
+    }
+
+    Some(AssistantWorkspaceDescriptor {
+        path: path.to_path_buf(),
+        assistant_id: Some(assistant_id.to_string()),
+        display_name: WorkspaceService::assistant_display_name(Some(assistant_id)),
+    })
 }
 
 impl WorkspaceService {
@@ -230,9 +275,15 @@ impl WorkspaceService {
                     return;
                 };
 
+                let identity_host =
+                    openbitfun_services_core::workspace_identity::ssh_workspace_identity_host(
+                        ssh_host,
+                        workspace.remote_ssh_connection_id(),
+                        &workspace.root_path.to_string_lossy(),
+                    );
                 self.runtime_service
                     .ensure_remote_workspace_runtime(
-                        ssh_host,
+                        &identity_host,
                         &workspace.root_path.to_string_lossy(),
                     )
                     .await
@@ -539,7 +590,11 @@ impl WorkspaceService {
                 display_name,
                 remote_connection_id: Some(connection_id.to_string()),
                 remote_ssh_host: Some(host.clone()),
-                stable_workspace_id: Some(remote_workspace_stable_id(&host, &path)),
+                stable_workspace_id: Some(remote_workspace_stable_id_for_connection(
+                    &host,
+                    Some(connection_id),
+                    &path,
+                )),
                 ..Default::default()
             };
             return WorkspaceInfo::new_without_worktree(PathBuf::from(path), options).await;
@@ -626,7 +681,7 @@ impl WorkspaceService {
         &self,
         known: &WorkspaceInfo,
     ) -> OpenBitFunResult<WorkspaceInfo> {
-        self.open_known_remote_workspace_with_rebind(known, RemoteConnectionRebind::Reject)
+        self.open_known_remote_workspace_with_rebind(known, RemoteConnectionRebind::Reject, false)
             .await
     }
 
@@ -634,6 +689,7 @@ impl WorkspaceService {
         &self,
         known: &WorkspaceInfo,
         remote_connection_rebind: RemoteConnectionRebind,
+        promote_if_opened: bool,
     ) -> OpenBitFunResult<WorkspaceInfo> {
         let connection_id = known.remote_ssh_connection_id().ok_or_else(|| {
             OpenBitFunError::service(format!(
@@ -656,6 +712,7 @@ impl WorkspaceService {
 
         let remote_path = normalize_remote_workspace_path(&known.root_path.to_string_lossy());
         let options = WorkspaceCreateOptions {
+            promote_if_opened,
             workspace_kind: WorkspaceKind::Remote,
             display_name: Some(known.name.clone()),
             remote_connection_id: Some(connection_id.to_string()),
@@ -1380,6 +1437,7 @@ impl WorkspaceService {
                 scan_options: ScanOptions::default(),
                 auto_set_current: existing_workspace.status == WorkspaceStatus::Active,
                 add_to_recent: false,
+                promote_if_opened: false,
                 workspace_kind: existing_workspace.workspace_kind.clone(),
                 assistant_id: existing_workspace.assistant_id.clone(),
                 display_name: Some(existing_workspace.name.clone()),
@@ -1410,6 +1468,22 @@ impl WorkspaceService {
 
         {
             let mut manager = self.manager.write().await;
+            // A scan may await filesystem IO while another controller changes the icon.
+            // Preserve the latest opaque icon value, including future versions.
+            if let Some(value) = manager
+                .get_workspaces()
+                .get(workspace_id)
+                .and_then(|workspace| {
+                    workspace
+                        .metadata
+                        .get(openbitfun_core_types::workspace_icon::WORKSPACE_ICON_METADATA_KEY)
+                })
+            {
+                new_workspace.metadata.insert(
+                    openbitfun_core_types::workspace_icon::WORKSPACE_ICON_METADATA_KEY.into(),
+                    value.clone(),
+                );
+            }
             manager
                 .get_workspaces_mut()
                 .insert(workspace_id.to_string(), new_workspace.clone());
@@ -1902,6 +1976,7 @@ impl WorkspaceService {
             warnings: Vec::new(),
         };
 
+        super::legacy_compat::pin_legacy_port_scoped_identities(&export.workspaces);
         let mut manager = self.manager.write().await;
 
         for workspace in export.workspaces {
@@ -2039,6 +2114,7 @@ impl WorkspaceService {
                     || !self.is_miniapp_owned_path(&workspace.root_path)
             });
 
+            super::legacy_compat::pin_legacy_port_scoped_identities(data.workspaces.values());
             let mut manager = self.manager.write().await;
             *manager.get_workspaces_mut() = data.workspaces;
             manager.restore_assistant_name_sequence(data.assistant_name_sequence);
@@ -2075,6 +2151,7 @@ impl WorkspaceService {
             scan_options: options.scan_options.clone(),
             auto_set_current: options.auto_set_current,
             add_to_recent: options.add_to_recent,
+            promote_if_opened: options.promote_if_opened,
             workspace_kind: options.workspace_kind.clone(),
             assistant_id: options.assistant_id.clone(),
             display_name: options.display_name.clone(),
@@ -2127,31 +2204,7 @@ impl WorkspaceService {
     }
 
     fn assistant_descriptor_from_path(&self, path: &Path) -> Option<AssistantWorkspaceDescriptor> {
-        let default_workspace = self.path_manager.default_assistant_workspace_dir(None);
-        if path == default_workspace {
-            return Some(AssistantWorkspaceDescriptor {
-                path: path.to_path_buf(),
-                assistant_id: None,
-                display_name: Self::assistant_display_name(None),
-            });
-        }
-
-        let assistant_root = self.path_manager.assistant_workspace_base_dir(None);
-        if path.parent()? != assistant_root {
-            return None;
-        }
-
-        let file_name = path.file_name()?.to_string_lossy();
-        let assistant_id = file_name.strip_prefix("workspace-")?;
-        if assistant_id.trim().is_empty() {
-            return None;
-        }
-
-        Some(AssistantWorkspaceDescriptor {
-            path: path.to_path_buf(),
-            assistant_id: Some(assistant_id.to_string()),
-            display_name: Self::assistant_display_name(Some(assistant_id)),
-        })
+        assistant_descriptor_in_root(path, &self.path_manager.assistant_workspace_base_dir(None))
     }
 
     fn normalize_workspace_options_for_path(
@@ -2167,8 +2220,9 @@ impl WorkspaceService {
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                 {
-                    options.stable_workspace_id = Some(remote_workspace_stable_id(
+                    options.stable_workspace_id = Some(remote_workspace_stable_id_for_connection(
                         ssh_host,
+                        options.remote_connection_id.as_deref(),
                         &normalize_remote_workspace_path(&path.to_string_lossy()),
                     ));
                 }
@@ -2386,6 +2440,21 @@ impl WorkspaceService {
         self.assistant_descriptor_from_path(path).is_some()
     }
 
+    /// Returns whether a path is an assistant workspace record the product can
+    /// still manage: either the current layout or the pre-rename layout left
+    /// behind by the brand migration. Deletion and reset guards must accept
+    /// both so a pre-migration record stays an explicit user action
+    /// instead of being rejected as an unmanaged path.
+    pub fn is_manageable_assistant_workspace_path(&self, path: &Path) -> bool {
+        self.is_assistant_workspace_path(path) || self.is_legacy_assistant_workspace_path(path)
+    }
+
+    fn is_legacy_assistant_workspace_path(&self, path: &Path) -> bool {
+        legacy_assistant_workspace_root().is_some_and(|assistant_root| {
+            assistant_descriptor_in_root(path, &assistant_root).is_some()
+        })
+    }
+
     /// Clears all persisted data.
     pub async fn clear_persistent_data(&self) -> OpenBitFunResult<()> {
         self.persistence
@@ -2477,8 +2546,22 @@ static GLOBAL_WORKSPACE_SERVICE: std::sync::OnceLock<Arc<WorkspaceService>> =
     std::sync::OnceLock::new();
 
 pub fn set_global_workspace_service(service: Arc<WorkspaceService>) {
+    #[cfg(feature = "agent-runtime")]
+    let paths = service.path_manager.clone();
     match GLOBAL_WORKSPACE_SERVICE.set(service) {
-        Ok(_) => info!("Global workspace service set"),
+        Ok(_) => {
+            info!("Global workspace service set");
+            #[cfg(feature = "agent-runtime")]
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    if let Err(e) =
+                        crate::service::snapshot::maintenance::retry_pending_deletions(&paths).await
+                    {
+                        warn!("Could not resume pending snapshot deletions: {e}");
+                    }
+                });
+            }
+        }
         Err(_) => info!("Global workspace service already exists, skipping set"),
     }
 }
@@ -3526,7 +3609,10 @@ mod tests {
 
         assert_eq!(
             tracked.id,
-            remote_workspace_stable_id("example-host", "/srv/openbitfun/project")
+            openbitfun_services_core::workspace_identity::remote_workspace_stable_id(
+                "example-host",
+                "/srv/openbitfun/project"
+            )
         );
         assert_eq!(tracked.root_path, remote_workspace_root);
         assert!(service.get_opened_workspaces().await.is_empty());
@@ -3787,6 +3873,183 @@ mod tests {
                 " Legacy TypeScript implementation ".to_string()
             )),
             Some("Legacy TypeScript implementation".to_string())
+        );
+    }
+
+    #[test]
+    fn assistant_layout_check_accepts_only_managed_layouts_under_its_root() {
+        let temp = tempfile::tempdir().expect("temp root");
+        let assistant_root = temp.path().join(".legacy-data").join("personal_assistant");
+
+        let named = assistant_root.join("workspace-abc");
+        assert_eq!(
+            assistant_descriptor_in_root(&named, &assistant_root)
+                .expect("named legacy layout should be recognized")
+                .assistant_id
+                .as_deref(),
+            Some("abc")
+        );
+        assert!(
+            assistant_descriptor_in_root(&assistant_root.join("workspace"), &assistant_root)
+                .is_some(),
+            "default legacy layout should be recognized"
+        );
+        assert!(
+            assistant_descriptor_in_root(&assistant_root.join("workspace-"), &assistant_root)
+                .is_none(),
+            "a blank assistant id must not be recognized"
+        );
+        assert!(
+            assistant_descriptor_in_root(
+                &temp
+                    .path()
+                    .join(".legacy-data")
+                    .join("other")
+                    .join("workspace-x"),
+                &assistant_root
+            )
+            .is_none(),
+            "directories outside the personal_assistant root must be rejected"
+        );
+        assert!(
+            assistant_descriptor_in_root(
+                &temp.path().join("Documents").join("foo"),
+                &assistant_root
+            )
+            .is_none(),
+            "unrelated directories must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn manageable_check_still_accepts_current_assistant_layout() {
+        let env = TestEnvironment::new();
+        let service = build_test_workspace_service(env.path_manager.clone()).await;
+        let assistant_root = env.path_manager.assistant_workspace_base_dir(None);
+        let named = assistant_root.join("workspace-current-id");
+
+        assert!(service.is_manageable_assistant_workspace_path(&named));
+        assert!(service.is_manageable_assistant_workspace_path(
+            &env.path_manager.default_assistant_workspace_dir(None)
+        ));
+        assert!(
+            !service.is_manageable_assistant_workspace_path(&named.join("child")),
+            "paths below an assistant workspace are not assistant workspaces"
+        );
+        assert!(!service
+            .is_manageable_assistant_workspace_path(&env.root.join("Documents").join("foo")));
+        assert_eq!(
+            service.is_manageable_assistant_workspace_path(&named),
+            service.is_assistant_workspace_path(&named),
+            "current-layout behavior must not regress"
+        );
+    }
+
+    #[tokio::test]
+    async fn manageable_check_accepts_legacy_assistant_roots() {
+        let env = TestEnvironment::new();
+        let service = build_test_workspace_service(env.path_manager.clone()).await;
+        let legacy_assistant_root =
+            legacy_assistant_workspace_root().expect("legacy assistant root");
+
+        assert!(
+            service.is_manageable_assistant_workspace_path(
+                &legacy_assistant_root.join("workspace-44e0e781")
+            ),
+            "pre-rename assistant workspaces must stay manageable"
+        );
+        assert!(
+            service
+                .is_manageable_assistant_workspace_path(&legacy_assistant_root.join("workspace")),
+            "the legacy default assistant workspace must stay manageable"
+        );
+        assert!(
+            !service.is_assistant_workspace_path(&legacy_assistant_root.join("workspace-44e0e781")),
+            "legacy paths must not be classified as current assistant workspaces"
+        );
+        assert!(
+            !service.is_manageable_assistant_workspace_path(
+                &legacy_assistant_root
+                    .parent()
+                    .expect("legacy data root")
+                    .join("other")
+                    .join("workspace-x")
+            ),
+            "directories outside the legacy personal_assistant root must be rejected"
+        );
+        assert!(
+            !service
+                .is_manageable_assistant_workspace_path(&env.root.join("Documents").join("foo")),
+            "unrelated directories must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_folder_open_promotes_project_while_selection_and_legacy_upgrade_preserve_order(
+    ) {
+        let env = TestEnvironment::new();
+        let service = build_test_workspace_service(env.path_manager.clone()).await;
+        service.ensure_assistant_workspaces().await.unwrap();
+        let assistant_id = service.get_opened_workspaces().await[0].id.clone();
+
+        let project_a_dir = env.create_workspace_dir("project-a");
+        let project_b_dir = env.create_workspace_dir("project-b");
+        let project_a = service.open_workspace(project_a_dir.clone()).await.unwrap();
+        let project_b = service.open_workspace(project_b_dir.clone()).await.unwrap();
+
+        let opened_ids =
+            |list: Vec<WorkspaceInfo>| list.into_iter().map(|w| w.id).collect::<Vec<_>>();
+        assert_eq!(
+            opened_ids(service.get_opened_workspaces().await),
+            vec![
+                assistant_id.clone(),
+                project_b.id.clone(),
+                project_a.id.clone()
+            ]
+        );
+
+        // Selecting by ID and legacy path-only upgrade must keep existing order.
+        service.open_workspace_by_id(&project_a.id).await.unwrap();
+        assert_eq!(
+            opened_ids(service.get_opened_workspaces().await),
+            vec![
+                assistant_id.clone(),
+                project_b.id.clone(),
+                project_a.id.clone()
+            ]
+        );
+        service
+            .upgrade_legacy_workspace_open(project_a_dir.clone(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            opened_ids(service.get_opened_workspaces().await),
+            vec![
+                assistant_id.clone(),
+                project_b.id.clone(),
+                project_a.id.clone()
+            ]
+        );
+
+        // Explicit open promotes the project to the first project slot and persists it.
+        service.open_workspace(project_a_dir).await.unwrap();
+        assert_eq!(
+            opened_ids(service.get_opened_workspaces().await),
+            vec![
+                assistant_id.clone(),
+                project_a.id.clone(),
+                project_b.id.clone()
+            ]
+        );
+        let saved: WorkspacePersistenceData = service
+            .persistence
+            .load_json("workspace_data")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.opened_workspace_ids,
+            vec![assistant_id, project_a.id, project_b.id]
         );
     }
 }

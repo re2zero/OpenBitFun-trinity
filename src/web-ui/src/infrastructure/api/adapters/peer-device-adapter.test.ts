@@ -1,8 +1,13 @@
+import { isOutcomeUnknownError } from '../errors/TauriCommandError';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  PEER_BROWSER_CONTROL_SETUP_TIMEOUT_MS,
+  PEER_HOT_READ_REQUEST_TIMEOUT_MS,
   PEER_MUTATION_REQUEST_TIMEOUT_MS,
-  PEER_READ_MAX_RETRIES,
+  PEER_READ_DEADLINE_MS,
   PEER_READ_REQUEST_TIMEOUT_MS,
+  PeerHostNotRespondingError,
+  PeerHostUiNotReadyError,
   PEER_RETRY_BASE_DELAY_MS,
   PeerDeviceTransportAdapter,
   PeerProductCommandError,
@@ -19,6 +24,84 @@ import {
 } from './index';
 import { TauriTransportAdapter } from './tauri-adapter';
 import { isSurfaceChangedError } from '@/infrastructure/peer-device/deviceSurface';
+
+describe('peer command refusal lifetime', () => {
+  it('remembers a registry refusal for this host and retries after a new handshake', async () => {
+    const rpc = vi.fn().mockResolvedValue(JSON.stringify({ resp: 'host_invoke_result', ok: false,
+      error: "command 'get_session_file_diff_stats' is not supported on CLI peer host: the CLI peer host has no handler for this command" }));
+    const adapter = new PeerDeviceTransportAdapter('peer-a', rpc);
+    for (const sessionId of ['first', 'second']) {
+      await expect(adapter.request('get_session_file_diff_stats', { request: { sessionId } })).rejects.toThrow('has no handler');
+    }
+    expect(rpc).toHaveBeenCalledTimes(1);
+    adapter.setHostCapabilities({});
+    rpc.mockResolvedValue(JSON.stringify({ resp: 'host_invoke_result', ok: true, value: { files: 2 } }));
+    await expect(adapter.request('get_session_file_diff_stats', { request: { sessionId: 'second' } })).resolves.toEqual({ files: 2 });
+    expect(rpc).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['Permission denied', 'Session not found', 'Storage unavailable'])('does not remember request-dependent failure %s', async error => {
+    const rpc = vi.fn().mockResolvedValue(JSON.stringify({ resp: 'host_invoke_result', ok: false, error }));
+    const adapter = new PeerDeviceTransportAdapter('peer-a', rpc);
+    await expect(adapter.request('get_session_file_diff_stats', {})).rejects.toThrow(error);
+    await expect(adapter.request('get_session_file_diff_stats', {})).rejects.toThrow(error);
+    expect(rpc).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not carry a late refusal into the next host generation', async () => {
+    const pending = createDeferred<string>();
+    const rpc = vi.fn().mockReturnValueOnce(pending.promise)
+      .mockResolvedValue(JSON.stringify({ resp: 'host_invoke_result', ok: true, value: {} }));
+    const adapter = new PeerDeviceTransportAdapter('peer-a', rpc);
+    const request = adapter.request('get_session_file_diff_stats', {});
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledOnce());
+    adapter.setHostCapabilities({});
+    pending.resolve(JSON.stringify({ resp: 'host_invoke_result', ok: false,
+      error: "command 'get_session_file_diff_stats' is unknown to this OpenBitFun CLI peer host version" }));
+    await expect(request).rejects.toThrow('unknown');
+    await expect(adapter.request('get_session_file_diff_stats', {})).resolves.toEqual({});
+    expect(rpc).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('smart routing host capability', () => {
+  it('negotiates library setting reads and writes without falling back to local config', async () => {
+    const rpc = vi.fn().mockResolvedValue(JSON.stringify({ resp: 'host_invoke_result', ok: true, value: 'future.collection' }));
+    const adapter = new PeerDeviceTransportAdapter('peer', rpc);
+    const requests = [
+      ['get_config', { request: { path: 'ai.generative_ui_library' } }],
+      ['get_configs', { request: { paths: ['ai.generative_ui_library'] } }],
+      ['set_config', { request: { path: 'ai.generative_ui_library', value: 'future.collection' } }],
+      ['reset_config', { request: { path: 'ai.generative_ui_library' } }],
+    ] as const;
+    for (const [command, args] of requests) await expect(adapter.request(command, args)).rejects.toThrow('gen_ui_libraries_v1');
+    expect(rpc).not.toHaveBeenCalled();
+    await expect(adapter.request('product_control_invoke', { request: { capabilityId: 'setting.tools.execution', optionId: 'genui-library', action: 'configure', value: 'future.collection' } })).rejects.toThrow('gen_ui_libraries_v1');
+    adapter.setHostCapabilities({ supportsGenUiLibrariesV1: true });
+    for (const [command, args] of requests) await adapter.request(command, args);
+    expect(rpc).toHaveBeenCalledTimes(requests.length);
+    adapter.setHostCapabilities({ supportsGenUiLibrariesV1: false });
+    await expect(adapter.request('get_config', requests[0][1])).rejects.toThrow('gen_ui_libraries_v1');
+    expect(rpc).toHaveBeenCalledTimes(requests.length);
+  });
+  it('rejects unsupported routing reads and mutations before RPC', async () => {
+    const rpc = vi.fn();
+    const adapter = new PeerDeviceTransportAdapter('peer-1', rpc);
+    await expect(adapter.request('get_model_routing_status', { request: {} })).rejects.toThrow('model_routing_v1_unsupported');
+    await expect(adapter.request('update_session_model', { request: { sessionId: 's', modelName: 'primary', routingMode: 'smart' } })).rejects.toThrow('model_routing_v1_unsupported');
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it('forwards routing to a capable host and keeps legacy manual requests compatible', async () => {
+    const rpc = vi.fn().mockResolvedValue(JSON.stringify({ resp: 'host_invoke_result', ok: true, value: null }));
+    const adapter = new PeerDeviceTransportAdapter('peer-1', rpc, { supportsModelRoutingV1: true });
+    const params = { request: { sessionId: 's', modelName: 'primary', routingMode: 'smart' } };
+    await adapter.request('update_session_model', params);
+    expect(JSON.parse(rpc.mock.calls[0][1])).toMatchObject({ command: 'update_session_model', args: params });
+    adapter.setHostCapabilities({ supportsModelRoutingV1: false });
+    await adapter.request('update_session_model', { request: { sessionId: 's', modelName: 'fast' } });
+  });
+});
 
 describe('model pool capability negotiation', () => {
   const commands = ['get_model_pools', 'save_model_pool', 'delete_model_pool', 'get_model_pool_status',
@@ -99,6 +182,32 @@ describe('whole-session copy capability', () => {
     adapter.setHostCapabilities({ supportsWholeSessionCopyV1: false });
     await expect(adapter.request('copy_session', params)).rejects.toThrow('whole_session_copy_v1_unsupported');
     expect(deviceRpc).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('browser control setup deadline', () => {
+  it.each([
+    'browser_control_launch',
+    'browser_control_enable_default_cdp',
+    'browser_control_restart_with_cdp',
+  ])('gives %s the browser consent budget without retrying', async command => {
+    const deviceRpc = vi.fn().mockResolvedValue(JSON.stringify({
+      resp: 'host_invoke_result', ok: true, value: { success: true },
+    }));
+    const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc);
+    await adapter.request(command, { request: { port: 9222 } });
+    expect(deviceRpc).toHaveBeenCalledTimes(1);
+    expect(deviceRpc.mock.calls[0][2]).toBe(PEER_BROWSER_CONTROL_SETUP_TIMEOUT_MS);
+    expect(PEER_BROWSER_CONTROL_SETUP_TIMEOUT_MS).toBeGreaterThan(150_000);
+  });
+
+  it('keeps the ordinary deadline for browser control status reads', async () => {
+    const deviceRpc = vi.fn().mockResolvedValue(JSON.stringify({
+      resp: 'host_invoke_result', ok: true, value: {},
+    }));
+    const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc);
+    await adapter.request('browser_control_get_status', { request: { port: 9222 } });
+    expect(deviceRpc.mock.calls[0][2]).toBe(PEER_READ_REQUEST_TIMEOUT_MS);
   });
 });
 
@@ -454,8 +563,8 @@ describe('PeerDeviceTransportAdapter queue', () => {
     vi.useFakeTimers();
     try {
       const deviceRpc = vi.fn()
-        .mockRejectedValueOnce(new Error('relay unavailable'))
-        .mockRejectedValueOnce(new Error('gateway timeout'))
+        .mockRejectedValueOnce(new Error('Relay is disconnected; request was not submitted'))
+        .mockRejectedValueOnce(new Error('Relay connection closed before the reply arrived; delivery outcome is unknown'))
         .mockResolvedValueOnce(JSON.stringify({
           resp: 'host_invoke_result',
           ok: true,
@@ -471,7 +580,7 @@ describe('PeerDeviceTransportAdapter queue', () => {
       expect(deviceRpc).toHaveBeenCalledWith(
         'peer-1',
         expect.any(String),
-        PEER_READ_REQUEST_TIMEOUT_MS,
+        PEER_HOT_READ_REQUEST_TIMEOUT_MS,
       );
     } finally {
       vi.useRealTimers();
@@ -636,6 +745,27 @@ describe('PeerDeviceTransportAdapter queue', () => {
     },
   );
 
+  it.each(['ssh_connect', 'ssh_save_connection', 'ssh_test_connection'])(
+    'rejects %s with a port-scoped id before an older peer can treat it as unscoped', async (command) => {
+      const deviceRpc = vi.fn();
+      const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc);
+      await expect(adapter.request(command, { config: { id: 'ssh-root@cluster#2201', host: 'cluster', port: 2201 } }))
+        .rejects.toThrow('ssh_port_scoped_identity_v1_unsupported');
+      expect(deviceRpc).not.toHaveBeenCalled();
+    },
+  );
+
+  it('forwards legacy ids to any peer and port-scoped ids to a negotiated peer', async () => {
+    const ok = JSON.stringify({ resp: 'host_invoke_result', ok: true, value: { success: true } });
+    const legacyRpc = vi.fn().mockResolvedValue(ok);
+    await expect(new PeerDeviceTransportAdapter('peer-1', legacyRpc)
+      .request('ssh_connect', { config: { id: 'ssh-root@cluster', host: 'cluster', port: 2201 } })).resolves.toEqual({ success: true });
+    const scopedRpc = vi.fn().mockResolvedValue(ok);
+    await expect(new PeerDeviceTransportAdapter('peer-1', scopedRpc, { supportsSshPortScopedIdentityV1: true })
+      .request('ssh_connect', { config: { id: 'ssh-root@cluster#2201', host: 'cluster', port: 2201 } })).resolves.toEqual({ success: true });
+    expect(JSON.stringify(scopedRpc.mock.calls[0])).toContain('ssh-root@cluster#2201');
+  });
+
   it('forwards a WSL profile to the negotiated host with its target intact', async () => {
     const deviceRpc = vi.fn().mockResolvedValue(JSON.stringify({ resp: 'host_invoke_result', ok: true, value: { success: true } }));
     const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc, { supportsWslWorkspacesV1: true });
@@ -643,6 +773,27 @@ describe('PeerDeviceTransportAdapter queue', () => {
     await expect(adapter.request('ssh_connect', { config })).resolves.toEqual({ success: true });
     expect(deviceRpc).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(deviceRpc.mock.calls[0])).toContain('Ubuntu');
+  });
+
+  it.each(['ssh_connect', 'ssh_save_connection', 'ssh_test_connection'])(
+    'rejects %s with none authentication before an older peer can fail to parse it', async (command) => {
+      const deviceRpc = vi.fn();
+      const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc);
+      await expect(adapter.request(command, { config: { auth: { type: 'None' } } }))
+        .rejects.toThrow('ssh_none_auth_v1_unsupported');
+      expect(deviceRpc).not.toHaveBeenCalled();
+    },
+  );
+
+  it('forwards none authentication to the negotiated host and leaves other methods alone', async () => {
+    const deviceRpc = vi.fn().mockResolvedValue(JSON.stringify({ resp: 'host_invoke_result', ok: true, value: { success: true } }));
+    const negotiated = new PeerDeviceTransportAdapter('peer-1', deviceRpc, { supportsSshNoneAuthV1: true });
+    await expect(negotiated.request('ssh_connect', { config: { auth: { type: 'None' } } }))
+      .resolves.toEqual({ success: true });
+    const older = new PeerDeviceTransportAdapter('peer-1', deviceRpc);
+    await expect(older.request('ssh_connect', { config: { auth: { type: 'Agent' } } }))
+      .resolves.toEqual({ success: true });
+    expect(deviceRpc).toHaveBeenCalledTimes(2);
   });
 
   it('forwards MiniApp Agent context files after version negotiation', async () => {
@@ -710,6 +861,17 @@ describe('PeerDeviceTransportAdapter queue', () => {
     expect(deviceRpc).toHaveBeenCalledTimes(1);
   });
 
+  it('requires the Remote Connect capability before executing a management operation', async () => {
+    const deviceRpc = vi.fn().mockResolvedValue(JSON.stringify({ resp: 'host_invoke_result', ok: true, value: { started: true } }));
+    const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc, { supportsProductControlV1: true });
+    const request = { request: { action: 'execute', capabilityId: 'feature.remote-connect', operationId: 'start', arguments: { method: 'weixin' } } };
+    await expect(adapter.request('product_control_invoke', request)).rejects.toThrow('remote_connect_control_v1_unsupported');
+    expect(deviceRpc).not.toHaveBeenCalled();
+    const capable = new PeerDeviceTransportAdapter('peer-1', deviceRpc, { supportsProductControlV1: true, supportsRemoteConnectControlV1: true });
+    await expect(capable.request('product_control_invoke', request)).resolves.toEqual({ started: true });
+    expect(deviceRpc).toHaveBeenCalledTimes(1);
+  });
+
   it('preserves a session conflict returned by the Peer Host without replaying it', async () => {
     const deviceRpc = vi.fn().mockResolvedValue(JSON.stringify({
       resp: 'host_invoke_result',
@@ -768,7 +930,52 @@ describe('PeerDeviceTransportAdapter queue', () => {
     }
   });
 
-  it('bounds a hung read and rejects after its retry budget', async () => {
+  it('accepts a retried dialog submission whose first attempt the host already admitted', async () => {
+    vi.useFakeTimers();
+    try {
+      const deviceRpc = vi.fn()
+        .mockRejectedValueOnce(new Error('Relay connection closed before the reply arrived; delivery outcome is unknown'))
+        .mockResolvedValueOnce(JSON.stringify({
+          resp: 'host_invoke_result',
+          ok: false,
+          error: 'Failed to start dialog turn: Dialog turn ID is already active or completed: session_id=session-1, turn_id=turn-1',
+        }));
+      const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc, {
+        supportsIdempotentDialogSubmit: true,
+      });
+
+      const request = adapter.request('start_dialog_turn', {
+        request: { sessionId: 'session-1', turnId: 'turn-1', userInput: 'hello' },
+      });
+      await vi.advanceTimersByTimeAsync(500);
+
+      await expect(request).resolves.toEqual({
+        success: true,
+        message: 'Dialog turn already accepted',
+      });
+      expect(deviceRpc).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a first-attempt duplicate turn refusal as the host reported it', async () => {
+    const deviceRpc = vi.fn().mockResolvedValue(JSON.stringify({
+      resp: 'host_invoke_result',
+      ok: false,
+      error: 'Dialog turn ID is already active or completed: session_id=session-1, turn_id=turn-1',
+    }));
+    const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc, {
+      supportsIdempotentDialogSubmit: true,
+    });
+
+    await expect(adapter.request('start_dialog_turn', {
+      request: { sessionId: 'session-1', turnId: 'turn-1', userInput: 'hello' },
+    })).rejects.toBeInstanceOf(PeerProductCommandError);
+    expect(deviceRpc).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a hung hot-path read as a host that is not responding after one bounded attempt', async () => {
     vi.useFakeTimers();
     try {
       const deviceRpc = vi.fn(
@@ -781,19 +988,147 @@ describe('PeerDeviceTransportAdapter queue', () => {
       const request = adapter.request('list_persisted_sessions_page', {
         request: { workspacePath: '/repo' },
       });
-      const rejection = expect(request).rejects.toThrow(
-        "Peer request 'list_persisted_sessions_page' timed out",
-      );
+      const rejection = expect(request).rejects.toBeInstanceOf(PeerHostNotRespondingError);
 
-      await vi.advanceTimersByTimeAsync(
-        (PEER_READ_REQUEST_TIMEOUT_MS * (PEER_READ_MAX_RETRIES + 1))
-          + (PEER_RETRY_BASE_DELAY_MS * ((2 ** PEER_READ_MAX_RETRIES) - 1)),
-      );
+      await vi.advanceTimersByTimeAsync(PEER_HOT_READ_REQUEST_TIMEOUT_MS);
       await rejection;
-      expect(deviceRpc).toHaveBeenCalledTimes(PEER_READ_MAX_RETRIES + 1);
+      await expect(request).rejects.toThrow(/^peer_host_not_responding:/);
+      expect(deviceRpc).toHaveBeenCalledTimes(1);
+      expect(deviceRpc).toHaveBeenCalledWith('peer-1', expect.any(String), PEER_HOT_READ_REQUEST_TIMEOUT_MS);
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('lets slow reads outside the hot path finish past the hot-path bound', async () => {
+    vi.useFakeTimers();
+    try {
+      const slowReads: Array<[string, Record<string, unknown>]> = [
+        ['list_ai_models_by_config', { request: { config: {} } }],
+        ['get_session_usage_report', { request: { sessionId: 's' } }],
+        ['get_statistics', {}],
+        ['get_all_modified_files', { request: { sessionId: 's' } }],
+        ['read_mcp_resource', { request: { serverId: 'm', uri: 'r' } }],
+        ['list_skill_market', { request: {} }],
+        ['get_directory_children', { request: { path: '/remote' } }],
+        ['get_file_tree', { request: { path: '/repo' } }],
+        ['search_session_content', { request: { query: 'x' } }],
+        // An explicit external discovery refresh scans other tools' stores.
+        ['list_persisted_sessions_page', { request: { workspaceId: 'w', refreshExternalDiscovery: true } }],
+      ];
+      for (const [command, params] of slowReads) {
+        const deviceRpc = vi.fn(() => new Promise<string>(resolve => {
+          setTimeout(() => resolve(JSON.stringify({
+            resp: 'host_invoke_result', ok: true, value: command,
+          })), PEER_READ_DEADLINE_MS + 30_000);
+        }));
+        const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc);
+        const request = adapter.request(command, params);
+        await vi.advanceTimersByTimeAsync(PEER_READ_DEADLINE_MS + 30_000);
+        await expect(request).resolves.toBe(command);
+        expect(deviceRpc).toHaveBeenCalledTimes(1);
+        expect(deviceRpc).toHaveBeenCalledWith('peer-1', expect.any(String), PEER_READ_REQUEST_TIMEOUT_MS);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('still reports a silent host for a slow read once its full attempt elapses', async () => {
+    vi.useFakeTimers();
+    try {
+      const deviceRpc = vi.fn(() => new Promise<string>(() => {}));
+      const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc);
+      const request = adapter.request('list_ai_models_by_config', { request: { config: {} } });
+      const rejection = expect(request).rejects.toBeInstanceOf(PeerHostNotRespondingError);
+      await vi.advanceTimersByTimeAsync(PEER_READ_REQUEST_TIMEOUT_MS);
+      await rejection;
+      expect(deviceRpc).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops retrying an unsent read at the overall deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const deviceRpc = vi.fn().mockRejectedValue(
+        new Error('Relay is disconnected; request was not submitted'),
+      );
+      const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc);
+
+      const request = adapter.request('get_opened_workspaces', { request: {} });
+      const rejection = expect(request).rejects.toBeInstanceOf(PeerHostNotRespondingError);
+      await vi.advanceTimersByTimeAsync(PEER_READ_DEADLINE_MS);
+      await rejection;
+      const calls = deviceRpc.mock.calls.length;
+      expect(calls).toBeGreaterThan(3);
+      await vi.advanceTimersByTimeAsync(PEER_READ_DEADLINE_MS);
+      expect(deviceRpc).toHaveBeenCalledTimes(calls);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries a read the host refused while its UI was starting', async () => {
+    vi.useFakeTimers();
+    try {
+      const onHostUiNotReady = vi.fn();
+      const deviceRpc = vi.fn()
+        .mockResolvedValueOnce(JSON.stringify({
+          resp: 'host_invoke_result',
+          ok: false,
+          error: 'peer_host_ui_not_ready: OpenBitFun on this device is still starting; the request was not executed',
+        }))
+        .mockResolvedValueOnce(JSON.stringify({ resp: 'host_invoke_result', ok: true, value: [] }));
+      const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc, { onHostUiNotReady });
+
+      const request = adapter.request('get_opened_workspaces', { request: {} });
+      await vi.advanceTimersByTimeAsync(PEER_RETRY_BASE_DELAY_MS);
+      await expect(request).resolves.toEqual([]);
+      expect(deviceRpc).toHaveBeenCalledTimes(2);
+      expect(onHostUiNotReady).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports a mutation refused by a starting host as not executed', async () => {
+    const onHostUiNotReady = vi.fn();
+    const deviceRpc = vi.fn().mockResolvedValue(JSON.stringify({
+      resp: 'host_invoke_result',
+      ok: false,
+      error: 'peer_host_ui_not_ready: OpenBitFun on this device is still starting; the request was not executed',
+    }));
+    const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc, { onHostUiNotReady });
+
+    const failure = await adapter.request('delete_session', { request: { sessionId: 's' } })
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(PeerHostUiNotReadyError);
+    expect(failure).toBeInstanceOf(PeerProductCommandError);
+    expect(isOutcomeUnknownError(failure)).toBe(false);
+    expect(onHostUiNotReady).toHaveBeenCalledTimes(1);
+    expect(deviceRpc).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not mistake read content that mentions the refusal code for a refusal', async () => {
+    const deviceRpc = vi.fn().mockResolvedValue(JSON.stringify({
+      resp: 'host_invoke_result',
+      ok: true,
+      value: 'peer_host_ui_not_ready: text inside a file',
+    }));
+    const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc);
+    await expect(adapter.request('read_file_content', { request: { path: '/a' } }))
+      .resolves.toBe('peer_host_ui_not_ready: text inside a file');
+  });
+
+  it('does not retry a read failure that is neither unsent nor a lost reply', async () => {
+    const deviceRpc = vi.fn().mockRejectedValue(new Error('RPC forbidden'));
+    const adapter = new PeerDeviceTransportAdapter('peer-1', deviceRpc);
+
+    await expect(adapter.request('get_opened_workspaces', { request: {} }))
+      .rejects.toThrow('RPC forbidden');
+    expect(deviceRpc).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -983,3 +1318,95 @@ function captureOutcome<T>(request: Promise<T>) {
 function flushMicrotasks(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
+
+describe('background requests during a cross-device open', () => {
+  it('holds low-priority reads until the open settles while session reads proceed', async () => {
+    const { beginDeviceOpen, endDeviceOpen } = await import('@/infrastructure/peer-device/deviceOpenIntent');
+    const ok = JSON.stringify({ resp: 'host_invoke_result', ok: true, value: [] });
+    const rpc = vi.fn().mockResolvedValue(ok);
+    const adapter = new PeerDeviceTransportAdapter('peer-gate', rpc);
+    const intent = beginDeviceOpen({ surfaceId: 'peer-gate', key: 'session:s', sessionId: 's' });
+    try {
+      const background = adapter.request('git_get_status', { request: {} });
+      await adapter.request('set_active_workspace', { request: { workspaceId: 'w' } });
+      const commands = () => rpc.mock.calls.map(call => JSON.parse(call[1]).command);
+      expect(commands()).toEqual(['set_active_workspace']);
+      endDeviceOpen(intent);
+      await background;
+      expect(commands()).toEqual(['set_active_workspace', 'git_get_status']);
+    } finally {
+      endDeviceOpen(intent);
+    }
+  });
+
+  it('activates a session workspace at high priority', () => {
+    expect(peerInvokePriorityFor('set_active_workspace')).toBe('high');
+  });
+});
+
+
+describe('Magpie discovery capability', () => {
+  it('requires advertised support and forwards discovery only to the peer', async () => {
+    const rpc = vi.fn().mockResolvedValue(JSON.stringify({ resp: 'host_invoke_result', ok: true, value: { status: 'empty', models: [] } }));
+    const adapter = new PeerDeviceTransportAdapter('peer', rpc);
+    const args = { request: { base_url: 'http://127.0.0.1:3425/v1', api_key: 'magpie-openbitfun' } };
+    await expect(adapter.request('probe_magpie_gateway', args)).rejects.toThrow('magpie_discovery_v1_unsupported');
+    expect(rpc).not.toHaveBeenCalled();
+    adapter.setHostCapabilities({ supportsMagpieDiscoveryV1: true });
+    await expect(adapter.request('probe_magpie_gateway', args)).resolves.toMatchObject({ status: 'empty' });
+    expect(JSON.parse(rpc.mock.calls[0][1])).toMatchObject({ command: 'probe_magpie_gateway', args });
+    adapter.setHostCapabilities({ supportsMagpieDiscoveryV1: false });
+    await expect(adapter.request('probe_magpie_gateway', args)).rejects.toThrow('magpie_discovery_v1_unsupported');
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+});
+
+
+describe('peer mutation outcomes', () => {
+  it('marks a lost mutation reply as unknown without resubmitting it', async () => {
+    const rpc = vi.fn().mockRejectedValue(new Error('Relay connection closed before the reply arrived'));
+    const adapter = new PeerDeviceTransportAdapter('peer-1', rpc);
+    const error = await adapter.request('delete_session', { request: { sessionId: 's' } }).catch(error => error);
+    expect(isOutcomeUnknownError(error)).toBe(true);
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['unsent', null, 'Relay is disconnected; request was not submitted'],
+    ['refused', { resp: 'host_invoke_result', ok: false, error: 'session_in_use: busy' }, null],
+  ])('preserves a known %s mutation failure', async (_kind, reply, message) => {
+    const rpc = reply ? vi.fn().mockResolvedValue(JSON.stringify(reply)) : vi.fn().mockRejectedValue(new Error(message!));
+    const error = await new PeerDeviceTransportAdapter('peer-1', rpc)
+      .request('delete_session', { request: { sessionId: 's' } }).catch(error => error);
+    expect(isOutcomeUnknownError(error)).toBe(false);
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+});
+
+
+describe('Responses transport capability negotiation', () => {
+  const preferences = { transport: 'websocket', context: 'incremental' };
+  it('rejects unsupported settings and connection probes before sending RPC', async () => {
+    const rpc = vi.fn();
+    const adapter = new PeerDeviceTransportAdapter('peer-1', rpc);
+    for (const value of [
+      { action: 'set_config', request: { path: 'ai.models', value: [{ responses: preferences }] } },
+      { action: 'set_config', request: { path: 'ai', value: { models: [{ responses_defaults: preferences }] } } },
+      { action: 'test_ai_config_connection', request: { config: { responses: preferences } } },
+    ]) {
+      await expect(adapter.request(value.action, { request: value.request })).rejects.toThrow('responses_websocket_v1_unsupported');
+    }
+    expect(rpc).not.toHaveBeenCalled();
+  });
+  it('forwards preferences to a capable host and renegotiates after reconnect', async () => {
+    const rpc = vi.fn().mockResolvedValue(JSON.stringify({ resp: 'host_invoke_result', ok: true, value: null }));
+    const adapter = new PeerDeviceTransportAdapter('peer-1', rpc, { supportsResponsesWebsocketV1: true });
+    const args = { request: { path: 'ai.models', value: [{ responses: preferences }] } };
+    await adapter.request('set_config', args);
+    expect(JSON.parse(rpc.mock.calls[0][1])).toMatchObject({ command: 'set_config', args });
+    adapter.setHostCapabilities({ supportsResponsesWebsocketV1: false });
+    await expect(adapter.request('set_config', args)).rejects.toThrow('responses_websocket_v1_unsupported');
+    await adapter.request('set_config', { request: { path: 'ai.models', value: [{ id: 'legacy' }] } });
+    expect(rpc).toHaveBeenCalledTimes(2);
+  });
+});

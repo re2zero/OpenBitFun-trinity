@@ -2,12 +2,63 @@
 
 [中文](./README.zh-CN.md) | English
 
+## Responses connection settings
+
+In **Settings → Models → provider/model editor → Advanced settings**, choose
+**HTTP** or **WebSocket** for Responses models. Existing configurations keep
+HTTP with full context. WebSocket supports either full context or incremental
+context using `previous_response_id`, with `store: false` in both cases.
+HTTP cannot use incremental context, and there is no automatic transport switch.
+
+Provider settings are defaults for its Responses models. Editing a model creates
+an override; **Use provider settings** clears it. Choose WebSocket only for a
+provider that supports Responses WebSocket connections. An unsupported Peer host
+must be upgraded before these settings can be edited or tested there.
+
+
 ## Overview
 
 This directory contains OpenBitFun’s **Web UI** (React + TypeScript). The same frontend codebase is reused by:
 
 - **Desktop**: loaded via **Tauri**
 - **Server/Web**: built into static assets and served by the backend
+
+## Markdown in conversations
+
+Use `~~text~~` for strikethrough. Single tildes stay literal, so ranges such as
+`24~30°C` and `1~2mm` can appear in the same paragraph. Escaped tildes (`\~`)
+and tildes inside code stay literal too. This applies to streamed and completed
+replies, including replies containing math; saved message text is unchanged.
+
+## Closing tabs with the keyboard
+
+In Desktop, **Ctrl+W** on Windows/Linux or **Cmd+W** on macOS closes the current
+tab in the region you are using. From the conversation area it closes the
+conversation tab; from the file or terminal area it closes that area's current
+tab. Split views use the focused group. An empty content pane does not close a
+conversation in the other pane.
+
+The shortcut uses the same unsaved-change checks and terminal lifecycle as the
+tab's close button. Existing custom bindings for **Close tab** continue to apply
+to both regions. Dialogs and held-key repeats do not close additional tabs.
+Numbered tab selection, reopening a closed tab and layout shortcuts also stay
+with their owning canvas. Recording a new binding in Settings captures the key
+without executing the existing command.
+
+## Opening web links
+
+In **Settings → Tools → Browser & desktop control → Web links**, choose whether
+conversation links open in the **Built-in browser** or the **System default
+browser**. The choice applies immediately and is saved on this device, including
+while viewing remote workspaces or switching peers. Existing installs keep the
+built-in default until you change it.
+In a Web deployment, the external option opens a new tab in the current browser.
+Changes also synchronize to other open pages sharing this device's local storage.
+
+Right-click a link to choose either browser for that click. Modifier-clicks
+continue to open the external browser; supported PR/MR links keep their review
+panel behavior. This preference does not change the browser used by agent
+browser control, or the separate mobile/IM and headless dispatch surfaces.
 
 ## Creating a project
 
@@ -45,6 +96,34 @@ All folders in one project must belong to the same connection/environment; remov
 the selected folders before changing either source dimension.
 The form does not show recent projects.
 
+## Connecting Magpie
+
+Open **Settings → Models → Model sources → Detect Magpie**. The inline panel
+checks gateway identity and reads its published model catalog without sending
+an inference request. Start Magpie (or run a Magpie server) on the OpenBitFun host;
+the default address is `http://127.0.0.1:3425/v1` with `magpie-openbitfun` as
+the local app identity. Enter a custom address for another port or reverse proxy.
+Remote/Docker gateways require a gateway key created in Magpie.
+Loopback gateways connect directly on that host even when an outbound model proxy
+is enabled; remote gateway addresses keep the configured proxy policy.
+
+Select the desired models or routing groups and choose **Add models**. They appear
+in **All models**, where they can be tested, assigned as defaults, or added to
+OpenBitFun model pools. Magpie manages the members and routing inside its own
+groups. **Manage models** reopens existing gateways; refreshing never deletes
+saved models, defaults or pool references. Missing entries are shown explicitly.
+
+Discovery runs on the selected OpenBitFun inference host, including Desktop and
+CLI peers; an SSH workspace does not move inference onto that SSH machine. Older
+peers show an unsupported state and retain manual gateway configuration. Remote
+control and detached jobs use the host's saved models through their existing
+model-selection paths; they do not need this settings panel attached. Directory
+access does not establish that inference works. Use the model's connection test
+when you want to send an actual inference request.
+
+Chat Completions is the import default. Use the existing model editor for
+Responses, Anthropic Messages, or manual setup when detection is unavailable.
+
 ## MCP configuration
 
 In Desktop, open **Settings → Tools → MCP** to add or edit a user-level server
@@ -76,6 +155,35 @@ Already queued messages retain their individual send-now action. ACP sessions
 still wait for the current turn; Detached Dispatch sessions keep appending
 messages to the target task. In Peer Device Mode, the preference belongs to the
 active host, as do the other conversation settings.
+
+## Sidebar customization
+
+Open **Settings → Appearance → Left sidebar** to pin Agents,
+assistants, MiniApps, installed/discoverable Skills, or Insights. Available pages
+use capsules; select one to pin it. Move pinned pages up/down, remove
+them, or restore the default Home + Task Board layout. Home remains available.
+The selected pinned subpage gets its own highlight instead of also highlighting Home.
+
+Changes apply immediately and persist on this controller across workspaces and
+device switches. An unsupported or temporarily missing destination keeps its
+position with an unavailable state; returning to a supported device or restoring
+the contribution makes it usable again. This layout preference does not enable
+host capabilities. Skill management/discovery currently requires the local Desktop.
+
+## MiniApp navigation shortcuts
+
+In **MiniApps → Installed**, open an app's **More actions** menu and choose
+**Add to left navigation**. The same action is available on installed-app detail
+pages. Shortcuts appear after the customized page entries, in the order added, and open the
+app in a tab. Each shortcut shows only the app icon and name. Its remove button
+appears on hover or keyboard focus within the same navigation row. Use that
+button or the app's navigation action to remove it without uninstalling the app.
+
+Shortcuts survive restarts and are saved separately for each selected device on
+this controller. Switching devices uses that device's installed catalog; failed
+catalog reads retain the saved shortcuts. Apps requiring workspace filesystem
+access remain disabled in unsupported remote workspaces. Launching an app that
+is already open in a native window uses the existing transfer confirmation.
 
 ## Floating conversations
 
@@ -209,6 +317,58 @@ VITE_BUILD_TARGET=web pnpm --dir src/web-ui run build
 # output: dist/
 ```
 
+## Model selection and smart mode
+
+Smart mode is not released in the current build. Its existing entry stays
+disabled, and configuration, probes and activation require an execution host
+that explicitly reports release availability. Older hosts without that field
+remain unavailable. Saved selections are retained, while the effective mode is
+manual; neither configuration files nor environment variables unlock routing.
+The details below describe the retained implementation for future release.
+
+The compact chat model picker keeps the context limit, reasoning effort and
+selected model together. Its model list retains search, provider filters and the
+primary/fast, pool and smart shortcuts. Manual model choices use the existing
+session and future-default saving rules. Delegated subagents keep their original
+explicit, default, inherited and Fork model configuration.
+
+Smart mode adds primary/economy bindings and Router status as items
+inside that mode. Before configuration, it shows a centered **Configure smart
+mode** action, matching the model-pool empty state. Its configuration dialog
+contains the primary/economy bindings in one row and the Router service.
+**Save and test connection** checks the primary model, economy model and Router
+independently, with a separate result for each. Ordinary models use the same
+connection test as model settings; the Router also validates its classifier
+protocol. Changing a selection clears previous results.
+Smart mode automatically maintains Router history summaries with the economy
+model. Pending summaries do not prevent routing while complete history fits;
+only an input that cannot fit completely falls back to the primary model.
+Older conversations prepare Router history from the execution host's original
+visible turns in bounded chunks. Accepted progress is stored per conversation;
+once ready, routing resumes automatically without replacing the main transcript.
+Auxiliary requests choose the economy model's independent lowest supported effort.
+No tokenizer file is required: the execution host estimates
+input locally and tightens its budget using complete Router prompt usage.
+Legacy tokenizer paths remain optional overrides. Older hosts without
+`estimatedTokenBudgetSupported` may retain an already configured path; without
+one, saving is blocked with an execution-host upgrade message.
+Pricing, economy threshold and timeout
+controls are no longer exposed; existing saved values remain intact. The default-models
+section has no separate Router or billing entry. Settings → Models → Smart mode
+opens the same configuration dialog. Once configured, a centered switch
+controls activation. Opening smart mode only shows this switch and configuration
+action until enabled; primary/economy and Router items appear after the
+host confirms activation. Turning it off hides those items and keeps the switch
+available. Select a role to search text models within the same popover; Back or
+Escape returns to the smart items. Editing roles leaves the session model unchanged.
+
+A ready host activates smart routing for the current session or draft through
+its existing API, without changing the strategy default or subagent policy.
+Before a session or draft exists, the host strategy default owns the selection.
+There is no additional remember-selection control. Older hosts show an explicit
+unsupported state. Model pools use the named pools advertised by the execution
+host. Remote surfaces read and save the selected host's models and configuration.
+
 ## Subscription models
 
 In **Settings → Models → Subscription accounts**, sign in, choose **Use**, and
@@ -216,14 +376,13 @@ open the model picker. **Refresh models** fetches the account's current list
 without signing out or reopening the editor. Saved models remain selectable;
 you can also enter a provider-supported model ID manually.
 
-Antigravity queries its authenticated `fetchAvailableModels` endpoint; Codex
-uses its subscription catalog, including models unavailable through the public
-OpenAI API. For OpenCode, choose Go/Zen and a model; OpenBitFun selects the
+Codex uses its subscription catalog, including models unavailable through the
+public OpenAI API. For OpenCode, choose Go/Zen and a model; OpenBitFun selects the
 matching Chat Completions, Responses, or Messages protocol from the account catalog.
 xAI and Hermes query their model endpoints. Hermes uses Chat Completions with
 Nous OAuth bearer authentication for all models, including `anthropic/*`, matching
 the current upstream default while its native Messages cache issue is unresolved.
-Saved model IDs and subscription credentials remain valid.
+Saved model IDs and supported subscription credentials remain valid.
 
 Subscription login supplies the required authentication and account headers even
 if a saved model used custom-header replace mode. There is no need to paste tokens
@@ -234,8 +393,8 @@ The account's returned IDs determine availability. A familiar or older ID does
 not prove the underlying model is outdated, and a model advertised by a vendor
 is not necessarily available through every subscription or OAuth client. A
 failed subscription lookup shows an error instead of presenting preset models
-as an account result. Antigravity browser login requires the local desktop;
-device-code login can authorize the other providers from another browser.
+as an account result. Antigravity subscription imports from earlier versions
+remain readable for cleanup but are rejected at runtime.
 
 ## Gitee pull requests
 
@@ -298,13 +457,23 @@ the visible local Desktop; they are unavailable on remote/Peer/headless surfaces
 MiniApp source operations use the installed product's lifecycle owner and
 preserve omitted source fields and existing app storage when updating.
 
+Agents operate MiniApps through `MiniAppBrowser` first: connect the current
+instance, use its declared state/actions when available, then its DOM/input
+controls. A missing semantic bridge does not by itself require desktop control.
+Readable frames advertising `element-position-click-v1` also accept clicks at
+normalized positions inside an observed element, including SVG/Canvas surfaces;
+older hosts retain ordinary element clicks. ComputerUse remains a fallback for
+a specific unsupported operation on the authorized host. Ordinary web pages use
+ControlHub, while native apps and OS dialogs use ComputerUse.
+
 1. **Don’t call Tauri APIs directly** in UI components; use the adapter layer.
 2. **Keep Web compatibility** in mind (some capabilities may not exist in browsers).
 3. **Prefer CSS variables** over hard-coded colors/sizes.
 
 ## External Import status checks
 
-Open a disposable local workspace in Desktop and select an app under External Import.
+Open a disposable local workspace in Desktop and select an app under **Settings → Tools & integrations → External import**.
+The page retains application selection and import tables inside the settings layout; it no longer has a separate menu entry.
 Use test content or reversible imported copies. Category discovery coverage is independent of copy import and execution support.
 
 For Codex, Zcode, Claude Code, OpenCode, Pi, DeepSeek Harness and Cursor, enable **Automatically discover sessions** in Ecosystem
@@ -401,3 +570,59 @@ pnpm run capabilities:test
 
 Fixtures cover scan failures, legacy hosts with missing facts, and conflicts without damaging real configuration.
 Remote/Peer frontend fixtures verify presentation and import gates; actual SSH, cross-device, IM remote control and Detached Dispatch require separate environment testing.
+
+### Session trajectory
+
+The chart icon in the conversation header opens a three-lane trajectory for user
+input, model rounds and tool calls. Search, previous/next result and close controls
+share the session's top tab bar. Blank clicks clear selections while keeping the
+trajectory and search open; the close button or Escape dismisses them.
+Hover or keyboard focus previews one node while dimming the others; clicking or
+pressing Enter locates its FlowChat item and opens the reusable details panel.
+The reference line highlights the crossed node without dimming its neighbors.
+Selected nodes retain their emphasis until another selection or a blank click.
+Details use the shared PageHeader, FieldGroup, Disclosure and ScrollArea components.
+Timing appears in the header, followed by parameter and result chapters without
+inner tabs. Search reveals its matched chapter within the panel. Large output is
+disclosed incrementally, and missing timing remains unknown rather than a measured zero.
+Read-only fields align labels and values, stack on narrow panels, and give long
+values the full row width. Nested data expands within its field group.
+
+Drag across the rail, Shift-select, or adjust the range handles with the arrow
+keys to select an inclusive range. Search navigation stays within that range;
+the details panel shows counts, recorded cumulative durations and endpoint actions.
+Parallel model/tool durations are sums, not elapsed wall time.
+
+Only visible trajectory markers are mounted. History summaries are read in
+bounded pages without materializing the whole transcript; selected bodies use
+existing scoped history readers. SSH workspace requests retain the owning workspace
+identity. Peer hosts negotiate `session_trajectory_v1`; older hosts expose an explicit
+partial view of available events. Peer detail bodies remain owned by the canonical
+record replica. This observer UI adds no runtime or filesystem dependency for
+Remote Control or Detached Dispatch jobs. Automated fixtures simulate these routing
+and device-switch contracts; live remote and native visual checks remain manual.
+
+### Subagent model selection policy
+
+In **Settings → Execution → Subagents**, **Allow agents to choose subagent models**
+controls `ai.allow_subagent_model_override` on the executing host. It defaults to
+`true`, including when loading older configurations. When disabled, AgentSpawn, AgentFork,
+AgentSendInput, legacy Task and LaunchReviewAgent omit `model_id` from model-facing
+schemas and related instructions. Calls that still supply the field fail before
+launching or switching a subagent; remove the argument to use configured models.
+Configured defaults, model pools, Agent-specific models and backend-owned Review
+model preferences remain effective. Existing running agents keep their models.
+
+The next tool catalog reflects a setting change, including deferred tool specs
+and PTC bindings; execution rechecks the current host setting. SSH workspaces,
+mobile/IM controllers and detached jobs use the execution host's policy. In Peer
+Device Mode, the setting belongs to the peer; hosts must advertise
+`subagent_model_override_policy_v1`. Older hosts show an unsupported setting rather
+than saving a value they cannot enforce.
+
+`AgentFork` launches a background agent with a copy of the current conversation
+context and the current agent type. It takes `agent_id`, `prompt`, and optionally
+`model_id`; it does not accept `agent_type`. Use `AgentSpawn` for a fresh specialist
+conversation. Both return `bg_task_id` and support the existing AgentWait,
+AgentSendInput, and AgentControl workflow. Forks retain the existing workspace,
+permission, and nested-delegation constraints.

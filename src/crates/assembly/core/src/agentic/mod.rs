@@ -4,6 +4,7 @@
 //! here until it can be split without changing tool, session, or review flows.
 
 // Core module
+pub(crate) mod context_normalization;
 pub mod core;
 pub mod events;
 pub mod persistence;
@@ -19,7 +20,6 @@ pub mod execution;
 pub mod tools;
 
 // Coordination module
-pub mod context_profile;
 pub mod coordination;
 pub mod deep_review;
 pub mod deep_review_policy;
@@ -33,6 +33,9 @@ pub mod round_preempt;
 
 // Image analysis module
 pub mod image_analysis;
+#[cfg(feature = "tools-image-generation")]
+pub mod image_generation;
+pub mod inline_figure;
 pub(crate) mod keyed_lock;
 pub mod memories;
 pub(crate) mod permission_policy;
@@ -55,7 +58,6 @@ mod util;
 pub mod insights;
 
 pub use agents::*;
-pub use context_profile::*;
 pub use coordination::*;
 pub use core::*;
 pub use events::{queue, router, types as event_types};

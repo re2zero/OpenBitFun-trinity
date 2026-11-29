@@ -1,4 +1,9 @@
 {
+  "navigation": {
+    "add": "Add to left navigation",
+    "remove": "Remove from left navigation",
+    "removeApp": "Remove {{name}} from left navigation"
+  },
   "presentation": {
     "titlebar": "App window controls",
     "minimize": "$t(shared:window.minimize)",
@@ -296,6 +301,7 @@
       "confirmMessage": "{{description}}\n\nPermissions: {{permissions}}\n\nSHA-256: {{sha256}}",
       "confirm": "Import",
       "imported": "Imported “{{name}}”.",
+      "peerUnsupported": "MiniApp packages on this device cannot be imported into a peer device yet. Switch to this device to import it.",
       "failed": "Import failed: {{error}}"
     },
     "submissions": {

@@ -1,4 +1,21 @@
 {
+  "externalControl": {
+    "port": "監聽連接埠",
+    "title": "外部控制",
+    "enable": "啟用本機 HTTP 存取",
+    "description": "允許整合工具在選取的本機專案工作區執行任務。工具核准由桌面端處理。",
+    "retry": "重試",
+    "endpoint": "API 位址",
+    "name": "整合名稱",
+    "workspaces": "授權工作區",
+    "origin": "網頁來源（選填）",
+    "originHint": "網頁直接連線時請填寫完整來源，包含連接埠。透過後端連線時留空。",
+    "access": "整合存取權限",
+    "issue": "建立權杖",
+    "token": "存取權杖",
+    "tokenHint": "請立即複製此權杖，它只會顯示一次。",
+    "revoke": "撤銷授權"
+  },
   "defaultHarness": {
     "title": "預設智能體執行模式",
     "description": "用於一般新會話；助理、ACP 與已指定模式的會話不受影響",
@@ -46,7 +63,12 @@
       "subtitle": "在主視窗之外顯示提醒、PR 狀態、進度、天氣等值得隨時看一眼的小卡片",
       "enable": "啟用小卡片",
       "description": "關閉後卡片會隱藏，智慧體也無法再建立或更新卡片，現有卡片會保留。",
-      "unsupported": "請更新目前主機後再管理小卡片。"
+      "unsupported": "請更新目前主機後再管理小卡片。",
+      "pinnedOn": "已釘選到桌面，位於圖示之上並在其他應用程式之下",
+      "pinnedOff": "未釘選到桌面",
+      "pinRecoveryFailed": "Windows 桌面無法使用，已取消釘選。開啟即可重新釘選。",
+      "pinCard": "將「{{title}}」釘選到桌面",
+      "pinFailed": "無法切換釘選狀態，請重試。"
     },
     "workspaceSearch": {
       "title": "加速工作區搜尋",
@@ -63,15 +85,44 @@
     "sectionDescription": "決定工具操作是否需要確認，以及哪些操作允許或拒絕",
     "mode": "預設權限模式",
     "ask": "需要確認",
-    "askDescription": "修改檔案、執行命令或存取外部服務時先確認。",
+    "askDescription": "普通工作區編輯、已識別的唯讀命令、任務排程和會話間訊息自動放行；其他命令、刪除、敏感檔案和發布操作仍需確認。",
     "fullAccess": "完全存取",
     "fullAccessDescription": "不再逐次確認工具操作。",
     "fullAccessWarningTitle": "啟用完全存取？",
     "fullAccessWarningMessage": "完全存取會預設允許工具執行，不再逐次確認。",
     "fullAccessConfirm": "啟用完全存取",
     "cancel": "取消",
-    "autoApprove": "自動批准",
-    "autoApproveDescription": "自動允許原本需要確認的操作。",
+    "autoApprove": "自動審批",
+    "autoApproveDescription": "執行前自動判斷操作是否安全；不確定的請求仍可交給使用者確認或直接拒絕。",
+    "automaticApprovalSectionTitle": "自動審批",
+    "automaticApprovalSectionDescription": "設定權限請求在交由使用者確認前的自動判斷與失敗處理方式。",
+    "approvalModel": "自動審批模型",
+    "approvalModelPlaceholder": "選擇模型",
+    "approvalModelUnavailable": "模型不可用（{{id}}）",
+    "approvalModelNotConfigured": "尚未設定",
+    "approvalModelFast": "快速模型",
+    "approvalModelPrimary": "主要模型",
+    "approvalModelKind": "自動審批模型類型",
+    "decisionModelEndpoint": "決策模型請求地址",
+    "decisionModelEndpointDescription": "決策模型請求使用的 HTTP 地址。",
+    "decisionModelApiKey": "決策模型 API Key",
+    "decisionModelApiKeyDescription": "API Key 會加密儲存在本機憑據儲存中。",
+    "decisionModelApiKeyPlaceholder": "輸入 API Key",
+    "decisionModelApiKeyConfigured": "已設定 API Key",
+    "saveDecisionModelApiKey": "儲存",
+    "clearDecisionModelApiKey": "清除",
+    "chatModel": "聊天模型",
+    "decisionModel": "決策模型（Jev）",
+    "decisionModelName": "決策模型名稱",
+    "approvalTimeout": "審批逾時",
+    "approvalTimeoutDescription": "逾時遵循錯誤處理策略。",
+    "seconds": "秒",
+    "onAsk": "自動審批不確定時",
+    "onAskDescription": "選擇不確定的結果是否進入權限信箱。",
+    "onError": "自動審批失敗時",
+    "onErrorDescription": "選擇 provider、逾時或解析失敗是否進入信箱。",
+    "askUser": "詢問",
+    "reject": "拒絕",
     "showInChatInput": "顯示權限模式選擇器",
     "showInChatInputDescription": "在輸入框下方顯示權限模式，可隨時為目前工作階段切換。",
     "globalRules": "全域規則",
@@ -91,7 +142,11 @@
     "removeGlobalRule": "刪除規則",
     "discardGlobalRules": "放棄變更",
     "saveGlobalRules": "儲存規則",
-    "globalRulesEffects": { "allow": "允許", "ask": "詢問", "deny": "拒絕" },
+    "globalRulesEffects": {
+      "allow": "允許",
+      "ask": "詢問",
+      "deny": "拒絕"
+    },
     "modeDescription": "作為新工作階段的預設設定，可在輸入框中暫時切換。"
   },
   "toolPresentation": {
@@ -101,9 +156,23 @@
     "description": "選擇模型看到工具的方式，只對切換設定後新建的工作階段生效。",
     "native": "原生工具",
     "ptc": "PTC（TypeScript）",
-    "ptcTooltip": "PTC 透過 RunCode 執行 TypeScript。"
+    "ptcTooltip": "PTC 透過 RunCode 執行 TypeScript。",
+    "ptcPython": "PTC（Python）",
+    "ptcPythonTooltip": "PTC 透過 RunCode 執行 Python。"
   },
   "projectPermissions": {
+    "title": "工具與命令權限",
+    "entryCount": "權限項目",
+    "summary": "允許 {{allow}} · 詢問 {{ask}} · 拒絕 {{deny}}",
+    "incomplete": "部分權限暫未載入完成",
+    "listTitle": "授權列表",
+    "empty": "暫無授權",
+    "unsaved": "有未儲存的修改",
+    "addAuthorization": "新增授權",
+    "editAuthorization": "編輯授權",
+    "clearRemembered": "清除記憶授權",
+    "source": "來源",
+    "actions": "操作",
     "description": "「始終允許」會儲存為目前專案的記憶授權；靜態專案規則會在工具執行前直接套用",
     "grantsTitle": "記憶授權",
     "grantsEmpty": "目前專案沒有記憶授權。",
@@ -135,9 +204,13 @@
     "saveRules": "儲存規則",
     "rulesSaveSuccess": "已儲存靜態專案規則",
     "rulesSaveFailed": "儲存靜態專案規則失敗",
-    "rulesConflict": "規則檔案已在外部變更，請重新開啟專案權限後再儲存。",
+    "rulesConflict": "規則檔案已在外部變更，請取消本機修改並重新整理後再試。",
     "cancel": "取消",
-    "effects": { "allow": "允許", "ask": "詢問", "deny": "拒絕" }
+    "effects": {
+      "allow": "允許",
+      "ask": "詢問",
+      "deny": "拒絕"
+    }
   },
   "deferredToolLoading": {
     "sectionTitle": "按需載入工具",
@@ -168,6 +241,14 @@
       "linux": "目前桌面環境可能不支援完整的滑鼠、鍵盤或螢幕控制。",
       "generic": "目前系統無法使用完整的桌面控制功能。"
     }
+  },
+  "browserLinks": {
+    "sectionTitle": "網頁連結",
+    "defaultTarget": "預設開啟方式",
+    "description": "選擇點擊對話中的網頁連結時使用的瀏覽器。僅對目前裝置生效，右鍵選單仍可單獨選擇。",
+    "builtin": "內建瀏覽器",
+    "external": "系統預設瀏覽器",
+    "browserTab": "目前瀏覽器（新分頁）"
   },
   "browserControl": {
     "sectionTitle": "瀏覽器控制",
@@ -230,5 +311,25 @@
     "saveSuccess": "設置已儲存",
     "saveFailed": "儲存失敗",
     "updateFailed": "設置失敗"
+  },
+  "genui": {
+    "title": "生成式 UI",
+    "description": "選擇新建生成式 UI 應用使用的元件庫。既有應用會繼續使用已儲存的元件庫與版本。",
+    "collection": "生成式 UI 設定",
+    "loading": "正在讀取元件設定",
+    "retry": "重試",
+    "unknown": "目前版本不支援此元件集合，已保留原設定。請選擇已安裝的集合。",
+    "collections": {
+      "openui": "Open Intelligent UI：在 FlowChat 中串流顯示 OpenUI Lang，保留本地狀態與動作。",
+      "openbitfun": "OpenBitFun：使用目前 OpenBitFun 元件庫與桌面樣式。"
+    },
+    "specification": "UI 規範",
+    "viewport": "目標視口",
+    "responsiveViewport": "響應目前宿主寬度",
+    "componentLibraries": "可用元件庫",
+    "styleResources": "樣式資源",
+    "hostShell": "宿主外殼",
+    "designRules": "設計規則",
+    "acceptance": "驗收檢查"
   }
 }

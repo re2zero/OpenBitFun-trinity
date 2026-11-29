@@ -1,3 +1,4 @@
+pub(crate) mod outbound;
 mod permissions;
 pub(crate) mod protocol;
 mod query_file;
@@ -175,10 +176,6 @@ async fn probe(request: DispatchProbeRequest) -> Result<DispatchProbeResponse> {
     if runner::is_supported() {
         capabilities.push(
             openbitfun_services_core::dispatch_contract::DISPATCH_DETACHED_WORKER_CAPABILITY
-                .to_string(),
-        );
-        capabilities.push(
-            openbitfun_services_core::dispatch_contract::DISPATCH_ACCOUNT_DAEMON_PROVISIONING_CAPABILITY
                 .to_string(),
         );
     }
@@ -418,6 +415,9 @@ async fn query_in_store(
                     workspace_path: Some(job.request.workspace_path.clone()),
                     remote_connection_id: None,
                     remote_ssh_host: None,
+                    include_system_prompt_preview: false,
+                    context_preview_category: None,
+                    context_estimate: None,
                     include_hidden_subagents: false,
                 },
             )
@@ -724,6 +724,8 @@ async fn inspect_model_readiness() -> Result<ModelReadiness> {
                 default_models: Default::default(),
                 models_dev_reasoning_catalog: None,
                 reasoning_preset_selection_supported: true,
+                session_model_write_fence_supported: false,
+                session_model_write_token: None,
                 session_model_id: None,
                 session_reasoning_preset: None,
             });

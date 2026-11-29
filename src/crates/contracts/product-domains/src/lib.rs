@@ -5,21 +5,21 @@
 
 pub mod account;
 pub mod agent_catalog;
-pub mod canvas;
+pub mod detached_dispatch_control;
+pub mod html_preview;
 pub mod mcp;
 pub mod native_hooks;
 pub mod product_control;
 pub mod product_control_owner_registry;
 pub mod product_release;
 pub mod product_search;
+pub mod remote_control;
 pub mod remote_surface;
 pub mod tool_permissions;
 
 #[cfg(feature = "external-sources")]
 pub mod session_import;
-
-#[cfg(feature = "appearance-market")]
-pub mod appearance_market;
+pub mod the_host;
 
 #[cfg(feature = "external-sources")]
 pub mod external_integration_policy;

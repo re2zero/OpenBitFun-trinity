@@ -467,10 +467,6 @@ fn builtin_skill_catalog_and_mode_policy_are_runtime_owned() {
     for removed in ["docx", "pdf", "pptx", "xlsx"] {
         assert_eq!(builtin_skill_group_key(removed), None);
     }
-    assert_eq!(
-        builtin_skill_group_key("create-openbitfun-skin"),
-        Some("meta")
-    );
     assert_eq!(builtin_skill_group_key("commit-push-pr"), Some("meta"));
     assert_eq!(builtin_skill_group_key("find-skills"), Some("meta"));
     assert_eq!(builtin_skill_group_key("miniapp-dev"), Some("miniapp"));
@@ -482,10 +478,6 @@ fn builtin_skill_catalog_and_mode_policy_are_runtime_owned() {
         builtin_skill_group_key("agent-browser"),
         Some("computer-use")
     );
-    assert_eq!(builtin_skill_group_key("agent-eval-canvas"), Some("canvas"));
-    assert_eq!(builtin_skill_group_key("openbitfun-canvas"), Some("canvas"));
-    assert_eq!(builtin_skill_group_key("pr-review-canvas"), Some("canvas"));
-    assert_eq!(builtin_skill_group_key("docs-canvas"), Some("canvas"));
     assert_eq!(builtin_skill_group_key("multitask"), Some("coordination"));
     assert_eq!(builtin_skill_group_key("plan"), Some("planning"));
     assert_eq!(builtin_skill_group_key("unknown-skill"), None);
@@ -496,10 +488,6 @@ fn builtin_skill_catalog_and_mode_policy_are_runtime_owned() {
     );
     assert_eq!(
         resolve_builtin_default_enabled("ppt-design", "Cowork"),
-        Some(true)
-    );
-    assert_eq!(
-        resolve_builtin_default_enabled("create-openbitfun-skin", "DeepResearch"),
         Some(true)
     );
     for mode in ["Standard", "Claw", "Creative", "Cowork", "DeepResearch"] {
@@ -593,28 +581,6 @@ fn builtin_skill_catalog_and_mode_policy_are_runtime_owned() {
             Some(expected),
             "unexpected plan default for {mode_id}"
         );
-    }
-    for skill in [
-        "agent-eval-canvas",
-        "docs-canvas",
-        "openbitfun-canvas",
-        "pr-review-canvas",
-    ] {
-        for mode_id in [
-            "Standard",
-            "Standard",
-            "Claw",
-            "Cowork",
-            "Creative",
-            "ComputerUse",
-            "DeepResearch",
-        ] {
-            assert_eq!(
-                resolve_builtin_default_enabled(skill, mode_id),
-                Some(false),
-                "Canvas skill {skill} must stay opt-in for mode {mode_id}"
-            );
-        }
     }
 }
 

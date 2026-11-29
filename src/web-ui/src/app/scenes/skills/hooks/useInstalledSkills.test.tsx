@@ -3,7 +3,8 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SkillInfo, SkillScanDiagnostic } from '@/infrastructure/config/types';
+import type { SkillInfo, SkillLevel, SkillScanDiagnostic } from '@/infrastructure/config/types';
+import { WorkspaceKind, WorkspaceType, type WorkspaceInfo } from '@/shared/types';
 import { globalEventBus } from '@/infrastructure/event-bus';
 import { useInstalledSkills } from './useInstalledSkills';
 import type { InstalledFilter } from '../skillsSceneStore';
@@ -55,15 +56,19 @@ vi.mock('@/shared/notification-system', () => ({
 
 let currentInstalled: ReturnType<typeof useInstalledSkills> | null = null;
 
-function Harness({ enabled, activeFilter = 'all', searchQuery = '' }: {
+function Harness({ enabled, activeFilter = 'all', searchQuery = '', workspace, initialLevel }: {
   enabled: boolean;
   activeFilter?: InstalledFilter;
   searchQuery?: string;
+  workspace?: WorkspaceInfo;
+  initialLevel?: SkillLevel;
 }) {
   const installed = useInstalledSkills({
     searchQuery,
     activeFilter,
     enabled,
+    workspace,
+    initialLevel,
   });
   currentInstalled = installed;
   return <span>{installed.loading ? 'loading' : 'idle'}</span>;
@@ -101,6 +106,41 @@ describe('useInstalledSkills', () => {
     await act(async () => root.unmount());
     container.remove();
     vi.useRealTimers();
+  });
+
+  describe('on a CLI peer host', () => {
+    const skills = [{ key: 'user::openbitfun::good', name: 'good', sourceId: 'openbitfun', sourceSlot: 'openbitfun', level: 'user', path: '/skills/good' }];
+
+    it('lists Skills read-only when the host reports no direct management', async () => {
+      getSkillConfigsMock.mockResolvedValue(skills);
+      getGlobalSkillSettingsMock.mockResolvedValue({
+        directSkillManagementVersion: 0,
+        globallyDisabledUserSkillKeys: [],
+        globallyDisabledProjectSkillKeys: [],
+      });
+      await act(async () => root.render(<Harness enabled />));
+      expect(currentInstalled?.skills).toEqual(skills);
+      expect(currentInstalled?.error).toBeNull();
+      expect(currentInstalled?.canToggleSkill(skills[0] as never)).toBe(false);
+    });
+
+    it('still lists Skills when an older host refuses the availability settings', async () => {
+      getSkillConfigsMock.mockResolvedValue(skills);
+      getGlobalSkillSettingsMock.mockRejectedValue(new Error(
+        "command 'get_global_skill_settings' is not supported on CLI peer host: the CLI peer host has no handler for this command",
+      ));
+      await act(async () => root.render(<Harness enabled />));
+      expect(currentInstalled?.skills).toEqual(skills);
+      expect(currentInstalled?.error).toBeNull();
+      expect(currentInstalled?.canToggleSkill(skills[0] as never)).toBe(false);
+    });
+
+    it('keeps reporting other availability failures', async () => {
+      getSkillConfigsMock.mockResolvedValue(skills);
+      getGlobalSkillSettingsMock.mockRejectedValue(new Error('config is unreadable'));
+      await act(async () => root.render(<Harness enabled />));
+      expect(currentInstalled?.error).not.toBeNull();
+    });
   });
 
   it('preserves available skills alongside discovery failures', async () => {
@@ -142,6 +182,43 @@ describe('useInstalledSkills', () => {
     expect(currentInstalled?.diagnostics).toEqual([]);
     expect(currentInstalled?.catalogReady).toBe(false);
     expect(currentInstalled?.counts.all).toBe(0);
+  });
+
+  it.each([{ entries: [] }, { entries: [{ key: 'review', name: 'Review', level: 'user', path: '/skills/review' }] }])('keeps a successful snapshot during forced background scans: $entries.length entries', async ({ entries }) => {
+    getSkillConfigsMock.mockResolvedValueOnce(entries);
+    await act(async () => root.render(<Harness enabled />));
+    let finish!: (skills: typeof entries) => void;
+    getSkillConfigsMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    let refresh!: Promise<void>;
+    await act(async () => { refresh = currentInstalled!.loadSkills(true, { background: true }); });
+    expect(currentInstalled?.loading).toBe(false);
+    expect(currentInstalled?.skills).toEqual(entries);
+    expect(getSkillConfigsMock).toHaveBeenLastCalledWith({ forceRefresh: true, workspaceId: 'workspace-id' });
+    const updated = [{ key: 'updated', name: 'Updated', level: 'user', path: '/skills/updated' }];
+    await act(async () => { finish(updated); await refresh; });
+    expect(currentInstalled?.skills).toEqual(updated);
+  });
+
+  it('keeps background scan failures visible and fences a later workspace switch', async () => {
+    await act(async () => root.render(<Harness enabled />));
+    getSkillConfigsMock.mockRejectedValueOnce(new Error('Scan failed'));
+    await act(async () => { await currentInstalled!.loadSkills(true, { background: true }); });
+    expect(currentInstalled?.error).toBe('Scan failed');
+    getSkillConfigsMock.mockReturnValue(new Promise(() => {}));
+    workspaceMock.id = 'workspace-b';
+    await act(async () => root.render(<Harness enabled />));
+    await act(async () => { void currentInstalled!.loadSkills(true, { background: true }); });
+    expect(currentInstalled?.loading).toBe(true);
+    expect(currentInstalled?.skills).toEqual([]);
+  });
+
+  it('requires a new snapshot after disabling and re-enabling the catalog', async () => {
+    await act(async () => root.render(<Harness enabled />));
+    await act(async () => root.render(<Harness enabled={false} />));
+    getSkillConfigsMock.mockReturnValue(new Promise(() => {}));
+    await act(async () => root.render(<Harness enabled />));
+    await act(async () => { void currentInstalled!.loadSkills(true, { background: true }); });
+    expect(currentInstalled?.loading).toBe(true);
   });
 
   it('reports unsupported skill capabilities without claiming a scan failure', async () => {
@@ -414,6 +491,25 @@ describe('useInstalledSkills', () => {
     expect(notificationMocks.success).not.toHaveBeenCalled();
     expect(notificationMocks.error).not.toHaveBeenCalled();
     expect(getSkillConfigsMock).toHaveBeenCalledOnce();
+  });
+
+  it('installs into the explicitly selected project even when the active workspace changes', async () => {
+    vi.useFakeTimers();
+    const workspace: WorkspaceInfo = { id: 'owned-project', name: 'Owned project', rootPath: '/owned',
+      workspaceKind: WorkspaceKind.Normal, workspaceType: WorkspaceType.SingleProject,
+      languages: [], tags: [], openedAt: '', lastAccessed: '' };
+    await act(async () => { root.render(<Harness enabled workspace={workspace} initialLevel="project" />); });
+    expect(currentInstalled?.formLevel).toBe('project');
+    await act(async () => { currentInstalled?.setFormPath('/skills/test'); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+    workspaceMock.id = 'unrelated-project';
+    await act(async () => { root.render(<Harness enabled workspace={workspace} initialLevel="project" />); });
+    await act(async () => { expect(await currentInstalled?.handleAdd()).toBe(true); });
+    expect(addSkillMock).toHaveBeenCalledExactlyOnceWith({
+      sourcePath: '/skills/test', level: 'project', workspaceId: 'owned-project',
+    });
+    expect(getSkillConfigsMock).toHaveBeenLastCalledWith({ forceRefresh: true, workspaceId: 'owned-project' });
+    expect(currentInstalled?.formLevel).toBe('project');
   });
 
   it('ignores path validation that finishes after switching away', async () => {

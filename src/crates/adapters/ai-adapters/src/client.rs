@@ -7,9 +7,13 @@
 pub(crate) mod format;
 pub(crate) mod healthcheck;
 pub(crate) mod http;
+mod image_budget;
+#[cfg(feature = "image-generation")]
+pub mod image_generation;
 pub(crate) mod quirks;
 mod request_capacity;
 pub(crate) mod response_aggregator;
+pub(crate) mod responses_websocket;
 pub(crate) mod sse;
 pub(crate) mod utils;
 
@@ -22,7 +26,7 @@ use crate::types::*;
 use anyhow::Result;
 use format::ApiFormat;
 use log::warn;
-use openbitfun_core_types::errors::AiProviderError;
+use openbitfun_core_types::errors::{AiProviderError, ErrorCategory};
 use reqwest::Client;
 use std::time::Duration;
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
@@ -59,6 +63,8 @@ pub struct StreamOptions {
 
 #[derive(Debug, Clone)]
 pub struct AIClient {
+    pub(crate) websocket_client: Client,
+    pub(crate) responses_sessions: Arc<responses_websocket::Sessions>,
     pub(crate) client: Client,
     pub config: AIConfig,
     pub(crate) stream_options: StreamOptions,
@@ -99,8 +105,18 @@ impl AIClient {
         proxy_config: Option<ProxyConfig>,
         stream_options: StreamOptions,
     ) -> Self {
-        let client = http::create_http_client(proxy_config, config.skip_ssl_verify);
+        let client = http::create_model_http_client(
+            proxy_config.clone(),
+            config.skip_ssl_verify,
+            &config.request_url,
+        );
         Self {
+            websocket_client: http::create_websocket_http_client(
+                proxy_config,
+                config.skip_ssl_verify,
+                &config.request_url,
+            ),
+            responses_sessions: Arc::new(responses_websocket::Sessions::default()),
             client,
             config,
             stream_options,
@@ -363,7 +379,10 @@ impl AIClient {
         extra_body: Option<serde_json::Value>,
         trace: Option<ModelExchangeTraceConfig>,
     ) -> Result<StreamResponse> {
-        self.send_message_stream_with_extra_body_and_max_attempts(
+        let messages = self
+            .prepare_message_inputs(messages, tools.as_deref(), None, extra_body.as_ref())
+            .await?;
+        self.send_prepared_message_stream(
             messages,
             tools,
             extra_body,
@@ -399,31 +418,16 @@ impl AIClient {
         trace: Option<ModelExchangeTraceConfig>,
     ) -> Result<StreamResponse> {
         let custom_body = self.config.custom_request_body.clone();
-        if matches!(
-            ApiFormat::parse(&self.config.format)?,
-            ApiFormat::OpenAIResponses
-        ) {
-            return openai::responses::send_stream(
-                self,
+        let messages = self
+            .prepare_message_inputs(
                 messages,
-                tools,
-                custom_body,
-                1,
-                trace,
-                request_context,
+                tools.as_deref(),
+                request_context.as_ref(),
+                custom_body.as_ref(),
             )
-            .await;
-        }
-
-        self.send_message_stream_with_extra_body_and_max_attempts(
-            messages,
-            tools,
-            custom_body,
-            1,
-            trace,
-            request_context,
-        )
-        .await
+            .await?;
+        self.send_prepared_message_stream(messages, tools, custom_body, 1, trace, request_context)
+            .await
     }
 
     pub async fn send_message(
@@ -537,9 +541,17 @@ impl AIClient {
     ) -> Result<GeminiResponse> {
         let request_context =
             crate::providers::shared::prepare_request_context(self, request_context);
+        let messages = self
+            .prepare_message_inputs(
+                messages,
+                tools.as_deref(),
+                request_context.as_ref(),
+                extra_body.as_ref(),
+            )
+            .await?;
         for attempt in 0..max_attempts {
             let stream_response = match self
-                .send_message_stream_with_extra_body_and_max_attempts(
+                .send_prepared_message_stream(
                     messages.clone(),
                     tools.clone(),
                     extra_body.clone(),
@@ -551,7 +563,13 @@ impl AIClient {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    if attempt == max_attempts - 1 {
+                    if attempt == max_attempts - 1
+                        || error
+                            .downcast_ref::<AiProviderError>()
+                            .is_some_and(|error| {
+                                error.delivery_uncertain || error.http_status == Some(413)
+                            })
+                    {
                         return Err(error);
                     }
                     let delay_ms = send_message_retry_delay_ms_for_error(attempt, &error);
@@ -581,7 +599,13 @@ impl AIClient {
                         &error.to_string(),
                     )
                     .await;
-                    if attempt == max_attempts - 1 {
+                    if attempt == max_attempts - 1
+                        || error
+                            .downcast_ref::<AiProviderError>()
+                            .is_some_and(|error| {
+                                error.delivery_uncertain || error.http_status == Some(413)
+                            })
+                    {
                         return Err(error);
                     }
                     let delay_ms = send_message_retry_delay_ms_for_error(attempt, &error);
@@ -600,7 +624,120 @@ impl AIClient {
         unreachable!("send_message retry loop always returns")
     }
 
-    async fn send_message_stream_with_extra_body_and_max_attempts(
+    async fn prepare_message_inputs(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<&[ToolDefinition]>,
+        request_context: Option<&ModelRequestContext>,
+        extra_body: Option<&serde_json::Value>,
+    ) -> Result<Vec<Message>> {
+        // Project only the outgoing copy, against the actual selected client.
+        responses_websocket::validate(self)?;
+        // Account/channel failover and direct analysis calls share this boundary.
+        let messages = image_budget::project(
+            messages,
+            self.config.max_images_per_request,
+            request_context.and_then(|context| context.image_turn_start),
+            ApiFormat::parse(&self.config.format)?,
+            request_context.map_or_else(
+                || tools.is_none_or(<[_]>::is_empty),
+                |context| context.retain_latest_user_image,
+            ),
+        )?;
+        image_budget::validate_extra_body(self.config.max_images_per_request, extra_body)?;
+        #[cfg(feature = "vision-input")]
+        let replaced = image_budget::context::validate_override(
+            self,
+            &messages,
+            tools,
+            request_context,
+            extra_body,
+        )?;
+        #[cfg(feature = "vision-input")]
+        let messages = if !replaced
+            && messages
+                .iter()
+                .any(image_budget::context::may_contain_images)
+        {
+            let budget = image_budget::context::Budget::for_request(
+                self,
+                tools,
+                request_context,
+                extra_body,
+            )?;
+            // Decoding and resampling a large screenshot can occupy a CPU for
+            // a full scheduling slice. Keep it off the async transport worker.
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut messages = messages;
+                image_budget::context::apply(&mut messages, budget)?;
+                Ok(messages)
+            })
+            .await??
+        } else {
+            messages
+        };
+        Ok(messages)
+    }
+
+    async fn send_prepared_message_stream(
+        &self,
+        messages: Vec<Message>,
+        tools: Option<Vec<ToolDefinition>>,
+        extra_body: Option<serde_json::Value>,
+        max_tries: usize,
+        trace: Option<ModelExchangeTraceConfig>,
+        request_context: Option<ModelRequestContext>,
+    ) -> Result<StreamResponse> {
+        let can_reduce_batch = extra_body.as_ref().is_none_or(|body| {
+            ["messages", "input", "contents"]
+                .iter()
+                .all(|key| body.get(key).is_none())
+        });
+        let Some(smaller) = can_reduce_batch
+            .then(|| image_budget::smaller_tool_batch(&messages))
+            .flatten()
+        else {
+            return self
+                .send_wire_message_stream(
+                    messages,
+                    tools,
+                    extra_body,
+                    max_tries,
+                    trace,
+                    request_context,
+                )
+                .await;
+        };
+        let outcome = self
+            .send_wire_message_stream(
+                messages,
+                tools.clone(),
+                extra_body.clone(),
+                max_tries,
+                trace.clone(),
+                request_context.clone(),
+            )
+            .await;
+        if let Err(error) = &outcome {
+            if error
+                .downcast_ref::<AiProviderError>()
+                .is_some_and(|error| {
+                    error.http_status == Some(413)
+                        && error.category == ErrorCategory::InvalidRequest
+                        && !error.delivery_uncertain
+                })
+            {
+                // Only a confirmed byte-limit rejection is safe to resend. This
+                // retry changes the body and retains the tool-call protocol.
+                return self
+                    .send_wire_message_stream(smaller, tools, extra_body, 1, trace, request_context)
+                    .await;
+            }
+        }
+        outcome
+    }
+
+    async fn send_wire_message_stream(
         &self,
         messages: Vec<Message>,
         tools: Option<Vec<ToolDefinition>>,
@@ -869,6 +1006,7 @@ mod tests {
             format: format.to_string(),
             context_window: 128000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -877,7 +1015,52 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body,
             custom_request_body_mode: None,
+            responses: None,
         })
+    }
+
+    #[tokio::test]
+    async fn loopback_model_request_override_works_with_outbound_proxy_enabled() {
+        let state = StreamRetryFixtureState {
+            attempts: Arc::new(AtomicUsize::new(1)),
+        };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(malformed_stream_then_success))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let gateway = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        // An invalid proxy cannot serve the request. The base URL is deliberately
+        // remote: the explicit request override is the actual transport target.
+        let mut config = make_test_client("openai", None).config;
+        config.request_url = endpoint;
+        let client = AIClient::new_with_proxy(
+            config,
+            Some(crate::types::ProxyConfig {
+                enabled: true,
+                url: "http://unavailable-proxy.invalid:8080".into(),
+                ..Default::default()
+            }),
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client.send_message(vec![], None),
+        )
+        .await;
+        gateway.abort();
+        assert_eq!(
+            result
+                .expect("local gateway request timed out")
+                .unwrap()
+                .text,
+            "Recovered"
+        );
+        assert_eq!(state.attempts.load(Ordering::SeqCst), 2);
     }
 
     fn make_trim_test_client(format: &str) -> AIClient {
@@ -888,19 +1071,23 @@ mod tests {
 
     fn structured_output_context() -> ModelRequestContext {
         ModelRequestContext {
+            conversation_scope: None,
             prompt_cache_route_key: None,
             output_schema: Some(json!({
                 "type": "object",
                 "properties": { "summary": { "type": "string" } }
             })),
+            ..Default::default()
         }
     }
 
     #[test]
     fn chat_prompt_cache_key_is_sent_only_to_the_official_openai_endpoint() {
         let context = ModelRequestContext {
+            conversation_scope: None,
             prompt_cache_route_key: Some("lineage-1".to_string()),
             output_schema: None,
+            ..Default::default()
         };
         let official = openai::chat::build_request_body_with_context(
             &make_test_client("openai", None),
@@ -1333,6 +1520,7 @@ mod tests {
             format: "openai".to_string(),
             context_window: 128000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -1341,6 +1529,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "max",
@@ -1366,6 +1555,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 200000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -1374,6 +1564,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "on",
@@ -1398,6 +1589,7 @@ mod tests {
             format: "gemini".to_string(),
             context_window: 128000,
             max_tokens: Some(4096),
+            max_images_per_request: None,
             temperature: Some(0.2),
             top_p: Some(0.8),
             inline_think_in_text: false,
@@ -1406,6 +1598,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "budget",
@@ -1480,6 +1673,7 @@ mod tests {
             format: "gemini".to_string(),
             context_window: 128000,
             max_tokens: Some(4096),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -1488,6 +1682,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         });
 
         let gemini_tools = GeminiMessageConverter::convert_tools(Some(vec![ToolDefinition {
@@ -1517,7 +1712,7 @@ mod tests {
     }
 
     #[test]
-    fn openai_chat_rejects_unmapped_model_config_toggle_for_an_unverified_endpoint() {
+    fn openai_chat_uses_format_fallback_for_an_unverified_endpoint() {
         let client = AIClient::new(AIConfig {
             name: "openai-compatible".to_string(),
             base_url: "https://example.com/v1".to_string(),
@@ -1527,6 +1722,7 @@ mod tests {
             format: "openai".to_string(),
             context_window: 128000,
             max_tokens: Some(4096),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -1535,22 +1731,23 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "on",
             vec![ReasoningPresetAction::Toggle { enabled: true }],
         ));
 
-        let error = openai::chat::try_build_request_body(
+        let body = openai::chat::try_build_request_body(
             &client,
             &client.config.request_url,
             vec![json!({ "role": "user", "content": "hello" })],
             None,
             None,
         )
-        .expect_err("an unverified compatible endpoint must reject generic toggle");
+        .expect("an unverified compatible endpoint should use the format fallback");
 
-        assert!(error.to_string().contains("unsupported"));
+        assert_eq!(body["reasoning_effort"], "medium");
     }
 
     #[test]
@@ -1564,6 +1761,7 @@ mod tests {
             format: "openai".to_string(),
             context_window: 128000,
             max_tokens: Some(4096),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -1572,6 +1770,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "max",
@@ -1589,7 +1788,7 @@ mod tests {
         );
 
         assert_eq!(request_body["thinking"]["type"], "enabled");
-        assert_eq!(request_body["reasoning_effort"], "max");
+        assert_eq!(request_body["reasoning_effort"], "high");
     }
 
     #[test]
@@ -1603,6 +1802,7 @@ mod tests {
             format: "openai".to_string(),
             context_window: 128000,
             max_tokens: Some(4096),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -1611,6 +1811,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "off",
@@ -1640,6 +1841,7 @@ mod tests {
             format: "openai".to_string(),
             context_window: 1_000_000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -1648,6 +1850,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&relayed_reasoning_preset(
             "max",
@@ -1681,6 +1884,7 @@ mod tests {
             format: "openai".to_string(),
             context_window: 1_000_000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -1689,6 +1893,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&relayed_reasoning_preset(
             "off",
@@ -1794,7 +1999,7 @@ mod tests {
     }
 
     #[test]
-    fn build_openbitfun_openai_request_body_maps_deepseek_pro_xhigh_to_max() {
+    fn build_openbitfun_openai_request_body_maps_deepseek_pro_xhigh_to_high() {
         let mut client = make_test_client("openai", None);
         client.config.name = "openbitfun".to_string();
         client.config.base_url = "https://api.openbitfun.com/v1".to_string();
@@ -1818,7 +2023,7 @@ mod tests {
         );
 
         assert_eq!(request_body["thinking"]["type"], "enabled");
-        assert_eq!(request_body["reasoning_effort"], "max");
+        assert_eq!(request_body["reasoning_effort"], "high");
     }
 
     #[test]
@@ -1858,6 +2063,7 @@ mod tests {
             format: "openai".to_string(),
             context_window: 128_000,
             max_tokens: Some(4096),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -1866,6 +2072,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "invalid",
@@ -1897,6 +2104,7 @@ mod tests {
             format: "openai".to_string(),
             context_window: 128000,
             max_tokens: Some(4096),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -1905,6 +2113,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "on",
@@ -1924,6 +2133,61 @@ mod tests {
     }
 
     #[test]
+    fn siliconflow_effort_and_budget_use_documented_fields() {
+        let base_config = || AIConfig {
+            name: "siliconflow".to_string(),
+            base_url: "https://api.siliconflow.cn/v1".to_string(),
+            request_url: "https://api.siliconflow.cn/v1/chat/completions".to_string(),
+            api_key: "test-key".to_string(),
+            model: "Pro/zai-org/GLM-5.2".to_string(),
+            format: "openai".to_string(),
+            context_window: 128000,
+            max_tokens: Some(4096),
+            max_images_per_request: None,
+            temperature: None,
+            top_p: None,
+            inline_think_in_text: false,
+            custom_headers: None,
+            custom_headers_mode: None,
+            skip_ssl_verify: false,
+            custom_request_body: None,
+            custom_request_body_mode: None,
+            responses: None,
+        };
+
+        let effort_client = AIClient::new(base_config()).with_reasoning_preset(&reasoning_preset(
+            "high",
+            vec![ReasoningPresetAction::Effort {
+                value: "xhigh".to_string(),
+            }],
+        ));
+        let effort_body = openai::chat::build_request_body(
+            &effort_client,
+            &effort_client.config.request_url,
+            vec![json!({ "role": "user", "content": "hello" })],
+            None,
+            None,
+        );
+        assert_eq!(effort_body["enable_thinking"], true);
+        assert_eq!(effort_body["reasoning_effort"], "max");
+        assert!(effort_body.get("thinking_budget").is_none());
+
+        let budget_client = AIClient::new(base_config()).with_reasoning_preset(&reasoning_preset(
+            "budget",
+            vec![ReasoningPresetAction::BudgetTokens { value: 4096 }],
+        ));
+        let budget_body = openai::chat::build_request_body(
+            &budget_client,
+            &budget_client.config.request_url,
+            vec![json!({ "role": "user", "content": "hello" })],
+            None,
+            None,
+        );
+        assert_eq!(budget_body["enable_thinking"], true);
+        assert_eq!(budget_body["thinking_budget"], 4096);
+    }
+
+    #[test]
     fn build_responses_request_body_applies_explicit_none_effort() {
         let client = AIClient::new(AIConfig {
             name: "responses".to_string(),
@@ -1934,6 +2198,7 @@ mod tests {
             format: "responses".to_string(),
             context_window: 128000,
             max_tokens: Some(4096),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -1942,6 +2207,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "none",
@@ -1975,6 +2241,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 200000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -1983,6 +2250,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "high",
@@ -2015,6 +2283,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 200000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -2023,6 +2292,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "on",
@@ -2054,6 +2324,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 200000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -2062,6 +2333,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "on",
@@ -2093,6 +2365,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 200000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -2101,6 +2374,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "high",
@@ -2134,6 +2408,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 200000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -2142,6 +2417,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         });
 
         let request_body = anthropic::request::build_request_body(
@@ -2168,6 +2444,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 200000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -2176,6 +2453,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "max",
@@ -2195,7 +2473,7 @@ mod tests {
 
         assert_eq!(request_body["thinking"]["type"], "enabled");
         assert!(request_body["thinking"].get("budget_tokens").is_none());
-        assert_eq!(request_body["output_config"]["effort"], "max");
+        assert_eq!(request_body["output_config"]["effort"], "high");
     }
 
     #[test]
@@ -2209,6 +2487,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 1_000_000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -2217,6 +2496,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&relayed_reasoning_preset(
             "max",
@@ -2251,6 +2531,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 1_000_000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -2259,6 +2540,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&relayed_reasoning_preset(
             "off",
@@ -2291,6 +2573,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 1_000_000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -2299,6 +2582,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "off",
@@ -2329,6 +2613,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 1_000_000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -2337,6 +2622,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "high",
@@ -2369,6 +2655,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 1_000_000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -2377,6 +2664,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&relayed_reasoning_preset(
             "low",
@@ -2411,6 +2699,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 200000,
             max_tokens: Some(4000),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -2419,6 +2708,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "on",
@@ -2449,6 +2739,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 200000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -2457,6 +2748,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         });
 
         let request_body = anthropic::request::build_request_body(
@@ -2483,6 +2775,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 200000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -2491,6 +2784,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "off",
@@ -2521,6 +2815,7 @@ mod tests {
             format: "anthropic".to_string(),
             context_window: 200000,
             max_tokens: Some(8192),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -2529,6 +2824,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
         .with_reasoning_preset(&reasoning_preset(
             "high",
@@ -2784,6 +3080,54 @@ mod tests {
         let response = result.expect("the second stream attempt should succeed");
         assert_eq!(response.text, "Recovered");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn oversized_http_body_reaches_the_caller_without_a_retry() {
+        use axum::http::StatusCode;
+        use openbitfun_core_types::errors::{AiProviderError, ErrorCategory};
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&attempts);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                async {
+                    (
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "<html><title>413 Request Entity Too Large</title></html>",
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = make_test_client("openai", None);
+        client.config.request_url =
+            format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let messages = vec![crate::types::Message::user(
+            "Inspect the attachment.".into(),
+        )];
+
+        let streamed = client
+            .send_message_stream(messages.clone(), None, None)
+            .await
+            .err()
+            .unwrap();
+        let aggregated = client.send_message(messages, None).await.err().unwrap();
+        server.abort();
+
+        for error in [streamed, aggregated] {
+            let detail = error.downcast_ref::<AiProviderError>().unwrap();
+            assert_eq!(detail.http_status, Some(413));
+            assert_eq!(detail.category, ErrorCategory::InvalidRequest);
+            assert!(detail.message.contains("Crop images"));
+        }
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "one HTTP request per call"
+        );
     }
 
     #[test]

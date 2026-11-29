@@ -1,4 +1,4 @@
-**English** · [中文](README.zh-CN.md)
+**English** · [中文](README.zh-CN.md) · [日本語](README.ja.md)
 
 <div align="center">
 
@@ -19,6 +19,14 @@ OpenBitFun is a highly customizable, open-source agent workspace that keeps work
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue?style=flat-square)](https://openbitfun.com/download)
 
 [![Trendshift](https://trendshift.io/api/badge/repositories/44672)](https://trendshift.io/repositories/44672)
+
+## Join the community
+
+Scan the QR code with WeChat to add us and request to join the OpenBitFun community group.
+
+<a href="./png/openbitfun-community-wechat.png">
+  <img src="./png/openbitfun-community-wechat.png" alt="WeChat QR code for joining the OpenBitFun community" width="147" />
+</a>
 
 </div>
 
@@ -57,6 +65,8 @@ OpenBitFun is a highly customizable, open-source agent workspace that keeps work
 
 **Your phone is a remote controller.** Send instructions, check progress, and respond to approval requests from your phone or browser. Tasks run on the selected host and keep going when you switch views or disconnect the controller.
 
+**The official Relay is ready to use; no server deployment is required.** Sign in on your devices with the same OpenBitFun account, using GitHub or an email verification code where supported. Same-network connections are also available. See the [connection FAQ](./src/apps/relay-server/FAQ.md) for login, internet access, and self-hosting requirements.
+
 **On mobile, switch between layouts for one, two, or three screens.** Focus on the conversation with a single screen, then unfold your phone to view conversations and files side by side. The interface adapts as the screen layout changes.
 
 ![Switching between connected computers and remotely controlling the selected device from a phone](./png/openbitfun-multi-device.png)
@@ -64,9 +74,11 @@ OpenBitFun is a highly customizable, open-source agent workspace that keeps work
 <details>
 <summary>Connection and deployment details</summary>
 
-Use SSH to work on a remote host, through a jump host, or inside a container, with files, commands, and agent execution in the target environment. The desktop app and CLI share core execution capabilities; mobile clients and messaging bots offer more ways to control tasks.
+Use SSH to work on a remote host, through a jump host, or inside a container. File access, terminals, and workspace commands target that environment; the Agent Runtime stays on the OpenBitFun host. The desktop app and CLI share core execution capabilities; mobile clients and messaging bots offer more ways to control tasks.
 
-Account login, synchronization, and control between devices on the same account run through a [Relay server you deploy](./src/apps/relay-server/README.md). See [Remote Connect](./docs/interactive-capabilities/capabilities/feature.remote-connect.md) and [remote workspaces](./docs/features/remote-workspaces.md) for connection options.
+Same-account device control uses the official Relay by default. Desktop can also run a local Relay for same-network mobile control. Both paths use the online OpenBitFun identity service for sign-in; LAN mode is not an offline-login option. A private Relay requires a matching client build: see the [deployment guide](./src/apps/relay-server/README.md#for-community-developers-and-forks).
+
+Device-to-device payloads are encrypted end to end with keys generated on the devices. Sessions and files are read from the owning online device on demand; the Relay still handles account, device, and routing metadata. This does not cover traffic to model providers, messaging bots, or published Pages. See the [privacy boundaries](./src/apps/relay-server/FAQ.md#what-can-the-services-see), [Remote Connect](./docs/interactive-capabilities/capabilities/feature.remote-connect.md), and [remote workspaces](./docs/features/remote-workspaces.md).
 
 </details>
 
@@ -84,7 +96,7 @@ Install and reuse the apps you build, or explore the [Mini App Marketplace](http
 
 - **Build a specialist agent.** Choose a model, define its role, and equip it with the tools and workflows it needs for motion comic production, visual design, code review, or your own field.
 - **Connect tools and workflows.** Connect tools through MCP, turn repeatable processes into Skills, and use Hooks to customize how tasks run.
-- **Change the interface and source.** Install [skins](https://market.openbitfun.com/skin/) for a new look, or modify the UI, tools, and runtime source to build your own version of OpenBitFun.
+- **Change the interface and source.** Choose a built-in theme, or modify the UI, tools, and runtime source to build your own version of OpenBitFun.
 
 **You can ask OpenBitFun's Code Agent to modify and extend OpenBitFun itself.**
 
@@ -121,7 +133,7 @@ Getting there means making long-running tasks more reliable, the runtime more ef
 
 **Share what you build, offer feedback, or contribute code to help shape OpenBitFun.**
 
-Share your use cases and experience, contribute agents, Skills, Mini Apps, or skins, or help improve the docs, interface, and runtime. Ideas and questions are welcome in this repository's Issues and Discussions. See the [contribution guide](./CONTRIBUTING.md) for the development workflow.
+Share your use cases and experience, contribute agents, Skills, or Mini Apps, or help improve the docs, interface, and runtime. Ideas and questions are welcome in this repository's Issues and Discussions. See the [contribution guide](./CONTRIBUTING.md) for the development workflow.
 
 <details>
 <summary>Download, setup, and running from source</summary>
@@ -145,8 +157,17 @@ Desktop development supports frontend hot reload and automatic Rust rebuilds. Se
 
 Core code is licensed under the [MIT License](./LICENSE). Third-party dependencies and assets retain their own licenses. Thanks to the open-source authors and contributors who make this work possible. To report a vulnerability, see the [security policy](./SECURITY.md).
 
-## Join the community
+## Star History
 
-Scan the QR code with WeChat to add us and request to join the OpenBitFun community group.
+<a href="https://www.star-history.com/?repos=gcwing%2Fopenbitfun&amp;type=date&amp;legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=gcwing/openbitfun&amp;type=date&amp;legend=top-left&amp;theme=dark" />
+    <img alt="OpenBitFun Star History Chart" src="https://api.star-history.com/chart?repos=gcwing/openbitfun&amp;type=date&amp;legend=top-left" />
+  </picture>
+</a>
 
-<img src="./png/openbitfun-community-wechat.png" alt="WeChat QR code for joining the OpenBitFun community" width="360" />
+### Native mobile development
+
+Android, iOS and HarmonyOS source code and releases have moved to
+[OpenBitFun-Mobile](https://github.com/openBitFun/OpenBitFun-Mobile).
+The browser mobile-web client and Desktop/CLI/Relay host implementations remain in this repository.

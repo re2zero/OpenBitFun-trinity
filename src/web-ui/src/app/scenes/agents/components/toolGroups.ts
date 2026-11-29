@@ -48,7 +48,7 @@ const BUILTIN_TOOL_GROUPS: BuiltinToolGroupDefinition[] = [
   {
     id: 'builtin:delegation',
     labelKey: 'agentsOverview.toolGroups.delegation',
-    toolNames: ['AgentSpawn', 'AgentSendInput', 'AgentControl', 'AgentList', 'ListModels', 'AgentWait', 'Skill'],
+    toolNames: ['AgentSpawn', 'AgentFork', 'AgentSendInput', 'AgentControl', 'AgentList', 'ListModels', 'AgentWait', 'Skill'],
   },
   {
     id: 'builtin:web',
@@ -61,15 +61,10 @@ const BUILTIN_TOOL_GROUPS: BuiltinToolGroupDefinition[] = [
     toolNames: ['analyze_image', 'view_image'],
   },
   {
-    id: 'builtin:interaction-canvas',
+    id: 'builtin:interactive-ui',
     labelKey: 'agentsOverview.toolGroups.interactionCanvas',
     toolNames: [
       'AskUserQuestion',
-      'GenerativeUI',
-      'CreateCanvas',
-      'ReadCanvas',
-      'PatchCanvas',
-      'UpdateCanvas',
     ],
   },
   {

@@ -1,36 +1,16 @@
 /**
- * FlowChat's virtualizer.
- *
- * Everything that knows which library places the items lives here. The rest of
- * FlowChat asks for offsets in scroller coordinates and gets them back; it never
- * sees an index space of the virtualizer's own, because there isn't one —
- * measurements are cached against item keys, so a history prepend leaves every
- * measured item exactly where it was.
- *
- * The reason this is TanStack Virtual and not react-virtuoso is one line of its
- * measurement pass:
- *
- *     const size = measured ?? this.options.estimateSize(i)
- *
- * A per-item estimate for everything unmeasured. react-virtuoso reserves a
- * single scalar for all of them, and this transcript alternates 38px user
- * messages with model rounds up to 5012px, so the scroll range was wrong by an
- * order of magnitude until an item was actually measured. Scrolling into a
- * freshly paged block then forced a burst of measurement — stalls of 119ms and
- * 295ms with no animation frame at all — and a correction of up to 11705px.
- *
- * Items are laid out in normal flow inside a padded window, not absolutely
- * positioned. When an item inside the window changes height the browser reflows
- * the ones below it in the same layout pass, so there is no frame where the
- * scroll has been corrected but the items have not moved yet.
+ * The virtualization boundary keeps public indexes chronological. Live output
+ * uses a top origin; native history traverses from the bottom so older pages
+ * extend the far end of the index space without moving visible tail content.
+ * Rows remain in normal DOM flow and measured sizes are keyed by identity.
  */
 
+import { flowChatScrollRange, readFlowChatScrollTop } from './flowChatScrollCoordinates';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
 import {
   observeElementOffset as observeTanStackElementOffset,
   observeElementRect as observeTanStackElementRect,
-  measureElement as measureTanStackElement,
   Virtualizer,
   type Rect,
   type VirtualizerOptions,
@@ -56,6 +36,7 @@ function useMeasuredVirtualizer(options: VirtualizerOptions<HTMLElement, HTMLEle
   const commits = useRef(0);
   const requested = useRef(false);
   const pending = useRef(false);
+  const rendered = useRef<{ indexes: readonly number[]; width: number; height: number } | null>(null);
   // Descendant layout effects can publish measurements before our own layout
   // effect runs. A request from the previous render cannot cover those writes.
   requested.current = false;
@@ -90,6 +71,9 @@ function useMeasuredVirtualizer(options: VirtualizerOptions<HTMLElement, HTMLEle
       // Reconcile against the updated cache before asking React to select a
       // window. Deferring this callback would replay stale scroll ownership.
       options.onChange?.(virtualizer, sync);
+      if (sync && virtualizer.getVirtualIndexes() === rendered.current?.indexes
+        && virtualizer.scrollRect?.width === rendered.current.width
+        && virtualizer.scrollRect?.height === rendered.current.height) return;
       requestRender(sync);
     },
   });
@@ -107,19 +91,36 @@ function useMeasuredVirtualizer(options: VirtualizerOptions<HTMLElement, HTMLEle
     };
   }, [instance]);
   useLayoutEffect(() => {
+    rendered.current = { indexes: instance.getVirtualIndexes(), width: instance.scrollRect?.width ?? 0,
+      height: instance.scrollRect?.height ?? 0 };
     instance._willUpdate();
   });
   return instance;
 }
 
+/** Reuse covered rows until the reader approaches an edge of their window. */
+function coveredTimelineRange(previous: readonly number[] | null, start: number, end: number, count: number): boolean {
+  if (!previous?.length) return false;
+  const first = previous[0], last = previous[previous.length - 1];
+  return first <= start && last >= end && last < count
+    && (first === 0 || start - first >= 2)
+    && (last === count - 1 || last - end >= 2)
+    && start - first <= 16 && last - end <= 16;
+}
+
 /** A nearby pixel window, bounded in leaves so dense groups mount incrementally. */
 export function timelineOverscanRange(start: number, end: number, count: number, viewportPx: number,
-  heightAt: (index: number) => number): number[] {
+  heightAt: (index: number) => number, maxSpeculativeItems = 8): number[] {
   let first = start, last = end;
   const budget = Math.max(200, viewportPx * 0.6);
   let above = 0, below = 0;
-  while (first > 0 && start - first < 16 && (above < budget || start - first < 2)) above += Math.max(1, heightAt(--first));
-  while (last < count - 1 && last - end < 16 && (below < budget || last - end < 2)) below += Math.max(1, heightAt(++last));
+  // A single large block can already cover several screens. A minimum item
+  // count defeats the pixel budget and parses whole extra Markdown sections.
+  // Native 1,800px wheel steps otherwise mount ~40 shell/edit rows at once,
+  // producing consecutive 50–80ms frames. Eight speculative leaves per edge
+  // bound that work while the entire measured visible range remains resident.
+  while (first > 0 && start - first < maxSpeculativeItems && above < budget) above += Math.max(1, heightAt(--first));
+  while (last < count - 1 && last - end < maxSpeculativeItems && below < budget) below += Math.max(1, heightAt(++last));
   return Array.from({ length: Math.max(0, last - first + 1) }, (_, index) => first + index);
 }
 
@@ -197,6 +198,15 @@ export function isItemFullyAboveViewport(itemEndPx: number, scrollTopPx: number)
   return itemEndPx <= scrollTopPx;
 }
 
+export function isItemStartAboveViewport(itemStartPx: number, scrollTopPx: number): boolean {
+  return itemStartPx < scrollTopPx;
+}
+
+/** Normal-flow padding must replace the exact occupied box, including fractions. */
+function measureRowHeight(element: HTMLElement, entry?: ResizeObserverEntry): number {
+  return entry?.borderBoxSize?.[0]?.blockSize ?? element.getBoundingClientRect().height;
+}
+
 /**
  * The measurement pass, which the published types keep to themselves.
  *
@@ -212,8 +222,31 @@ interface MeasuringVirtualizer {
   getMeasurements: () => ReadonlyArray<{ start: number; end: number }>;
 }
 
+/**
+ * The keyed size cache, which the published types also mark `private`.
+ *
+ * Read only to hand the measured sizes to the next mount of the same
+ * transcript; the library replaces the map on every resize, so it is read
+ * through the instance each time rather than held.
+ */
+interface SizedVirtualizer {
+  itemSizeCache: ReadonlyMap<unknown, number>;
+}
+
+/** Retained sizes beyond this are older history; estimates serve it as before. */
+const MAX_RETAINED_ITEM_SIZES = 4096;
+
 export interface UseFlowChatVirtualizerOptions<T> {
+  /** Native history grows toward negative scrollTop; indexes start at its tail. */
+  endOrigin?: boolean;
+  footerRef?: RefObject<HTMLElement | null>;
   pinnedKeys?: ReadonlySet<string>;
+  /** Reader ownership survives measurement readbacks that end core isScrolling. */
+  isReaderScrolling?: () => boolean;
+  /** A prepared instant navigation selects its first window before placement. */
+  pendingNavigationKey?: string;
+  /** Low-priority tail preparation may grow the speculative margin gradually. */
+  speculativeOverscanItems?: number;
   items: readonly T[];
   scrollerRef: RefObject<HTMLElement | null>;
   /**
@@ -271,6 +304,24 @@ export interface UseFlowChatVirtualizerOptions<T> {
   }) => boolean;
   /** Shift the viewport before a measurement changes row heights. */
   shiftViewport?: (byPx: number) => boolean;
+  /** Stable leading row while its earlier estimated rows finish measuring. */
+  getViewportAnchorKey?: () => string | null;
+  /**
+   * Sizes this transcript's rows measured in an earlier mount, by item key.
+   *
+   * Read once, on mount. They become the rows' reservations in place of
+   * estimates, so a reopened transcript lays out from heights it already
+   * measured and a row whose height has not changed costs no correction.
+   * Mounted rows are still measured and still replace them.
+   */
+  retainedItemSizes?: ReadonlyMap<string, number>;
+  /**
+   * Content width the retained sizes were measured at. At another width they
+   * still reserve space, but no longer count as measurements.
+   */
+  retainedItemWidthPx?: number;
+  /** Rebuildable viewport dimensions; the native observer replaces them on mount. */
+  retainedViewportRect?: { width: number; height: number };
 }
 
 export interface FlowChatVirtualizer {
@@ -336,6 +387,11 @@ export interface FlowChatVirtualizer {
    * A no-op when no aim is in flight, so it is safe on every wheel notch.
    */
   cancelAim: () => void;
+  /**
+   * The sizes worth handing to the next mount of this transcript, by key:
+   * every current item that has a measured height, the newest first.
+   */
+  snapshotItemSizes: () => Map<string, number>;
 }
 
 export interface FlowChatVisibleItemRange {
@@ -405,8 +461,13 @@ export function virtualWindowPaddingPx(
 }
 
 export function useFlowChatVirtualizer<T>({
-  items,
+  items: sourceItems,
+  endOrigin = false,
+  footerRef,
   pinnedKeys,
+  isReaderScrolling,
+  pendingNavigationKey,
+  speculativeOverscanItems = 8,
   scrollerRef,
   headerRef,
   getItemKey,
@@ -421,9 +482,17 @@ export function useFlowChatVirtualizer<T>({
   scrollPaddingStartPx,
   writeViewport,
   shiftViewport = () => false,
+  getViewportAnchorKey,
+  retainedItemSizes,
+  retainedViewportRect,
+  retainedItemWidthPx,
 }: UseFlowChatVirtualizerOptions<T>): FlowChatVirtualizer {
+  const items = useMemo(() => endOrigin ? [...sourceItems].reverse() : sourceItems, [sourceItems, endOrigin]);
+  const endOriginRef = useRef(endOrigin);
+  endOriginRef.current = endOrigin;
   const itemsRef = useRef(items);
   itemsRef.current = items;
+  const toVirtualIndex = useCallback((index: number) => endOriginRef.current ? itemsRef.current.length - 1 - index : index, []);
   useLayoutEffect(() => {
     const scroller = scrollerRef.current;
     if (scroller && !scroller.hasAttribute('data-flowchat-virtual-viewport')) scroller.setAttribute('data-flowchat-virtual-viewport', '');
@@ -475,6 +544,52 @@ export function useFlowChatVirtualizer<T>({
   const aimStartedAtMsRef = useRef<number | null>(null);
   const getItemKeyRef = useRef(getItemKey);
   getItemKeyRef.current = getItemKey;
+  const itemKeyCacheOwnerRef = useRef(getItemKey);
+  const itemKeyCacheRef = useRef(new WeakMap<object, string>());
+  /**
+   * Keys are derived strings, so a fresh enumeration allocates one string per
+   * row. A quiet stream reuses every row object but the live tail, so one
+   * string per row object lets the sequence be compared by reference instead of
+   * re-joined on every flush.
+   */
+  const itemKeyOf = useCallback((item: T): string => {
+    // Items are rows in production but the hook stays generic, and a primitive
+    // cannot be a weak map key.
+    if (item === null || typeof item !== 'object') return getItemKeyRef.current(item);
+    const cache = itemKeyCacheRef.current;
+    const asObject = item as unknown as object;
+    const cached = cache.get(asObject);
+    if (cached !== undefined) return cached;
+    const key = getItemKeyRef.current(item);
+    cache.set(asObject, key);
+    return key;
+  }, []);
+  const itemKeySequenceRef = useRef<{ keys: string[]; revision: string }>({ keys: [], revision: '' });
+  const itemKeysRef = useRef<string[]>([]);
+  const itemKeyState = useMemo(() => {
+    // A new key function invalidates every cached key.
+    if (itemKeyCacheOwnerRef.current !== getItemKey) {
+      itemKeyCacheOwnerRef.current = getItemKey;
+      itemKeyCacheRef.current = new WeakMap();
+    }
+    const previous = itemKeySequenceRef.current;
+    if (previous.keys.length === items.length) {
+      let same = true;
+      for (let index = 0; index < items.length; index += 1) {
+        if (previous.keys[index] !== itemKeyOf(items[index])) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return previous;
+    }
+    const keys = items.map(itemKeyOf);
+    const next = { keys, revision: keys.join('\u0000') };
+    itemKeySequenceRef.current = next;
+    return next;
+  }, [items, itemKeyOf, getItemKey]);
+  itemKeysRef.current = itemKeyState.keys;
+  const keyIndexes = useMemo(() => new Map(itemKeyState.keys.map((key, index) => [key, index])), [itemKeyState.keys]);
   const estimateItemHeightRef = useRef(estimateItemHeightPx);
   estimateItemHeightRef.current = estimateItemHeightPx;
   const estimateContextRef = useRef(estimateContext);
@@ -485,16 +600,39 @@ export function useFlowChatVirtualizer<T>({
   measurementSuspendedRef.current = measurementSuspended;
 
   const [contentStartPx, setContentStartPx] = useState(0);
-  useEffect(() => {
-    const header = headerRef.current;
-    if (!header) return;
-    const observer = new ResizeObserver(() => {
-      setContentStartPx(header.offsetHeight);
+  const originInsetObserverRef = useRef<{ element: HTMLElement; observer: ResizeObserver } | null>(null);
+  // Initial binding and delayed observer deliveries publish through the same
+  // ownership check, so a retired node cannot replace the current inset.
+  const publishOriginInset = useCallback((element: HTMLElement | null, borderBoxBlockSize?: number) => {
+    if (element) {
+      if (originInsetObserverRef.current?.element !== element || !element.isConnected) return;
+      setContentStartPx(
+        borderBoxBlockSize !== undefined && Number.isFinite(borderBoxBlockSize)
+          ? Math.round(borderBoxBlockSize)
+          : element.offsetHeight,
+      );
+    } else if (originInsetObserverRef.current === null) {
+      setContentStartPx(0);
+    }
+  }, []);
+  useLayoutEffect(() => {
+    const originInset = endOrigin ? footerRef?.current : headerRef.current;
+    const previous = originInsetObserverRef.current;
+    if (previous?.element === originInset || (!previous && !originInset)) return;
+    previous?.observer.disconnect();
+    originInsetObserverRef.current = null;
+    if (!originInset) { publishOriginInset(null); return; }
+    const observer = new ResizeObserver((entries) => {
+      publishOriginInset(originInset, entries[0]?.borderBoxSize?.[0]?.blockSize);
     });
-    observer.observe(header, { box: 'border-box' });
-    setContentStartPx(header.offsetHeight);
-    return () => observer.disconnect();
-  }, [headerRef]);
+    originInsetObserverRef.current = { element: originInset, observer };
+    observer.observe(originInset, { box: 'border-box' });
+    publishOriginInset(originInset);
+  });
+  useLayoutEffect(() => () => {
+    originInsetObserverRef.current?.observer.disconnect();
+    originInsetObserverRef.current = null;
+  }, []);
 
   /*
    * Stable across renders on purpose. The virtualizer keys its measurement pass
@@ -503,16 +641,41 @@ export function useFlowChatVirtualizer<T>({
    * the current items through a ref instead, which is sound because a change
    * that matters — an item added or removed — moves `count` as well.
    */
+  // A retained size is a reservation that was once measured. Seeded once; a
+  // later prop change is not a remount and must not replace live reservations.
+  // Sizes measured at another content width are reservations, not measurements:
+  // their rows owe the first-measurement repair when they mount.
+  const [restoredItemKeys] = useState(() => {
+    const widthPx = estimateContext?.availableWidthPx;
+    const sameWidth = retainedItemWidthPx === undefined || widthPx === undefined
+      || Math.abs(retainedItemWidthPx - widthPx) < 0.5;
+    return new Set(sameWidth ? retainedItemSizes?.keys() ?? [] : []);
+  });
+  const [initialReservations] = useState(() => new Map(retainedItemSizes ?? []));
+  const reservedEstimatesRef = useRef(initialReservations);
+  /** Keys whose size the virtualizer has measured at least once, including retained sizes. */
+  const measuredKeysRef = useRef(new Set<string | number | bigint>(restoredItemKeys));
   const estimateSize = useCallback((index: number) => {
     const item = itemsRef.current[index];
-    return item === undefined ? 0 : estimateItemHeightRef.current(item, estimateContextRef.current);
+    if (item === undefined) return 0;
+    const key = itemKeysRef.current[index] ?? getItemKeyRef.current(item);
+    const reservations = reservedEstimatesRef.current;
+    let height = reservations.get(key);
+    if (height === undefined) {
+      height = estimateItemHeightRef.current(item, estimateContextRef.current);
+      reservations.set(key, height);
+    }
+    // Estimates are reservations in the current coordinate system. A new
+    // width may change a future measurement, but must not move unseen history
+    // before the visible anchor has even been laid out.
+    return height;
   }, []);
 
-  const itemKeyRevision = useMemo(() => items.map(getItemKey).join('\u0000'), [items, getItemKey]);
+  const itemKeyRevision = itemKeyState.revision;
   const resolveItemKey = useCallback((index: number) => {
-    // Recreate the callback when estimate inputs change. TanStack uses the
-    // callback identity to invalidate its derived measurement positions while
-    // retaining DOM-measured sizes in its key cache.
+    // Recreate the key resolver when the projection changes. Existing size
+    // reservations survive estimate-context changes; mounted rows replace them
+    // through measurement in the same layout commit.
     void estimateContextRevision;
     void itemKeyRevision;
     const item = itemsRef.current[index];
@@ -521,6 +684,24 @@ export function useFlowChatVirtualizer<T>({
 
   const attachingRowsRef = useRef(new Set<HTMLElement>());
   const measurementBatchRef = useRef<Map<Element, number> | null>(null);
+  const [, finishWindowCommit] = useReducer((revision: number) => revision + 1, 0);
+  const committedWindowRef = useRef<Array<{ key: string; index: number }>>([]);
+  const previousWindow = committedWindowRef.current;
+  const overscanWindowRef = useRef<{
+    indexes: number[]; result: number[]; pins: number[];
+    firstKey: string; lastKey: string; viewport: number; speculativeItems: number;
+  } | null>(null);
+  const insertedBeforeWindow = previousWindow.some(row => (keyIndexes.get(row.key) ?? -1) > row.index);
+  // Insertion before the internal window changes its address. Keep painted
+  // keys until the owning reading/layout transaction publishes the new offset.
+  // Native older pages append after the window and do not enter this path.
+  const retainedIndexes = useMemo(() => {
+    if (!insertedBeforeWindow) return null;
+    return previousWindow.flatMap(({ key }) => {
+      const index = keyIndexes.get(key);
+      return index === undefined ? [] : [index];
+    });
+  }, [keyIndexes, insertedBeforeWindow, previousWindow]);
 
   const virtualizer = useMeasuredVirtualizer({
     // A live-tail open previously mounted rows 0..13 before moving to 22..33;
@@ -531,10 +712,11 @@ export function useFlowChatVirtualizer<T>({
     // at 1540.3 -> 806.7ms. These are single-trace timings, not paint guarantees.
     // Keep an empty hydration from consuming the one-time initial offset.
     enabled: !initialTailRef.current || hasInitialItemsRef.current,
-    initialOffset: () => initialTailRef.current
-      ? itemsRef.current.slice(0, -1).reduce((offset, item) => (
-        offset + estimateItemHeightRef.current(item, estimateContextRef.current)
-      ), 0)
+    initialRect: retainedViewportRect,
+    // Reservations rather than raw estimates: a reopened transcript seeds from
+    // the sizes it retained. Without any, a reservation is that same estimate.
+    initialOffset: () => !endOrigin && initialTailRef.current
+      ? itemsRef.current.slice(0, -1).reduce((offset, _item, index) => offset + estimateSize(index), 0)
       : 0,
     count: items.length,
     getScrollElement: () => scrollerRef.current,
@@ -545,7 +727,9 @@ export function useFlowChatVirtualizer<T>({
       const publish = (actualOffsetPx?: number) => {
         const scroller = instance.scrollElement;
         if (!scroller || scroller !== scrollerRef.current || isViewportSuspendedRef.current()) return;
-        const actualOffset = actualOffsetPx ?? scroller.scrollTop;
+        const actualOffset = endOriginRef.current
+          ? actualOffsetPx === undefined ? -scroller.scrollTop : flowChatScrollRange(scroller) - actualOffsetPx
+          : actualOffsetPx ?? scroller.scrollTop;
         synchronized = true;
         viewportOffsetEstablishedRef.current = true;
         // false avoids a nested flushSync while React is attaching measured rows.
@@ -560,7 +744,7 @@ export function useFlowChatVirtualizer<T>({
           synchronized = false;
           viewportOffsetEstablishedRef.current = true;
         }
-        callback(offset, isScrolling);
+        callback(endOriginRef.current ? -offset : offset, isScrolling);
       });
       return () => {
         cleanup?.();
@@ -578,7 +762,7 @@ export function useFlowChatVirtualizer<T>({
       // then publish the real offset before React selects the next window.
       // Retest: five row cleanups became zero; post-reveal sampling advanced
       // from 786.8ms to 596.4ms (single desktop trace, not paint timing).
-      const reconciled = reconcileOpeningMeasurementRef.current?.();
+      const reconciled = !endOriginRef.current && reconcileOpeningMeasurementRef.current?.();
       // Ordinary reading also shifts the real viewport when measured rows above
       // it shrink. Publish that readback after the size cache updates, before
       // selecting a window from the old offset and unmounting those same rows.
@@ -588,22 +772,62 @@ export function useFlowChatVirtualizer<T>({
       if (reconciled || shifted || viewportOffsetEstablishedRef.current) publishMeasuredOffsetRef.current?.();
     },
     estimateSize,
-    measureElement: (element, entry, instance) => measurementBatchRef.current?.get(element)
-      ?? measureTanStackElement(element, entry, instance),
+    measureElement: (element, entry) => measurementBatchRef.current?.get(element)
+      ?? measureRowHeight(element, entry),
     getItemKey: resolveItemKey,
     // Items carry their own index attribute already; measuring reads it back.
-    indexAttribute: 'data-virtual-index',
+    indexAttribute: 'data-flowchat-measure-index',
     overscan: 0,
     rangeExtractor: range => {
-      const indexes = new Set(timelineOverscanRange(range.startIndex, range.endIndex, range.count,
-        scrollerRef.current?.clientHeight ?? 0, estimateSize));
-      if (pinnedKeys?.size) itemsRef.current.forEach((item, index) => {
-        if (pinnedKeys.has(getItemKeyRef.current(item))) indexes.add(index);
+      const viewport = scrollerRef.current?.clientHeight ?? 0;
+      const previous = overscanWindowRef.current;
+      const speculativeItems = (isReaderScrolling?.() ?? virtualizer.isScrolling) || aimStartedAtMsRef.current !== null
+        ? 8 : speculativeOverscanItems;
+      // keyIndexes, overscan and pins all use the adapter's internal index space.
+      const pins = [...(pinnedKeys ?? [])].flatMap(key => {
+        const index = keyIndexes.get(key);
+        return index === undefined ? [] : [index];
       });
-      return [...indexes].sort((a, b) => a - b);
+      const pendingIndex = pendingNavigationKey === undefined ? undefined : keyIndexes.get(pendingNavigationKey);
+      if (pendingIndex !== undefined && !isReaderScrolling?.() && !isViewportSuspendedRef.current()) {
+        // The new projection may put the old offset in an unrelated Turn.
+        // Mount the requested header and its readable content in this commit;
+        // the existing navigation effect still owns the actual placement.
+        const measurements = (virtualizer as unknown as MeasuringVirtualizer).getMeasurements();
+        const heightAt = (index: number) => Math.max(1, measurements[index]
+          ? measurements[index].end - measurements[index].start : estimateSize(index));
+        let first = pendingIndex, last = pendingIndex, covered = heightAt(pendingIndex);
+        while (covered < viewport && (endOrigin ? first > 0 : last < range.count - 1)) {
+          covered += heightAt(endOrigin ? --first : ++last);
+        }
+        const indexes = new Set(timelineOverscanRange(first, last, range.count, viewport, heightAt));
+        for (const index of pins) indexes.add(index);
+        overscanWindowRef.current = null;
+        return [...indexes].sort((a, b) => a - b);
+      }
+      if ((isReaderScrolling?.() ?? virtualizer.isScrolling) && aimStartedAtMsRef.current === null
+        && !retainedIndexes?.length && previous && previous.viewport === viewport && previous.speculativeItems === speculativeItems
+        && pins.length === previous.pins.length && pins.every((key, index) => key === previous.pins[index])
+        && coveredTimelineRange(previous.indexes, range.startIndex, range.endIndex, range.count)
+        && previous.firstKey === String(resolveItemKey(previous.indexes[0]))
+        && previous.lastKey === String(resolveItemKey(previous.indexes[previous.indexes.length - 1]))) {
+        return previous.result;
+      }
+      const window = retainedIndexes?.length ? retainedIndexes
+        : timelineOverscanRange(range.startIndex, range.endIndex, range.count, viewport, estimateSize,
+          speculativeItems);
+      const indexes = new Set(window);
+      for (const index of pins) indexes.add(index);
+      const result = [...indexes].sort((a, b) => a - b);
+      // Structural retention may omit newly inserted indexes for one commit;
+      // it is not a reusable covered window after that transaction ends.
+      overscanWindowRef.current = !retainedIndexes?.length && window.length ? { indexes: window, result, pins, firstKey: String(resolveItemKey(window[0])),
+        lastKey: String(resolveItemKey(window[window.length - 1])), viewport, speculativeItems } : null;
+      return result;
     },
     scrollMargin: contentStartPx,
-    scrollPaddingStart: scrollPaddingStartPx,
+    scrollPaddingStart: endOrigin ? 0 : scrollPaddingStartPx,
+    scrollPaddingEnd: endOrigin ? scrollPaddingStartPx : 0,
     /*
      * The library's only way out to the DOM. Routing it through the register
      * is what closes the gap the contract used to describe as unclosable: a
@@ -614,7 +838,7 @@ export function useFlowChatVirtualizer<T>({
       if (isViewportSuspendedRef.current()) return;
       writeViewportRef.current({
         owner: aimOwnerRef.current,
-        topPx: offsetPx,
+        topPx: endOriginRef.current && scrollerRef.current ? flowChatScrollRange(scrollerRef.current) - offsetPx : offsetPx,
         behavior,
         holdForMs: aimHoldForMsRef.current,
       });
@@ -623,11 +847,20 @@ export function useFlowChatVirtualizer<T>({
   // An instance field rather than an option, so it is assigned here — before
   // any measurement callback can reach `resizeItem`.
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, delta) => {
+    const firstMeasurement = !measuredKeysRef.current.has(item.key);
+    measuredKeysRef.current.add(item.key);
     if (resettingMeasurementsRef.current) return false;
     pendingMeasurementRef.current = true;
     const scroller = scrollerRef.current;
     if (!scroller) return false;
     if (isViewportSuspendedRef.current()) return false;
+    if (endOriginRef.current) {
+      // Older history lies after the reader in this index space and needs no
+      // scroll repair. Only a measured newer row below a reader can displace
+      // their chosen position; following owns the bottom and refuses the shift.
+      if (item.end <= -scroller.scrollTop && shiftViewport(-delta)) pendingMeasurementShiftRef.current = true;
+      return false;
+    }
     const beforeScrollTopPx = scroller.scrollTop;
     // A row that merely starts above the viewport may still be visible. Its
     // resize changes content inside the reader rather than moving content that
@@ -635,7 +868,22 @@ export function useFlowChatVirtualizer<T>({
     // by the size of a row they are looking at (history model rounds can be
     // several thousand pixels). Only a row whose end is above the viewport can
     // move the reader's existing content and needs a viewport shift.
-    const fullyAboveViewport = isItemFullyAboveViewport(item.end, beforeScrollTopPx);
+    const anchorKey = getViewportAnchorKey?.();
+    const anchorIndex = anchorKey ? keyIndexes.get(anchorKey) : undefined;
+    // Estimated bounds are not proof that an older row is now visible. During
+    // a prepend a predecessor can grow through the old viewport coordinates;
+    // its identity still precedes the reading row and its whole delta is owed.
+    // A row's first measurement replaces a reservation, not content the reader
+    // saw: before this commit its space was an estimate. If it starts above the
+    // viewport, everything visible follows it and the whole delta is owed —
+    // judging it by its estimated end let a row that mounted while scrolling up
+    // push or pull the transcript by its estimate error. A measured row that
+    // resizes keeps the visible-row rule above.
+    const fullyAboveViewport = anchorIndex === undefined
+      ? firstMeasurement
+        ? isItemStartAboveViewport(item.start, beforeScrollTopPx)
+        : isItemFullyAboveViewport(item.end, beforeScrollTopPx)
+      : item.index < anchorIndex;
     const applied = fullyAboveViewport ? shiftViewport(delta) : false;
     if (applied) pendingMeasurementShiftRef.current = true;
     /*
@@ -657,12 +905,14 @@ export function useFlowChatVirtualizer<T>({
     }
     const previous = previousKnownHeightsRef.current;
     const next = new Map<string, number>();
+    const keys = itemKeysRef.current;
     for (let index = 0; index < items.length; index += 1) {
       const item = items[index];
-      const key = getItemKeyRef.current(item);
+      const key = keys[index] ?? getItemKeyRef.current(item);
       const knownHeight = getKnownItemHeightPx(item);
       if (knownHeight !== undefined) next.set(key, knownHeight);
-      if (knownHeight === undefined && !previous.has(key)) continue;
+      const prevHeight = previous.get(key);
+      if (knownHeight === prevHeight) continue;
 
       // A mounted row has real geometry. An unmounted row must have its old
       // key-based measurement replaced now; otherwise virtual padding keeps
@@ -681,32 +931,85 @@ export function useFlowChatVirtualizer<T>({
   const virtualRows = virtualizer.getVirtualItems();
   const totalSizePx = virtualizer.getTotalSize();
 
+  // Only navigation exposes top-origin positions. Window selection and history
+  // continuity use distance from the bottom, independent of all earlier sizes.
+  const contentExtentPx = endOrigin ? Math.max(scrollerRef.current?.clientHeight ?? 0,
+    (headerRef.current?.offsetHeight ?? 0) + totalSizePx + (footerRef?.current?.offsetHeight ?? 0)) : 0;
   const rows = useMemo<FlowChatVirtualRow[]>(() => virtualRows.map(row => ({
-    index: row.index,
+    index: endOrigin ? sourceItems.length - 1 - row.index : row.index,
     key: String(row.key),
-    startPx: row.start,
-    endPx: row.end,
-  })), [virtualRows]);
+    startPx: endOrigin ? contentExtentPx - row.end : row.start,
+    endPx: endOrigin ? contentExtentPx - row.start : row.end,
+  })).sort((a, b) => a.index - b.index), [virtualRows, endOrigin, sourceItems.length, contentExtentPx]);
+  useLayoutEffect(() => {
+    committedWindowRef.current = virtualRows.map(({ key, index }) => ({ key: String(key), index }));
+    // Retention lasts one layout commit, including when the insertion was
+    // below the reading edge and no scroll write publishes a new offset.
+    // Otherwise its inter-row reservation can remain a visible empty gap.
+    if (insertedBeforeWindow) finishWindowCommit();
+  });
 
-  const { paddingTopPx, paddingBottomPx } = virtualWindowPaddingPx(
-    rows,
-    totalSizePx,
-    contentStartPx,
-  );
+  const padding = virtualWindowPaddingPx(virtualRows.map(row => ({
+    index: row.index, key: String(row.key), startPx: row.start, endPx: row.end,
+  })), totalSizePx, contentStartPx);
+  const paddingTopPx = endOrigin ? padding.paddingBottomPx : padding.paddingTopPx;
+  const paddingBottomPx = endOrigin ? padding.paddingTopPx : padding.paddingBottomPx;
 
   // Ref attachment interleaves with descendant layout effects. Reading each
   // row here used to force a separate style/layout pass for every new card.
   const measureRowElement = useCallback((element: HTMLElement | null) => {
-    if (element) attachingRowsRef.current.add(element);
-  }, []);
+    if (element) {
+      element.setAttribute('data-flowchat-measure-index', String(toVirtualIndex(Number(element.getAttribute('data-virtual-index')))));
+      attachingRowsRef.current.add(element);
+    }
+  }, [toVirtualIndex]);
+  const measuredOriginRef = useRef(endOrigin);
   useLayoutEffect(() => {
-    const attached = [...attachingRowsRef.current].filter(element => element.isConnected);
-    attachingRowsRef.current.clear();
+    const originChanged = measuredOriginRef.current !== endOrigin;
+    measuredOriginRef.current = endOrigin;
+    for (const element of attachingRowsRef.current) {
+      if (!element.isConnected) attachingRowsRef.current.delete(element);
+    }
+    const connectedRows = new Set([...virtualizer.elementsCache.values(), ...attachingRowsRef.current]
+      .filter(element => element.isConnected));
+    // A surviving keyed row does not reattach when insertion changes its
+    // index. Refresh observer addresses on every commit, without measuring
+    // existing rows or scanning nested transcript DOM.
+    for (const element of connectedRows) {
+      const index = String(toVirtualIndex(Number(element.getAttribute('data-virtual-index'))));
+      if (element.getAttribute('data-flowchat-measure-index') !== index) {
+        element.setAttribute('data-flowchat-measure-index', index);
+      }
+    }
+    const attached = originChanged ? [...connectedRows]
+      : [...attachingRowsRef.current].filter(element => element.isConnected);
+    // A shrinking window can detach rows without attaching any replacements.
+    // Cleanup must still unobserve and release those DOM nodes.
     virtualizer.measureElement(null);
     if (!attached.length || isViewportSuspendedRef.current()) return;
+    // Suspended mounts have not entered elementsCache or its observer yet.
+    // Keep their attachment pending until a resumed commit can register them.
+    attachingRowsRef.current.clear();
     // Read before any viewport shift or size-cache notification can write.
-    measurementBatchRef.current = new Map(attached.map(element => [element, element.offsetHeight]));
-    try { for (const element of attached) virtualizer.measureElement(element); }
+    measurementBatchRef.current = new Map(attached.map(element => [element, measureRowHeight(element)]));
+    try {
+      for (const element of attached) {
+        virtualizer.measureElement(element);
+        // Explicit aims keep the library's measurement policy. During smooth
+        // navigation it skips rows far from the target; forcing their sizes
+        // changes that target and makes the re-aim jump with 'auto' behavior.
+        // Reader takeover clears the aim before the next scrolling commit.
+        if (aimStartedAtMsRef.current !== null) continue;
+        // The library observes newly attached rows but skips their inline
+        // measurement during scrolling. In our flow layout their real heights
+        // already displace the following rows in this commit. Reconcile before
+        // paint, rather than showing the displacement until ResizeObserver.
+        const index = toVirtualIndex(Number(element.getAttribute('data-virtual-index')));
+        if (Number.isInteger(index) && index >= 0 && index < itemsRef.current.length) {
+          virtualizer.resizeItem(index, measurementBatchRef.current.get(element)!);
+        }
+      }
+    }
     finally { measurementBatchRef.current = null; }
   });
 
@@ -716,7 +1019,7 @@ export function useFlowChatVirtualizer<T>({
   const getVisibleItemRange = useCallback((): FlowChatVisibleItemRange | null => {
     const scroller = scrollerRef.current;
     if (!scroller) return null;
-    return visibleRowRange(rowsRef.current, scroller.scrollTop, scroller.clientHeight);
+    return visibleRowRange(rowsRef.current, readFlowChatScrollTop(scroller), scroller.clientHeight);
   }, [scrollerRef]);
 
   /**
@@ -746,20 +1049,31 @@ export function useFlowChatVirtualizer<T>({
     const scroller = scrollerRef.current;
     if (!scroller || isViewportSuspendedRef.current()) return;
     const elements = scroller.querySelectorAll<HTMLElement>('[data-virtual-index]');
-    const measurements: Array<[number, number]> = [];
+    const targets: Array<[number, HTMLElement]> = [];
+    // Pass 1: commit any changed index attributes before reading layout so
+    // interleaved DOM attribute writes + getBoundingClientRect() calls do not
+    // force N separate style/layout recalculations across rendered rows.
     for (const element of elements) {
       if (element.closest('[data-flowchat-virtual-viewport]') !== scroller) continue;
-      const index = Number(element.getAttribute('data-virtual-index'));
+      const index = toVirtualIndex(Number(element.getAttribute('data-virtual-index')));
       if (!Number.isInteger(index)) continue;
-      measurements.push([index, virtualizer.options.measureElement(element, undefined, virtualizer)]);
+      const indexAttr = String(index);
+      if (element.getAttribute('data-flowchat-measure-index') !== indexAttr) {
+        element.setAttribute('data-flowchat-measure-index', indexAttr);
+      }
+      targets.push([index, element]);
     }
+    const measurements: Array<[number, number]> = targets.map(([index, element]) => [
+      index,
+      virtualizer.options.measureElement(element, undefined, virtualizer),
+    ]);
     // measure() clears keyed sizes but leaves the previous derived positions.
     // Rebuild those before resizeItem compares heights: otherwise unchanged
     // compact rows look like zero deltas, never repopulate the empty size cache,
     // and fall back to estimates until another resize or scroll arrives.
     (virtualizer as unknown as MeasuringVirtualizer).getMeasurements();
     for (const [index, height] of measurements) virtualizer.resizeItem(index, height);
-  }, [scrollerRef, virtualizer]);
+  }, [scrollerRef, toVirtualIndex, virtualizer]);
 
   const [fontRevision, setFontRevision] = useState(0);
   useEffect(() => {
@@ -771,14 +1085,24 @@ export function useFlowChatVirtualizer<T>({
   }, []);
   const layoutSignature = `${estimateContext?.availableWidthPx ?? ''}:${fontRevision}`;
   const measuredLayoutRef = useRef(layoutSignature);
+  const previousKeyRevisionRef = useRef<string | null>(null);
   const previousKeysRef = useRef(new Set<string>());
   const retiredMeasurementsRef = useRef(0);
   /** A pass owed to a layout that a pane drag had not finished moving. */
   const pendingLayoutMeasureRef = useRef(false);
   useLayoutEffect(() => {
-    const keys = new Set(items.map(getItemKeyRef.current));
-    for (const key of previousKeysRef.current) if (!keys.has(key)) retiredMeasurementsRef.current++;
-    previousKeysRef.current = keys;
+    if (previousKeyRevisionRef.current !== itemKeyRevision) {
+      previousKeyRevisionRef.current = itemKeyRevision;
+      const keys = new Set(itemKeysRef.current);
+      for (const key of previousKeysRef.current) if (!keys.has(key)) {
+        retiredMeasurementsRef.current++;
+        reservedEstimatesRef.current.delete(key);
+        measuredKeysRef.current.delete(key);
+        // A key that returns later starts from an estimate, not its retained size.
+        restoredItemKeys.delete(key);
+      }
+      previousKeysRef.current = keys;
+    }
     if (measuredLayoutRef.current === layoutSignature && retiredMeasurementsRef.current < 2048
       && !pendingLayoutMeasureRef.current) return;
     /*
@@ -794,29 +1118,37 @@ export function useFlowChatVirtualizer<T>({
       return;
     }
     if (isViewportSuspendedRef.current()) return;
-    const scroller = scrollerRef.current;
-    const before = (virtualizer as unknown as MeasuringVirtualizer).getMeasurements();
-    const anchorIndex = before.findIndex(row => row.end > (scroller?.scrollTop ?? 0));
-    const anchorStart = before[anchorIndex]?.start;
-    resettingMeasurementsRef.current = true;
-    try { virtualizer.measure(); measureRenderedItems(); }
-    finally { resettingMeasurementsRef.current = false; }
-    const after = (virtualizer as unknown as MeasuringVirtualizer).getMeasurements()[anchorIndex]?.start;
-    if (after !== undefined && anchorStart !== undefined && Math.abs(after - anchorStart) > 0.5) {
-      shiftViewport(after - anchorStart);
-      publishMeasuredOffsetRef.current?.();
+    // A width/font change does not make offscreen content disappear. Keep its
+    // last occupied size as the reservation until that row mounts again.
+    // Clearing every size first replaced real history with unrelated estimates,
+    // selected another window, then made follow animate back to the old one.
+    // Only prune retired keys, preserving every surviving row's reservation.
+    if (retiredMeasurementsRef.current >= 2048) {
+      const retained = (virtualizer as unknown as MeasuringVirtualizer).getMeasurements()
+        .map(row => row.end - row.start);
+      resettingMeasurementsRef.current = true;
+      try {
+        virtualizer.measure();
+        (virtualizer as unknown as MeasuringVirtualizer).getMeasurements();
+        retained.forEach((height, index) => virtualizer.resizeItem(index, height));
+      } finally { resettingMeasurementsRef.current = false; }
     }
+    measureRenderedItems();
     measuredLayoutRef.current = layoutSignature;
     retiredMeasurementsRef.current = 0;
     pendingLayoutMeasureRef.current = false;
-  }, [itemKeyRevision, layoutSignature, items, measureRenderedItems, scrollerRef, shiftViewport, virtualizer,
-    measurementSuspended]);
+  }, [itemKeyRevision, layoutSignature, items, measureRenderedItems, virtualizer,
+    measurementSuspended, restoredItemKeys]);
 
   const getItemBounds = useCallback((index: number): FlowChatItemBounds | null => {
     const measurement = (virtualizer as unknown as MeasuringVirtualizer)
-      .getMeasurements()[index];
-    return measurement ? { startPx: measurement.start, endPx: measurement.end } : null;
-  }, [virtualizer]);
+      .getMeasurements()[toVirtualIndex(index)];
+    if (!measurement) return null;
+    if (!endOriginRef.current) return { startPx: measurement.start, endPx: measurement.end };
+    const extent = Math.max(scrollerRef.current?.clientHeight ?? 0,
+      (headerRef.current?.offsetHeight ?? 0) + virtualizer.getTotalSize() + (footerRef?.current?.offsetHeight ?? 0));
+    return { startPx: extent - measurement.end, endPx: extent - measurement.start };
+  }, [footerRef, headerRef, scrollerRef, toVirtualIndex, virtualizer]);
 
   const scrollItemIntoView = useCallback((
     index: number,
@@ -830,11 +1162,11 @@ export function useFlowChatVirtualizer<T>({
     aimOwnerRef.current = options.owner;
     aimHoldForMsRef.current = options.holdForMs;
     aimStartedAtMsRef.current = performance.now();
-    virtualizer.scrollToIndex(index, {
-      align: options.align,
+    virtualizer.scrollToIndex(toVirtualIndex(index), {
+      align: endOriginRef.current && options.align === 'start' ? 'end' : options.align,
       behavior: options.behavior ?? 'auto',
     });
-  }, [virtualizer]);
+  }, [toVirtualIndex, virtualizer]);
 
   const scrollToOffset = useCallback((
     offsetPx: number,
@@ -847,11 +1179,11 @@ export function useFlowChatVirtualizer<T>({
     aimOwnerRef.current = options.owner;
     aimHoldForMsRef.current = options.holdForMs;
     aimStartedAtMsRef.current = performance.now();
-    virtualizer.scrollToOffset(offsetPx, {
+    virtualizer.scrollToOffset(endOriginRef.current && scrollerRef.current ? flowChatScrollRange(scrollerRef.current) - offsetPx : offsetPx, {
       align: 'start',
       behavior: options.behavior ?? 'auto',
     });
-  }, [virtualizer]);
+  }, [scrollerRef, virtualizer]);
 
   const cancelAim = useCallback(() => {
     const startedAtMs = aimStartedAtMsRef.current;
@@ -874,9 +1206,25 @@ export function useFlowChatVirtualizer<T>({
      */
     aimOwnerRef.current = 'layout-correction';
     aimHoldForMsRef.current = undefined;
-    const givenUpAtPx = scroller.scrollTop;
+    const givenUpAtPx = endOriginRef.current ? -scroller.scrollTop : scroller.scrollTop;
     virtualizer.scrollToOffset(givenUpAtPx, { align: 'start', behavior: 'auto' });
   }, [scrollerRef, virtualizer]);
+
+  const snapshotItemSizes = useCallback(() => {
+    const measured = (virtualizer as unknown as SizedVirtualizer).itemSizeCache;
+    const reservations = reservedEstimatesRef.current;
+    const keys = itemKeysRef.current;
+    const sizes = new Map<string, number>();
+    // Chronological keys, newest first, so the bound keeps the tail a reopen
+    // lands on. A restored size that matched its row never entered the
+    // library's cache, but it is still a measurement.
+    for (let index = keys.length - 1; index >= 0 && sizes.size < MAX_RETAINED_ITEM_SIZES; index -= 1) {
+      const key = keys[endOriginRef.current ? keys.length - 1 - index : index];
+      const size = measured.get(key) ?? (restoredItemKeys.has(key) ? reservations.get(key) : undefined);
+      if (size !== undefined && Number.isFinite(size)) sizes.set(key, size);
+    }
+    return sizes;
+  }, [restoredItemKeys, virtualizer]);
 
   return {
     rows,
@@ -890,5 +1238,6 @@ export function useFlowChatVirtualizer<T>({
     scrollItemIntoView,
     scrollToOffset,
     cancelAim,
+    snapshotItemSizes,
   };
 }

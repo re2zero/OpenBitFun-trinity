@@ -8,7 +8,6 @@ export const servicesReqwestOwnerFeatures = [
   'miniapp-runtime',
   'models-dev',
   'remote-connect',
-  'remote-ssh-concrete',
   'review-platform',
   'speech',
   'skillhub',
@@ -44,13 +43,13 @@ export const optionalDependencyFeatureOwnerRules = [
     reason:
       'services-core optional implementation dependencies must stay behind their exact owner capability',
     dependencies: [
-      { depName: 'image', ownerFeatures: ['pet-packages'] },
+      { depName: 'image', ownerFeatures: ['pet-packages', 'workspace-icons'] },
       { depName: 'zip', ownerFeatures: ['pet-packages'] },
-      { depName: 'uuid', ownerFeatures: ['pet-packages', 'resource-capacity'] },
+      { depName: 'uuid', ownerFeatures: ['pet-packages', 'resource-capacity', 'workspace-icons'] },
       { depName: 'aes-gcm', ownerFeatures: ['credential-vault'] },
       { depName: 'anyhow', ownerFeatures: ['credential-vault', 'dispatch-workspace', 'workspace-runtime', 'workspace-transfer', 'session-recovery'] },
       { depName: 'async-trait', ownerFeatures: ['permission', 'workspace-runtime'] },
-      { depName: 'base64', ownerFeatures: ['pet-packages', 'credential-vault', 'filesystem'] },
+      { depName: 'base64', ownerFeatures: ['pet-packages', 'credential-vault', 'filesystem', 'workspace-icons'] },
       {
         depName: 'openbitfun-core-types',
         ownerFeatures: ['filesystem', 'local-storage', 'product-identity', 'workspace-persistence'],
@@ -84,6 +83,7 @@ export const optionalDependencyFeatureOwnerRules = [
         depName: 'sha2',
         ownerFeatures: [
           'pet-packages',
+          'workspace-icons',
           'dispatch-workspace',
           'filesystem',
           'local-storage',
@@ -96,7 +96,7 @@ export const optionalDependencyFeatureOwnerRules = [
       },
       { depName: 'which', ownerFeatures: ['process-runtime'] },
       { depName: 'win32job', ownerFeatures: ['process-runtime'] },
-      { depName: 'windows', ownerFeatures: ['installed-apps', 'json-io', 'local-storage', 'process-runtime'] },
+      { depName: 'windows', ownerFeatures: ['installed-apps', 'json-io', 'local-storage', 'process-runtime', 'system-proxy'] },
       {
         depName: 'tokio',
         ownerFeatures: [
@@ -123,10 +123,11 @@ export const optionalDependencyFeatureOwnerRules = [
       'runtime-ports optional capabilities must stay behind their exact contract slice',
     dependencies: [
       { depName: 'anyhow', ownerFeatures: ['workspace-ports'] },
-      { depName: 'openbitfun-core-types', ownerFeatures: ['agent-api', 'ts'] },
+      { depName: 'openbitfun-core-types', ownerFeatures: ['agent-api', 'remote-workspace-ports', 'ts'] },
       { depName: 'openbitfun-product-domains', ownerFeatures: ['permission', 'product-search', 'ts'] },
       { depName: 'tokio', ownerFeatures: ['remote-exec-port', 'terminal-port', 'workspace-ports'] },
-      { depName: 'tokio-util', ownerFeatures: ['workspace-ports'] },
+      // Exec stdin ports carry an in-process cooperative output-wait token.
+      { depName: 'tokio-util', ownerFeatures: ['permission', 'remote-exec-port', 'terminal-port', 'ts', 'workspace-ports'] },
       { depName: 'ts-rs', ownerFeatures: ['ts'] },
     ],
   },
@@ -166,12 +167,15 @@ export const optionalDependencyFeatureOwnerRules = [
       { depName: 'base64', ownerFeatures: ['agent-runtime', 'dispatch-store'] },
       {
         depName: 'openbitfun-ai-adapters',
-        ownerFeatures: ['ai-adapter-runtime', 'subscription-auth'],
+        // Agent Runtime selects its local Router tokenizer independently of
+        // protocol clients, subscription credentials and image-generation tools.
+        ownerFeatures: ['ai-adapter-runtime', 'subscription-auth', 'agent-runtime', 'tools-image-generation'],
       },
       { depName: 'openbitfun-agent-runtime', ownerFeatures: ['agent-runtime', 'ai-adapter-runtime'] },
       { depName: 'openbitfun-agent-workflows', ownerFeatures: ['deep-research'] },
+      { depName: 'openbitfun-office-documents', ownerFeatures: ['tools-office-documents'] },
       { depName: 'openbitfun-agent-stream', ownerFeatures: ['agent-runtime'] },
-      { depName: 'openbitfun-agent-tools', ownerFeatures: ['agent-runtime', 'local-storage', 'mcp-runtime'] },
+      { depName: 'openbitfun-agent-tools', ownerFeatures: ['agent-runtime', 'local-storage', 'mcp-runtime', 'the-host'] },
       { depName: 'openbitfun-claude-code-adapter', ownerFeatures: ['external-sources'] },
       { depName: 'openbitfun-codex-adapter', ownerFeatures: ['external-sources'] },
       { depName: 'openbitfun-zcode-adapter', ownerFeatures: ['external-sources'] },
@@ -186,10 +190,10 @@ export const optionalDependencyFeatureOwnerRules = [
         depName: 'openbitfun-product-domains',
         ownerFeatures: [
           'agent-runtime',
-          'canvas-runtime',
           'function-agents',
           'plugin-source',
           'product-search',
+          'the-host',
           'tools-miniapp',
           'ts',
         ],
@@ -198,7 +202,6 @@ export const optionalDependencyFeatureOwnerRules = [
       {
         depName: 'openbitfun-services-integrations',
         ownerFeatures: [
-          'canvas-runtime',
           'browser-control',
           'deep-research',
           'external-sources',
@@ -227,11 +230,12 @@ export const optionalDependencyFeatureOwnerRules = [
           'tools-agent-control',
           'tools-basic',
           'tools-browser-web',
-          'tools-canvas',
           'tools-computer-use',
           'tools-creation',
           'tools-git',
           'tools-image-analysis',
+          'tools-image-generation',
+          'tools-office-documents',
           'tools-mcp',
           'tools-miniapp',
           'tools-pages',
@@ -287,9 +291,9 @@ export const optionalDependencyFeatureOwnerRules = [
       { depName: 'openbitfun-agent-workflows', ownerFeatures: ['deep-research'] },
       {
         depName: 'openbitfun-core-types',
-        ownerFeatures: ['deep-research', 'remote-connect', 'remote-ssh-concrete', 'speech'],
+        ownerFeatures: ['deep-research', 'ptc-runtime', 'remote-connect', 'remote-ssh-concrete', 'speech'],
       },
-      { depName: 'openbitfun-product-domains', ownerFeatures: ['account-identity', 'canvas-runtime', 'function-agents', 'hook-import', 'miniapp-market', 'miniapp-runtime', 'miniapp-storage', 'plugin-source', 'remote-connect'] },
+      { depName: 'openbitfun-product-domains', ownerFeatures: ['account-identity', 'function-agents', 'hook-import', 'miniapp-market', 'miniapp-runtime', 'miniapp-storage', 'plugin-source', 'remote-connect'] },
       { depName: 'openbitfun-runtime-ports', ownerFeatures: ['deep-research', 'git', 'ptc-runtime', 'remote-connect', 'remote-ssh', 'remote-ssh-concrete', 'script-tool-runtime', 'web-tools'] },
       {
         depName: 'openbitfun-services-core',
@@ -331,7 +335,6 @@ export const optionalDependencyFeatureOwnerRules = [
       { depName: 'mac_address', ownerFeatures: ['remote-connect'] },
       { depName: 'md5', ownerFeatures: ['remote-connect'] },
       { depName: 'notify', ownerFeatures: ['file-watch'] },
-      { depName: 'oxc', ownerFeatures: ['canvas-runtime'] },
       { depName: 'qrcode', ownerFeatures: ['remote-connect'] },
       { depName: 'rand', ownerFeatures: ['mcp', 'remote-connect', 'remote-persistence', 'remote-ssh-concrete'] },
       // remote-ssh-concrete: one-click relay deploy fetches the signed release
@@ -345,18 +348,17 @@ export const optionalDependencyFeatureOwnerRules = [
       { depName: 'rustls', ownerFeatures: ['remote-connect'] },
       { depName: 'rustls-native-certs', ownerFeatures: ['remote-connect'] },
       { depName: 'schannel', ownerFeatures: ['remote-connect'] },
-      { depName: 'sha2', ownerFeatures: ['canvas-runtime', 'hook-import', 'mcp', 'miniapp-market', 'models-dev', 'plugin-source', 'remote-connect', 'remote-persistence', 'remote-ssh', 'review-platform', 'speech'] },
+      { depName: 'sha2', ownerFeatures: ['hook-import', 'mcp', 'miniapp-market', 'models-dev', 'plugin-source', 'remote-connect', 'remote-persistence', 'remote-ssh', 'review-platform', 'speech'] },
       { depName: 'sherpa-onnx', ownerFeatures: ['speech'] },
       { depName: 'shellexpand', ownerFeatures: ['remote-ssh-concrete'] },
       { depName: 'sse-stream', ownerFeatures: ['mcp'] },
-      { depName: 'ssh_config', ownerFeatures: ['remote-ssh-concrete', 'ssh_config'] },
       { depName: 'terminal-core', ownerFeatures: ['remote-ssh', 'remote-ssh-concrete'] },
       { depName: 'tar', ownerFeatures: ['speech'] },
       { depName: 'thiserror', ownerFeatures: ['account-identity', 'browser-control', 'git', 'hook-import', 'miniapp-market', 'plugin-source', 'remote-connect', 'remote-ssh', 'remote-ssh-concrete', 'review-platform', 'speech', 'web-tools', 'workspace-search'] },
       { depName: 'tokio-tungstenite', ownerFeatures: ['remote-connect', 'speech-realtime'] },
       { depName: 'tokio-util', ownerFeatures: ['remote-ssh', 'speech'] },
-      { depName: 'urlencoding', ownerFeatures: ['canvas-runtime', 'miniapp-market', 'remote-connect', 'review-platform'] },
-      { depName: 'uuid', ownerFeatures: ['canvas-runtime', 'hook-import', 'miniapp-runtime', 'miniapp-storage', 'plugin-source', 'remote-connect', 'remote-ssh-concrete', 'speech'] },
+      { depName: 'urlencoding', ownerFeatures: ['miniapp-market', 'remote-connect', 'review-platform'] },
+      { depName: 'uuid', ownerFeatures: ['hook-import', 'miniapp-runtime', 'miniapp-storage', 'plugin-source', 'remote-connect', 'remote-ssh-concrete', 'speech'] },
       { depName: 'which', ownerFeatures: ['miniapp-runtime', 'ptc-runtime', 'remote-connect', 'script-tool-runtime', 'workspace-search'] },
       { depName: 'windows', ownerFeatures: ['models-dev', 'plugin-source', 'remote-connect', 'remote-persistence', 'remote-ssh-concrete', 'review-platform'] },
       { depName: 'x25519-dalek', ownerFeatures: ['remote-connect'] },
@@ -369,8 +371,8 @@ export const optionalDependencyFeatureOwnerRules = [
     dependencies: [
       { depName: 'dirs', ownerFeatures: ['miniapp'] },
       { depName: 'log', ownerFeatures: ['function-agents'] },
-      { depName: 'hex', ownerFeatures: ['appearance-market', 'external-sources', 'miniapp', 'plugin-source'] },
-      { depName: 'sha2', ownerFeatures: ['appearance-market', 'external-sources', 'miniapp', 'plugin-source'] },
+      { depName: 'hex', ownerFeatures: ['external-sources', 'miniapp', 'plugin-source'] },
+      { depName: 'sha2', ownerFeatures: ['external-sources', 'miniapp', 'plugin-source'] },
       { depName: 'which', ownerFeatures: ['miniapp'] },
     ],
   },
@@ -404,19 +406,20 @@ export const capabilityContractDependencyRules = [
       'agent-api': ['dep:openbitfun-core-types'],
       'git-port': [],
       'hook-function-runtime': [],
-      permission: ['dep:openbitfun-product-domains'],
+      permission: ['dep:openbitfun-product-domains', 'dep:tokio-util'],
       'plugin-runtime': [],
       'product-search': ['dep:openbitfun-product-domains'],
       'ptc-runtime': [],
-      'remote-exec-port': ['dep:tokio'],
-      'remote-workspace-ports': [],
+      'remote-exec-port': ['dep:tokio', 'dep:tokio-util'],
+      'remote-workspace-ports': ['dep:openbitfun-core-types'],
       'runtime-event-port': [],
       'script-tool-runtime': [],
-      'terminal-port': ['dep:tokio'],
+      'terminal-port': ['dep:tokio', 'dep:tokio-util'],
       'tool-runtime-handles': ['workspace-ports', 'terminal-port', 'remote-exec-port'],
       'web-search-port': [],
       ts: [
         'dep:ts-rs',
+        'dep:tokio-util',
         'agent-api',
         'permission',
         'openbitfun-core-types/ts',
@@ -484,6 +487,9 @@ export const capabilityContractDependencyRules = [
       ['openbitfun-opencode-adapter', capabilityConsumer([
         capabilityEdge(['hook-function-runtime', 'plugin-runtime']),
         capabilityEdge(['script-tool-runtime'], { kind: 'dev' }),
+      ])],
+      ['openbitfun-ai-adapters', capabilityConsumer([
+        capabilityEdge(['permission']),
       ])],
       ['openbitfun-opencode-plugin-host', capabilityConsumer([
         capabilityEdge(['hook-function-runtime']),
@@ -580,7 +586,7 @@ export const capabilityContractDependencyRules = [
           capabilityForwarder('agent-runtime', 'computer-use-contract'),
           capabilityForwarder('mcp-runtime', 'mcp-bridge'),
         ],
-        ['agent-runtime', 'local-storage'],
+        ['agent-runtime', 'local-storage', 'the-host'],
         [
           'dispatch-store',
           'external-sources',
@@ -594,6 +600,7 @@ export const capabilityContractDependencyRules = [
           'ssh-remote',
           'tools-basic',
           'tools-mcp',
+          'workspace-icons',
           'workspace-runtime',
           'workspace-search',
           'workspace-watch',
@@ -609,7 +616,9 @@ export const capabilityContractDependencyRules = [
         ['remote-connect'],
         ['product-full'],
       )],
-      ['tool-runtime', capabilityConsumer([capabilityEdge()])],
+      // Native resources consume only the portable automation contract and tokens.
+      ['openbitfun-computer-use', capabilityConsumer([capabilityEdge(['computer-use-contract', 'element-token'])])],
+      ['tool-runtime', capabilityConsumer([capabilityEdge(['computer-use-contract'])])],
     ]),
   },
   {
@@ -696,7 +705,7 @@ export const capabilityContractDependencyRules = [
           capabilityForwarder('ai-adapter-runtime', 'account-routing'),
         ],
         ['agent-runtime', 'ai-adapter-runtime'],
-        ['external-sources', 'function-agents', 'model-catalog', 'mcp-runtime', 'opencode-plugin-host', 'plugin-runtime', 'product-search', 'product-full', 'ptc-runtime', 'remote-connect', 'tools-mcp'],
+        ['external-sources', 'function-agents', 'model-catalog', 'mcp-runtime', 'opencode-plugin-host', 'plugin-runtime', 'product-search', 'product-full', 'ptc-runtime', 'remote-connect', 'tools-mcp', 'tools-image-generation'],
       )],
       ['openbitfun-desktop', capabilityConsumer([
         capabilityEdge(['agent-runtime']),
@@ -733,6 +742,7 @@ export const coreProductFullFeatureAssemblyRule = {
   featureName: 'product-full',
   requiredFeatureRefs: [
     'agent-runtime',
+    'decision-model-credentials',
     'product-search',
     'diagnostics',
     'diff',
@@ -748,17 +758,17 @@ export const coreProductFullFeatureAssemblyRule = {
     'tools-agent-control',
     'tools-basic',
     'tools-browser-web',
-    'tools-canvas',
     'tools-computer-use',
     'tools-creation',
     'tools-git',
     'tools-image-analysis',
+    'tools-image-generation',
+    'tools-office-documents',
     'tools-mcp',
     'tools-miniapp',
     'tools-pages',
     'web-tools',
     'workspace-search',
-    'canvas-runtime',
     'dispatch-store',
     'file-watch',
     'filesystem',
@@ -797,6 +807,8 @@ export const acpServerCoreFeatures = [
   'tools-browser-web',
   'tools-computer-use',
   'tools-image-analysis',
+  'tools-image-generation',
+  'tools-office-documents',
   'tools-agent-control',
 ];
 
@@ -892,6 +904,8 @@ export const coreClosedFeatureProfileRules = [
     featureName: 'agent-runtime',
     requiredFeatureRefs: [
       'ai-adapter-runtime',
+      'openbitfun-ai-adapters/local-tokenizer',
+      'openbitfun-ai-adapters/vision-input',
       'dep:openbitfun-agent-runtime',
       'openbitfun-agent-runtime/agent-runtime',
       'dep:openbitfun-agent-content',
@@ -955,6 +969,13 @@ export const coreClosedFeatureProfileRules = [
     exact: true,
     reason:
       'openbitfun-core agent-runtime is the reviewed Core Agent Runtime owner closure, not a product-full alias',
+  },
+  {
+    manifestPath: 'src/crates/assembly/core/Cargo.toml',
+    featureName: 'decision-model-credentials',
+    requiredFeatureRefs: ['openbitfun-services-core/credential-vault'],
+    exact: true,
+    reason: 'decision-model-credentials must be the only Core owner of decision-model secrets',
   },
   {
     manifestPath: 'src/crates/assembly/core/Cargo.toml',
@@ -1391,6 +1412,27 @@ export const coreClosedFeatureProfileRules = [
   },
   {
     manifestPath: 'src/crates/assembly/core/Cargo.toml',
+    featureName: 'tools-image-generation',
+    requiredFeatureRefs: [
+      'openbitfun-tool-packs/image-generation',
+      'ai-adapter-runtime',
+      'openbitfun-ai-adapters/image-generation',
+    ],
+    exact: true,
+    reason: 'tools-image-generation owns image generation with its configured AI client and wire adapter',
+  },
+  {
+    manifestPath: 'src/crates/assembly/core/Cargo.toml',
+    featureName: 'tools-office-documents',
+    requiredFeatureRefs: [
+      'openbitfun-tool-packs/office-documents',
+      'dep:openbitfun-office-documents',
+    ],
+    exact: true,
+    reason: 'tools-office-documents owns Office file generation with only its portable OOXML engine',
+  },
+  {
+    manifestPath: 'src/crates/assembly/core/Cargo.toml',
     featureName: 'tools-pages',
     requiredFeatureRefs: ['openbitfun-tool-packs/pages'],
     exact: true,
@@ -1402,7 +1444,6 @@ export const coreClosedFeatureProfileRules = [
     requiredFeatureRefs: [
       'openbitfun-tool-packs/miniapp',
       'dep:openbitfun-product-domains',
-      'openbitfun-product-domains/appearance-market',
       'openbitfun-product-domains/miniapp',
       'openbitfun-services-integrations/miniapp-runtime',
       'openbitfun-services-integrations/miniapp-market',
@@ -1421,16 +1462,6 @@ export const coreClosedFeatureProfileRules = [
     ],
     exact: true,
     reason: 'tools-creation must own only Creative product-authoring tools',
-  },
-  {
-    manifestPath: 'src/crates/assembly/core/Cargo.toml',
-    featureName: 'tools-canvas',
-    requiredFeatureRefs: [
-      'openbitfun-tool-packs/canvas',
-      'canvas-runtime',
-    ],
-    exact: true,
-    reason: 'tools-canvas must compose only Canvas tools and runtime IO',
   },
   {
     manifestPath: 'src/crates/assembly/core/Cargo.toml',
@@ -1457,17 +1488,6 @@ export const coreClosedFeatureProfileRules = [
       'openbitfun-core function-agents must own only function-agent contracts and concrete Git/AI adapters',
   },
   {
-    manifestPath: 'src/crates/assembly/core/Cargo.toml',
-    featureName: 'canvas-runtime',
-    requiredFeatureRefs: [
-      'dep:openbitfun-product-domains',
-      'openbitfun-services-integrations/canvas-runtime',
-    ],
-    exact: true,
-    reason:
-      'openbitfun-core canvas-runtime must extend only the product domain surface with Canvas runtime IO',
-  },
-  {
     manifestPath: 'src/crates/services/services-core/Cargo.toml',
     featureName: 'default',
     requiredFeatureRefs: [],
@@ -1480,6 +1500,13 @@ export const coreClosedFeatureProfileRules = [
     requiredFeatureRefs: ['dep:rustls'],
     exact: true,
     reason: 'services-core TLS provider owner must select only the workspace Rustls implementation',
+  },
+  {
+    manifestPath: 'src/crates/services/services-core/Cargo.toml',
+    featureName: 'system-proxy',
+    requiredFeatureRefs: ['dep:windows', 'windows/Win32_Foundation', 'windows/Win32_System_Registry'],
+    exact: true,
+    reason: 'services-core system proxy discovery owns only Windows registry access and environment parsing',
   },
   {
     manifestPath: 'src/crates/services/services-core/Cargo.toml',
@@ -1730,6 +1757,21 @@ export const coreClosedFeatureProfileRules = [
   },
   {
     manifestPath: 'src/crates/assembly/core/Cargo.toml',
+    featureName: 'workspace-icons',
+    requiredFeatureRefs: ['workspace-runtime', 'openbitfun-services-core/workspace-icons'],
+    allowedTransitiveFeatureRefs: ['filesystem', 'local-storage', 'process-runtime'],
+    exact: true,
+    reason: 'workspace icon metadata must compose only the workspace catalog and bounded asset service',
+  },
+  {
+    manifestPath: 'src/crates/services/services-core/Cargo.toml',
+    featureName: 'workspace-icons',
+    requiredFeatureRefs: ['dep:image', 'image/png', 'image/jpeg', 'image/webp', 'dep:base64', 'dep:sha2', 'dep:uuid'],
+    exact: true,
+    reason: 'workspace icon assets need only static raster codecs, encoding, content hashes and atomic file names',
+  },
+  {
+    manifestPath: 'src/crates/assembly/core/Cargo.toml',
     featureName: 'workspace-runtime',
     requiredFeatureRefs: [
       'dep:serde_yaml',
@@ -1825,10 +1867,11 @@ export const ownerCrateFeatureAssemblyRules = [
       'browser-web',
       'computer-use',
       'image-analysis',
+      'image-generation',
+      'office-documents',
       'miniapp',
       'pages',
       'creation',
-      'canvas',
       'agent-control',
     ],
   },
@@ -1845,7 +1888,6 @@ export const ownerCrateFeatureAssemblyRules = [
     ],
     requiredProductFullFeatures: [
       'browser-control',
-      'canvas-runtime',
       'deep-research',
       'file-watch',
       'function-agents',
@@ -1868,7 +1910,6 @@ export const ownerCrateFeatureAssemblyRules = [
     manifestPath: 'src/crates/contracts/product-domains/Cargo.toml',
     reason: 'product-domains must keep product domain feature groups explicit and default-light',
     requiredProductFullFeatures: [
-      'appearance-market',
       'plugin-source',
       'miniapp',
       'function-agents',

@@ -105,6 +105,7 @@ export interface ConnectionResult {
 }
 
 export interface RemoteConnectStatus {
+  remote_control_allowed?: boolean;
   /** Present only when the host supports independently managed Relay routes. */
   connections?: Array<{
     method: 'lan' | 'openbitfun_server';
@@ -258,6 +259,10 @@ class RemoteConnectAPIService {
       log.error('getStatus failed', e);
       throw e;
     }
+  }
+
+  async setRemoteControlAllowed(allowed: boolean): Promise<void> {
+    await this.adapter.request<void>('remote_connect_set_allowed', { request: { allowed } });
   }
 
   async getFormState(): Promise<RemoteConnectFormState> {
@@ -485,7 +490,11 @@ class RemoteConnectAPIService {
     }
   }
 
-  onSessionGap(callback: (event: { sessionId: string; reason: string }) => void): () => void {
+  /**
+   * `resync` marks a restarted host stream: a full replay from its latest page
+   * follows and replaces the controller's records. Host-appended gaps omit it.
+   */
+  onSessionGap(callback: (event: { sessionId: string; reason: string; resync?: boolean }) => void): () => void {
     return api.listen('relay://session-gap', callback);
   }
 
@@ -497,11 +506,11 @@ class RemoteConnectAPIService {
     return api.listen('session-interaction-changed', callback);
   }
 
-  onSessionReady(callback: (event: { sessionId: string; hasMore: boolean; oldestSeq: number; cursor: number }) => void): () => void {
+  onSessionReady(callback: (event: { sessionId: string; hasMore: boolean; oldestSeq: number; cursor: number; historyBatches?: boolean; live?: boolean; subscriptionId?: string }) => void): () => void {
     return api.listen('relay://session-ready', callback);
   }
 
-  onSessionSyncError(callback: (event: { sessionId: string; targetDeviceId: string; message: string }) => void): () => void {
+  onSessionSyncError(callback: (event: { sessionId: string; targetDeviceId: string; message: string; retrying?: boolean; subscriptionId?: string }) => void): () => void {
     return api.listen('account://session-sync-error', callback);
   }
 
@@ -510,6 +519,9 @@ class RemoteConnectAPIService {
   }
 
   async subscribeSession(targetDeviceId: string, sessionId: string): Promise<string> {
+    // Native listener registration is asynchronous; cached history may replay
+    // during the subscribe command, before its response reaches this window.
+    await api.waitForListenerRegistrations();
     return this.adapter.request<string>('account_subscribe_session', { request: { target_device_id: targetDeviceId, session_id: sessionId } });
   }
   async unsubscribeSession(subscriptionId: string): Promise<void> {

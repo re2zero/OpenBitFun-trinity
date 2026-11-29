@@ -4,7 +4,7 @@
  */
 
 import React from 'react';
-import { FlowChatCardReaderProvider } from '../timeline/readerState';
+import { FlowChatCardReaderProvider } from '../timeline/FlowChatReaderProvider';
 import { ToolCapsulePresentationProvider } from '@openbitfun/ui/flow-chat';
 import { getToolCardComponent } from '../tool-cards';
 import { DefaultToolCard } from '../tool-cards/DefaultToolCard';
@@ -22,7 +22,10 @@ import { ToolApprovalBar } from './ToolApprovalBar';
 import { projectEffectiveToolItem } from '../utils/toolInvocationIdentity';
 import { isToolCardVisible } from '../utils/flowItemVisibility';
 import { useFlowChatContext, useFlowChatVolatileContext } from './modern/FlowChatContext';
+import { lazyWithRecovery } from '@/shared/utils/lazyWithRecovery';
 import './FlowToolCard.scss';
+
+const GenerativeWidgetInline = lazyWithRecovery(() => import('./GenerativeWidgetInline'));
 
 const log = createLogger('FlowToolCard');
 
@@ -42,7 +45,7 @@ interface FlowToolCardProps {
   parallel?: boolean;
 }
 
-export const FlowToolCard: React.FC<FlowToolCardProps> = React.memo(({
+const FlowToolCardCard: React.FC<FlowToolCardProps> = React.memo(({
   toolItem,
   onConfirm,
   onReject,
@@ -72,7 +75,7 @@ export const FlowToolCard: React.FC<FlowToolCardProps> = React.memo(({
   const CardComponent = toolItem.importedSource && !importedToolCardName(toolItem)
     ? DefaultToolCard : getToolCardComponent(effectiveToolItem.toolName);
   const interruptionNote = getToolInterruptionNote(effectiveToolItem, t);
-  const cardHandlesInterruptionNote = ['Task', 'AgentSpawn', 'LaunchReviewAgent'].includes(effectiveToolItem.toolName);
+  const cardHandlesInterruptionNote = ['Task', 'AgentSpawn', 'AgentFork', 'LaunchReviewAgent'].includes(effectiveToolItem.toolName);
   const toolCardTestId =
     effectiveToolItem.toolName === 'ExecCommand'
       ? 'chat-shell-tool-card'
@@ -123,7 +126,7 @@ export const FlowToolCard: React.FC<FlowToolCardProps> = React.memo(({
     fallbackContent: staticAgentWaitCapsule ? undefined : <ToolCapsuleRecord item={effectiveToolItem} />,
   } : undefined;
 
-  if (!isToolCardVisible(effectiveToolItem)) return null;
+  if (!isToolCardVisible(toolItem)) return null;
 
   return (
     <div
@@ -159,6 +162,7 @@ export const FlowToolCard: React.FC<FlowToolCardProps> = React.memo(({
             onOpenInPanel={toolItem.importedSource ? undefined : onOpenInPanel}
             onExpand={handleExpand}
             sessionId={sessionId}
+            turnId={turnId}
             displayContext={displayContext}
             isLastItem={isLastItem}
           />
@@ -209,6 +213,7 @@ export const FlowToolCard: React.FC<FlowToolCardProps> = React.memo(({
     prevProps.toolItem.requiresConfirmation === nextProps.toolItem.requiresConfirmation &&
     prevProps.toolItem.acpPermission === nextProps.toolItem.acpPermission &&
     prevProps.toolItem.isParamsStreaming === nextProps.toolItem.isParamsStreaming &&
+    prevProps.toolItem._genUIStream === nextProps.toolItem._genUIStream &&
     prevProps.toolItem.subagentSessionId === nextProps.toolItem.subagentSessionId &&
     prevProps.toolItem.subagentDialogTurnId === nextProps.toolItem.subagentDialogTurnId &&
     prevProps.toolItem.subagentModelId === nextProps.toolItem.subagentModelId &&
@@ -221,4 +226,17 @@ export const FlowToolCard: React.FC<FlowToolCardProps> = React.memo(({
     prevProps.toolItem.partialParams === nextProps.toolItem.partialParams &&
     prevProps.toolItem.toolResult === nextProps.toolItem.toolResult
   );
+});
+
+/** GenUI is a FlowChat answer surface, not a tool-card presentation. Keep the
+ * generic card path for every other tool and isolate its hooks from the
+ * inline renderer. */
+export const FlowToolCard: React.FC<FlowToolCardProps> = React.memo((props) => {
+  const effectiveToolName = projectEffectiveToolItem(props.toolItem).toolName;
+  if (effectiveToolName === 'GenerativeUI') {
+    return <React.Suspense fallback={null}>
+      <GenerativeWidgetInline toolItem={props.toolItem} sessionId={props.sessionId} turnId={props.turnId} />
+    </React.Suspense>;
+  }
+  return <FlowToolCardCard {...props} />;
 });

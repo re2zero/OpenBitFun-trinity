@@ -3,23 +3,188 @@
 For development commands, see [AGENTS.md](AGENTS.md) and the repository
 [contribution guide](../../../CONTRIBUTING.md).
 
+## Window resizing
+
+The main window keeps its content visible while resizing or maximizing. Continuous
+resizing briefly batches expensive transcript and terminal measurements, with
+regular updates during the drag. Single adjustments use normal live layout;
+macOS releases the batch as soon as the native drag ends. Conversations, draft
+text and editor views remain mounted, with no resize cover, logo or reveal animation.
+On macOS the main WebView follows its native container immediately, including
+when embedded browsers are open. Browser children retain their own bounds.
+The opaque scene background is also painted underneath the WebView by AppKit,
+so newly exposed edges retain the page color while WebKit catches up. The sidebar
+keeps its native material. Theme changes and sidebar geometry update this paint;
+translucent or image-backed scene surfaces retain their original composition.
+
+To compare WebView rendering cost without the native sidebar material on macOS
+and Windows, start the app with `OPENBITFUN_NATIVE_WINDOW_MATERIAL=0`. The main
+window then uses the opaque fallback that Windows builds before 22H2 already use;
+the default is unchanged.
+
+## Model selection and smart routing
+
+**Release availability:** smart mode is not available in this release. The GUI
+keeps its entry disabled, and the shared runtime rejects activation, including
+from older clients. Saved smart-mode configuration and history are retained;
+ordinary conversation execution does not invoke the Router or its summaries.
+Configuration files and legacy Router environment variables cannot enable it.
+The implementation details below document the retained experimental path.
+
+Smart mode chooses between the primary model and an independently configured
+economy model for each main conversation step. Switching smart mode on or off
+changes the current conversation or draft, without changing the strategy default
+for future conversations. There is no remember-selection or scope control.
+Before a conversation or draft exists, the host strategy default owns the
+selection. Manual model and pool choices retain their existing session and
+future-default saving rules. Primary/economy role bindings remain shared model
+configuration.
+
+Subagents keep their independent explicit model or pool selection, agent/default
+settings, inheritance and Fork rules. Ordinary fresh subagents retain the fast
+model fallback; enabling smart mode does not replace it with the primary or economy
+model. Existing subagents retain their own binding when resumed. They do not
+participate in Router classification or Router summaries. The legacy
+`ai.model_routing.subagent_model` field remains readable for compatibility but
+does not control subagent selection, and the GUI exposes no smart-subagent setting.
+Choices made in a new conversation draft are applied on its execution host
+before the first message is sent.
+
+In **Settings → AI → Models**, add the Router as an API-key model, then open
+**Router service** to select it. No tokenizer file or remote tokenization endpoint
+is required. OpenBitFun estimates the input locally and uses the service's full
+prompt usage to tighten the budget independently for each execution.
+The Router must support the classifier protocol
+described in [the deployment guide](../../../deploy/model-router/README.md).
+Configure the primary and economy models, then save and test the connections
+before enabling smart mode in the composer. The dialog shows independent
+connection results for the primary model, economy model and Router service;
+the Router check also validates the classifier protocol. Saving configuration
+alone does not prove connectivity. Router
+request failures fall back to the primary model; each response records its
+actual model and fallback status. Smart mode automatically maintains Router
+context summaries with the economy model before input fills the budget. If the
+complete context still fits, pending or failed summaries do not interrupt routing;
+otherwise the current round uses the primary model until complete context is available.
+When an older conversation first enters smart mode, the execution host reads its
+visible persisted turns incrementally and builds a separate Router summary. Each
+accepted chunk saves its source cursor, so interrupted preparation resumes rather
+than losing the prefix. Preparation can continue between turns; the next routing
+boundary adopts the completed history together with new observations. Summary
+requests use the economy model's own lowest supported effort, independently of
+its chat default, and are bounded by that model's input window.
+Billing hints do not establish actual charges.
+
+Older execution hosts without `estimatedTokenBudgetSupported` can continue saving
+Router settings when a tokenizer path is already configured; the GUI preserves
+that path. Without an existing path, the GUI asks you to upgrade the execution
+host and blocks saving those settings. Upgrading only the controller does not
+add this capability to the host.
+
+Persisted conversations carry their independent Router summary into the next
+smart turn. Recovery validates the visible conversation history; reverting or
+forking never imports an abandoned or another conversation's summary. Legacy
+checkpoints without history proof or following a manual turn rebuild from the
+execution host's visible original turn records instead of the main context
+compression summary.
+
+The execution host bounds Router requests per service (two running and up to
+32 waiting by default). Root conversation groups take turns receiving capacity,
+with FIFO ordering within each group; one group can have at most eight
+waiting requests at the default limits. Idle slots can be borrowed. Queue time
+counts toward the routing timeout. Cancellation removes the waiter; overload
+and timeout retain the primary-model fallback. Optional
+background summaries use a separate fair queue, merge pending observations per
+conversation, and do not block model selection. These queues serve eligible main
+conversations; subagents and model-pool conversations do not enter the Router.
+Traces retain root, parent, session, turn and round IDs for isolation.
+A route that would discard images readable by the primary model falls back to
+primary; retries retain the model chosen for that logical round. Host startup
+overrides and persistence details are in the deployment guide linked above.
+
+Peer Device Mode applies configuration on the execution host and requires a host
+advertising smart-routing support. SSH/Docker workspaces also use their owning
+OpenBitFun runtime's Router configuration, not configuration or local files on the
+controller. Mobile and bot model editors explicitly reject changes to smart
+sessions; use the GUI to change the strategy. External agents and approved
+immutable dispatch jobs retain their existing model bindings.
+Local fixture tests do not establish live remote execution or classifier quality.
+Before production evaluation, compare fixed-primary and routed main conversations for
+completion quality, total latency, model/cache usage and auxiliary request cost.
+
 ## Remote Connect
 
-Sign in once with the shared GitHub account. The official Relay and **Same
-network** (the embedded LAN Relay) can run at the same time. Each tab shows its
-own connection and connected browsers; **Disconnect** affects that tab only.
+Sign in with the same OpenBitFun account on each device, using the same GitHub
+or email-code login method. The official Relay needs no user deployment. The
+official Relay and **Same network** (the embedded LAN Relay) can run at the same
+time. Each tab shows its own connection and connected browsers; **Disconnect** affects that tab only.
 Closing a connection code keeps an established connection running.
 
-**My devices**, Peer Device Mode, account synchronization and detached dispatch
+**My devices**, Peer Device Mode, account synchronization and account-device detached dispatch
 use the official Relay. Starting or stopping the LAN Relay does not switch their
 account or endpoint. LAN invitations advertise the selected network interface;
 select it again and create a new invitation after changing networks.
 
-The official device session is restored on restart. The embedded LAN connection
+Desktop restores the official device session on restart and uses the shared
+[device credential renewal schedule](../cli/README.md#always-on-account-device-host). The embedded LAN connection
 is temporary and starts when requested. Builds that previously saved a temporary
 LAN session in the account slot attempt to restore the official Relay from the
 shared identity; failed sign-in leaves the previous credential on disk. Signing
 out closes both connections.
+
+Both modes require the online identity service for sign-in. Same-network mode
+does not provide offline login. See the [Relay FAQ](../relay-server/FAQ.md) for
+privacy, service availability, and private-deployment requirements.
+
+## Writing a LaTeX paper
+
+Choose **Other agents → Paper Writing** in the session composer and ask the
+agent to draft or revise files in your workspace. Open the main `.tex` file
+from the file tree or its chat link. The editor shows source on the left and the
+typeset PDF on the right. Use **Save & compile** or turn on **Auto compile**
+to save and recompile the main source after you pause. A failed build keeps the
+last successful preview and shows the compiler log. The source and PDF panes can
+be closed independently, restored from the header, and resized by dragging their
+divider. Hidden source views retain the document and its undo history.
+
+The source toolbar includes undo/redo, find/replace, a section outline, and
+snippets for equations, figures, tables, and references. Command, environment,
+and in-document label completions are available in Monaco. Select the main TeX
+entry when editing an included chapter, or add a `% !TeX root = ../main.tex`
+comment. Compiler diagnostics for the current file link back to their source line.
+
+PDF review supports text highlights, sticky notes, comment threads, freehand ink,
+annotation colors, resolution, deletion, and undo/redo. Reviews are automatically
+saved beside the source as `<source>.openbitfun-review.json`; include that file
+when moving or sharing the project. **Save PDF** writes an editable
+`<paper>.annotated.pdf` to the workspace. **Export annotated PDF** saves a copy
+on the viewing device. Saved PDFs embed their review state so notes and threads
+can be edited again when reopened in OpenBitFun; other PDF applications see
+standard PDF annotations. Replacing an existing output checks its current
+version and asks before overwriting an externally changed file. If the review
+file changes elsewhere while this window has unsaved notes, saving pauses until
+you choose **Replace with my notes** or **Load the file's notes**; Undo restores
+the notes replaced by loading. Encrypted PDFs can be reviewed, but **Save PDF**
+and **Export annotated PDF** are unavailable for them.
+
+Annotations retain PDF page coordinates across compilation. Check their positions
+when a revision changes the layout; after recompiling, the preview shows a
+reminder until you select **Positions checked**.
+LaTeX source remains the place to change manuscript text and figures.
+
+![LaTeX source, PDF preview, and review notes in a sample writing workspace](../../../docs/images/paper-writing-workbench.png)
+
+The image uses a sample paper in an isolated UI fixture.
+
+Install `latexmk` and the selected pdfLaTeX or XeLaTeX engine on the machine that
+owns the workspace. For SSH, Docker, and WSL workspaces, compile in that
+environment. In Peer Device Mode the selected Desktop host must advertise
+LaTeX preview support. Mobile and bot surfaces can continue an existing writing
+session and receive PDF files saved to the workspace by the agent.
+
+Preview compilation uses temporary files and accepts PDFs up to 8 MiB.
+It disables shell escape and skips `latexmk` configuration scripts.
+Enable automatic compilation for projects you trust.
 
 ## Global agent instructions
 
@@ -579,20 +744,27 @@ main Git checkout's target cache. If absent, curl downloads the version-specific
 archive, supporting HTTP and SOCKS proxies; Cargo handles extraction and linking.
 Explicit `SHERPA_ONNX_LIB_DIR` and `SHERPA_ONNX_ARCHIVE_DIR` overrides are preserved.
 
-Development uses separate data by default. Add `--shared-data` to run alongside
-the installed app and share its data:
+Development shares the installed app's existing settings, workspaces and sessions
+by default. Both launchers keep a separate development host channel and retain
+the existing session writer and scheduler leases:
 
 ```sh
-pnpm run desktop:dev -- --shared-data
-pnpm run desktop:preview:debug -- --shared-data
+pnpm run desktop:dev
+pnpm run desktop:preview:debug
 ```
 
-Use `--isolated-data` for separate development data (the default).
+Use `--isolated-data` for separate development data under the current checkout's
+`.openbitfun/desktop-dev/{user,home}` directories. Existing isolated data stays in
+place and remains accessible with this flag; switching modes does not move or
+delete sessions. Explicit storage environment overrides remain authoritative,
+and `--shared-data` is still accepted as an explicit alias for the default.
 
-When another worktree uses the default ports, start a separate dev server:
+To run an independent instance in another worktree, isolate its data and choose
+different ports. Changing ports alone does not separate the development host
+that owns the shared product data:
 
 ```sh
-OPENBITFUN_DEV_PORT=1432 pnpm run desktop:dev
+OPENBITFUN_DEV_PORT=1432 pnpm run desktop:dev -- --isolated-data
 ```
 
 HMR uses port 1431 in this example; `OPENBITFUN_DEV_HMR_PORT` can override it.
@@ -683,6 +855,39 @@ project installation remains unsupported; choose user scope to install on the
 serving host. Mobile/bot controls, CLI peers and Detached Dispatch do not gain a
 marketplace configuration or installation entry point.
 
+## Files sent through WeChat
+
+Send an ordinary file or a native video in the paired WeChat chat to make it available to the
+selected Agent session. OpenBitFun downloads and decrypts the file, saves it in
+a unique `.openbitfun-inbound-<id>` directory inside that session's workspace,
+and supplies its path to the Agent. Existing files are not overwritten. File
+contents stay out of the message text; the Agent can read the saved file using
+its tools. Files remain available for later turns and can be removed manually
+when no longer needed. On POSIX filesystems, directories use `0700` and files
+use `0600` permissions.
+
+A message accepts up to five files totaling 30 MiB. Missing download information,
+failed downloads, and unavailable workspaces produce an explicit error instead
+of submitting an empty message. Complete pending menu selections or approvals
+before sending a file.
+
+SSH workspaces use the session's remote filesystem and never fall back to the
+host's local filesystem. Cross-device bot sessions negotiate `session_attachments_v1`,
+transfer the bytes through encrypted device RPC, and use the path returned by the
+execution host. Upgrade an older target host when prompted; file input is never
+silently omitted. Accepted writes finish on the target even if the controller
+disconnects. Retries with the same attachment identity reuse identical saved bytes
+and reject changed or incomplete content. This input path does not submit
+attachments to Detached Dispatch jobs.
+
+Messages from one WeChat peer finish attachment preparation and turn admission in
+receive order. Model replies run independently, so approvals and follow-up input
+remain available. Failed image downloads also reject the message with a visible
+error instead of silently submitting empty or partial media input. Native videos
+are delivered as unchanged `.mp4` files through the same local/remote path;
+video analysis depends on the Agent's available tools. Voice messages without
+transcripts currently return an unsupported notice.
+
 ## WeChat session result notifications
 
 While the WeChat bot is running, completed turns in its currently selected local
@@ -713,6 +918,63 @@ account device, the existing reply includes an explicit notice that proactive
 scheduled-job and desktop-result notifications are unavailable there. Ordinary
 WeChat-initiated requests keep their existing cross-device reply path. This feature
 does not add cross-host Peer Device or Detached Dispatch result delivery.
+
+## Image input limits
+
+For a vision model that accepts only a limited number of images, set **Images
+per request** in its model settings (for example, `3`). Leave it empty to
+keep the existing image-history behavior. The saved model field is
+`max_images_per_request`; it limits input images, including user attachments,
+retained history, and tool results, rather than generated images.
+
+User submissions above the configured limit are rejected before entering the
+conversation. Pools and channel routes use the smallest configured limit among
+their enabled vision models when admitting new attachments, so fallback models
+can accept the same batch. Each model request keeps the newest image-bearing
+messages within that limit and includes an omission notice for pixels left out. The Agent can
+read omitted files again in smaller batches; the original conversation is retained.
+Plain text continuation also applies the limit, including to old tool-image history.
+Each selected model or fallback channel uses its own limit at the executing host;
+older hosts must be upgraded to enforce this optional setting.
+
+## Classifier Router services
+
+On a development build with Smart mode enabled, a classifier service can use
+the existing OpenAI Chat Completions configuration. Add its API service and
+model in Settings > Models, then select it in the Smart mode configuration.
+For the local classifier service, use:
+
+| Setting | Value |
+|---|---|
+| Request format | OpenAI Chat Completions |
+| Base URL | `http://127.0.0.1:8767/v1` |
+| Model | `router-qwen35-0.8b` |
+| API key | `local-router` placeholder when the model editor requires a value |
+| Context window | `32768` |
+| Router compatibility | Classifier Router |
+| Request timeout | Start with the service's documented allowance, such as 120 seconds for cold or long inputs |
+
+Use **Save and check connections** in the Smart mode configuration. Once the
+model is selected as the Router service, its model-card and editor checks also
+use the same classifier protocol with the configuration being tested. An
+unselected ordinary model still receives chat/tool checks. The existing primary and
+economy models remain independently configured. Router classification and
+automatic history preparation do not change subagent model selection.
+
+The Classifier Router profile sends exactly two full system/user messages,
+uses `router.probabilities.simple_type` for the existing economy threshold,
+and consumes complete `usage.prompt_tokens` for input-budget calibration.
+It serializes classifier calls across sessions within one execution host and
+connects directly to loopback endpoints. Other processes using the same
+single-concurrency service can still receive a busy response. Every request
+keeps the full prepared input; prefix caching stays on the service.
+
+The default compatibility profile preserves the existing token-logprob Router
+wire format. An older execution host that does not advertise Classifier Router
+support cannot configure this profile through the GUI. Unsupported future
+profiles remain readable and fail explicitly rather than using another protocol.
+Loopback addresses refer to the machine running the Agent, including a Peer
+host; an SSH workspace alone does not move the Router off the execution host.
 
 ## Model pools
 
@@ -819,6 +1081,21 @@ before the first selected-text question. Peer hosts must advertise
 `btw_model_pool_selection_v1` for these typed initial choices; older hosts retain
 the inherited path without silently replacing a pool with its current member.
 
+Settings → AI → Session & Memory → Side questions controls the default for new `/btw`
+sessions (`ai.btw.model_selection`). The default is `{ "kind": "inherit" }`, which
+retains the parent's model, reasoning and pool binding. A fixed model uses
+`{ "kind": "model", "model_ref": "<configured model id>" }`; a pool uses
+`{ "kind": "pool", "pool_id": "<pool id>" }`. An explicit choice inside a side
+question takes precedence and affects only that conversation. Changing the global
+BTW default does not change existing conversations. A different model starts with
+its own default reasoning, while inherited sessions retain the parent's reasoning.
+Unavailable saved choices remain stored and block new side questions until an
+explicit choice repairs or overrides them. Peers expose this setting only when the
+execution host advertises `btw_model_defaults_v1`; settings and model IDs belong to
+that host. SSH/Docker workspace side questions keep their parent's execution root.
+The host returns the committed model target with admission so the selector shows
+the actual choice without depending on a second request.
+
 Peer Device Mode routes pool operations to capable Desktop/CLI hosts. Standalone
 browser clients, detached dispatch, and ACP/external-agent model selection
 do not expose pool selection in this version. Mobile/IM clients can continue a
@@ -830,3 +1107,73 @@ model slots and externally approved immutable model bindings keep their rules.
 Validation uses local unit tests, mock HTTP streams, transport capability tests,
 and host compilation. These do not establish live SSH/Docker, relay/mobile/IM,
 Peer Device or detached-dispatch behavior. No interactive UI validation was run.
+
+### Workspace icons
+
+Open **Project resources** and click the large project icon in the header to edit it.
+Choose a built-in Lucide icon for code, learning, design, documents, research, websites,
+mobile apps, games, data, business or tools. The **Life & hobbies** group includes travel, food,
+fitness, music, reading, home, finance, photography, pets, nature, shopping and movies.
+Apply a preset or custom HEX color to any built-in icon.
+The default shape remains a folder for local projects and a server for remote projects.
+Alternatively, upload a PNG/JPEG/WebP (up to 5 MB and
+20 megapixels). The square editor centers light/dark previews below a fixed mode switch. Click
+either preview to open the built-in icon picker; choosing a glyph closes the picker. Custom colors
+also open separately, keeping the editor size stable. Image mode supports centered square
+cropping and zoom independently for each theme. Click the light or dark preview to upload
+its image; the emphasized **Choose image** button always sets the default image, preserving
+any separately selected dark variant. An existing single
+image works in both themes until a separate dark image is set. Uploading a dark image first
+also supplies the light/legacy fallback, which can then be replaced independently.
+To return to the original icon, select **Built-in icons**, choose the
+**Default** glyph and color swatch, and save. Closing the editor cancels its draft.
+
+Icons belong to the workspace catalog on the selected OpenBitFun host. Desktop and CLI
+Peer Hosts support reading/editing them; mobile Remote Control displays them read-only.
+Older peers and the retired standalone Web Server explicitly do not offer editing. SSH/Docker
+projects store this presentation metadata on their catalog host, so an offline execution
+filesystem does not need to be opened. Worktrees inherit their main project's icon. Separate
+hosts opening the same Git repository do not automatically synchronize their catalogs.
+
+Glyph choices are advertised by `supportedGlyphs` in the icon snapshot. Hosts without
+that offer retain color/image editing; glyph writes re-check the offer before submitting.
+Legacy color-only edits preserve the stored glyph. Unknown future glyphs retain their
+saved identity and display the default artwork with an availability hint. Separate theme
+uploads similarly require the `supportsThemedImages` snapshot capability. Older controllers
+keep working with the base image, and their image edits preserve the stored dark variant.
+When one image asset is unavailable, current controllers use the available variant with
+a load warning and keep both saved references intact.
+
+Uploaded images are normalized and stored under the host's user data `workspace-icons/`
+directory; moving/deleting the source image does not change the saved icon. Include that
+directory together with `workspace_data.json` in a full backup. A workspace metadata-only
+export does not embed image bytes; missing assets display the default icon with a load warning
+and preserve the saved reference. Unreferenced assets are retained; resetting an icon does
+not delete another record's shared image. Unknown icon versions remain intact.
+
+## Control Desktop from a local application
+
+In **Settings → Browser & desktop control → External control**, enable local HTTP access. Choose a listening port (default 38371), name the integration, select its local project workspaces and create a token. Copy the token while it is displayed. Enter a browser origin only for a web page connecting directly. For a task board with its own backend, keep the token in that backend. Each integration can access only the sessions it creates. Revoke its token in the same settings section.
+
+Send requests to the API address shown in Settings with an `Authorization: Bearer <token>` header. The listener binds to IPv4 loopback. The workspace ID comes from the catalog on this desktop. The following example uses a token supplied through the environment.
+
+```sh
+base=http://127.0.0.1:38371/v1
+curl -sS -H "Authorization: Bearer $OBF_TOKEN" "$base/workspaces"
+
+curl -sS -H "Authorization: Bearer $OBF_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"workspaceId":"WORKSPACE_ID","title":"Review issue 17","prompt":"Summarize the affected code","idempotencyKey":"issue-17-attempt-1"}' \
+  "$base/turns"
+```
+
+| Request | Behavior |
+| --- | --- |
+| `GET /v1/capabilities` | Read the API version, execution host and supported operations. |
+| `GET /v1/workspaces` | List eligible local projects granted to this token. |
+| `POST /v1/turns` | Create a regular desktop session and start its first turn. Returns HTTP 202 with `sessionId`, `turnId`, `workspaceId` and admission state. To continue a session, send its `sessionId` and a fresh idempotency key, omitting the title. |
+| `GET /v1/turns/{turnId}` | Read current status, waiting reason through `awaiting_approval` or `awaiting_input`, and the terminal reply or error when available. |
+| `GET /v1/turns/{turnId}/events` | Subscribe to SSE `snapshot` events with the same bearer header. Use streaming fetch in a browser. Reconnect to receive the current snapshot. |
+| `POST /v1/turns/{turnId}/cancel` | Request cancellation of this turn. Read status to observe settlement. |
+| `POST /v1/turns/{turnId}/open` | Bring the desktop window forward and request navigation to the owning session. |
+
+Repeat a submission with the same key and payload after a lost response. Reusing the key for different content returns HTTP 409. A busy session also returns 409. A browser disconnect leaves an accepted turn running in Desktop. If Desktop exits during handoff, `outcome_unknown` preserves the original IDs for inspection. Desktop does not replay the prompt automatically. Busy work retains Desktop's normal tool and question handling. Remote workspaces, peer hosts and detached workers are outside this listener's execution scope.

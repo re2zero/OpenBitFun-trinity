@@ -18,6 +18,7 @@ Use these tables to select tools for the user's tasks, then put their exact name
 | `Write` | Create or overwrite a file. |
 | `Edit` | Make targeted changes to existing file contents. |
 | `Delete` | Delete a file or directory. |
+| `GenOfficeFile` | Create and incrementally edit Word (.docx), Excel (.xlsx), and PowerPoint (.pptx) files. |
 
 ## Command execution
 
@@ -32,6 +33,7 @@ Use these tables to select tools for the user's tasks, then put their exact name
 | Tool name | Purpose |
 | --- | --- |
 | `AgentSpawn` | Launch an agent to work independently in the background. |
+| `AgentFork` | Launch a background agent with a copy of the current conversation context. |
 | `AgentSendInput` | Send an instruction to an existing agent. |
 | `AgentWait` | Wait for selected background agent results. |
 | `AgentList` | List direct child agents and their status. |
@@ -61,16 +63,11 @@ Use these tables to select tools for the user's tasks, then put their exact name
 | `analyze_image` | Analyze an image file with the configured vision model. |
 | `view_image` | Attach an image file for the current model to inspect visually. |
 
-## Interaction and canvas
+## Interaction and generated UI
 
 | Tool name | Purpose |
 | --- | --- |
 | `AskUserQuestion` | Ask the user focused follow-up questions during execution. |
-| `GenerativeUI` | Render HTML or SVG visualizations and lightweight interactive widgets in chat. |
-| `CreateCanvas` | Create a Canvas artifact scoped to the session. |
-| `ReadCanvas` | Read Canvas metadata, diagnostics, and source. |
-| `PatchCanvas` | Apply targeted patches to an existing Canvas artifact. |
-| `UpdateCanvas` | Update an existing Canvas artifact. |
 
 ## Computer use and automation
 
@@ -86,7 +83,6 @@ Use these tables to select tools for the user's tasks, then put their exact name
 | --- | --- |
 | `OpenBitFunControl` | Discover and control OpenBitFun features and settings. |
 | `FrontendWorkbench` | Draft and hot-apply the packaged OpenBitFun frontend with rollback protection. |
-| `PublishAppearance` | Submit an Appearance package to the Skin market for review. |
 
 ## MiniApp development and publishing
 
@@ -115,6 +111,5 @@ Use these tables to select tools for the user's tasks, then put their exact name
 | `SessionMessage` | Send a message to another agent session and receive its result asynchronously. |
 | `SessionHistory` | Export an agent session transcript and index for targeted history reads. |
 | `PortForward` | Forward a port from an SSH host to the user's machine. |
-| `PagePublish` | Upload, save a version of, and deploy an OpenBitFun Page. |
-| `PageDeploy` | Deploy a saved OpenBitFun Page version to production. |
+| `PageManage` | List, publish, update, delete, manage visibility, and deploy saved OpenBitFun Page versions. |
 | `GetTime` | Return the current time, weekday, and Unix timestamp. |

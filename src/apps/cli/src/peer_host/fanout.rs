@@ -391,11 +391,12 @@ async fn handle_agentic_event(
     {
         let (tool_name, params) = effective_tool_invocation(&identity.tool_name, params);
         debug_assert_eq!(identity.effective_name(), tool_name);
-        if matches!(tool_name, "Task" | "AgentSpawn")
-            && params
-                .get("run_in_background")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
+        if matches!(tool_name, "AgentSpawn" | "AgentFork")
+            || (tool_name == "Task"
+                && params
+                    .get("run_in_background")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true))
         {
             state.turns.record_background_task_call(
                 &PeerTurnKey::new(session_id, turn_id),
@@ -426,17 +427,27 @@ async fn handle_agentic_event(
         let terminal_task_call = match tool_event {
             ToolEventData::Completed {
                 identity, result, ..
-            } if matches!(identity.effective_name(), "Task" | "AgentSpawn") => Some((
-                identity.tool_id.as_str(),
-                result
-                    .get("background_task_id")
-                    .and_then(serde_json::Value::as_str),
-                result
-                    .get("cancelled_background_tasks")
-                    .and_then(serde_json::Value::as_u64),
-            )),
+            } if matches!(
+                identity.effective_name(),
+                "Task" | "AgentSpawn" | "AgentFork"
+            ) =>
+            {
+                Some((
+                    identity.tool_id.as_str(),
+                    result
+                        .get("bg_task_id")
+                        .or_else(|| result.get("background_task_id"))
+                        .and_then(serde_json::Value::as_str),
+                    result
+                        .get("cancelled_background_tasks")
+                        .and_then(serde_json::Value::as_u64),
+                ))
+            }
             ToolEventData::Failed { identity, .. } | ToolEventData::Cancelled { identity, .. }
-                if matches!(identity.effective_name(), "Task" | "AgentSpawn") =>
+                if matches!(
+                    identity.effective_name(),
+                    "Task" | "AgentSpawn" | "AgentFork"
+                ) =>
             {
                 Some((identity.tool_id.as_str(), None, None))
             }
@@ -833,8 +844,9 @@ async fn fanout_peer_device_event_current(queued: QueuedPeerDeviceEvent) {
         let Some(_delivery_lease) = controller_delivery_lease(target).await else {
             continue;
         };
-        let (encrypted_data, nonce) = match session
-            .encrypt_for_peer(&routing_lease.relay_url, target, &envelope)
+        let before_send = session.peer_message_guard();
+        let (encrypted_data, nonce, uses_zstd) = match session
+            .encrypt_for_peer_with_encoding(&routing_lease.relay_url, target, &envelope)
             .await
         {
             Ok(encrypted) => encrypted,
@@ -845,7 +857,9 @@ async fn fanout_peer_device_event_current(queued: QueuedPeerDeviceEvent) {
         };
         let correlation_id = uuid::Uuid::new_v4().to_string();
         if let Err(error) = relay_client
-            .send_device_message(target, &correlation_id, &encrypted_data, &nonce)
+            .send_device_message_guarded(target, &correlation_id, &encrypted_data, &nonce, || {
+                before_send(uses_zstd)
+            })
             .await
         {
             tracing::debug!("Peer event fanout to {target} failed: {error}");

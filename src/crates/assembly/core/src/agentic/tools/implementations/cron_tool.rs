@@ -1,7 +1,8 @@
 use super::util::normalize_path;
 use crate::agentic::coordination::get_global_coordinator;
 use crate::agentic::tools::framework::{
-    Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext, ValidationResult,
+    PermissionIntent, Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext,
+    ValidationResult,
 };
 use crate::agentic::tools::workspace_paths::posix_style_path_is_absolute;
 use crate::agentic::workspace::WorkspaceBinding;
@@ -859,6 +860,31 @@ Patch schema for "update":
         matches!(action, "get_time" | "list")
     }
 
+    fn permission_intents(
+        &self,
+        input: &Value,
+        context: &ToolUseContext,
+    ) -> OpenBitFunResult<Vec<PermissionIntent>> {
+        let resource = input
+            .get("job_id")
+            .and_then(Value::as_str)
+            .map(|id| format!("job:{id}"))
+            .unwrap_or_else(|| {
+                format!(
+                    "session:{}",
+                    input
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .or(context.session_id.as_deref())
+                        .unwrap_or("current")
+                )
+            });
+        Ok(vec![PermissionIntent::new(
+            "schedule.manage",
+            vec![resource],
+        )])
+    }
+
     async fn validate_input(
         &self,
         input: &Value,
@@ -1171,7 +1197,7 @@ Patch schema for "update":
             }
             CronAction::List => {
                 let cron_service = get_global_cron_service().ok_or_else(|| {
-                    OpenBitFunError::tool("cron service not initialized".to_string())
+                    OpenBitFunError::tool("Scheduled jobs are unavailable in this execution host. Use a host with scheduled-job support and keep it running until the job is due.".to_string())
                 })?;
                 let session_id =
                     self.resolve_effective_session_id(params.session_id.as_deref(), context)?;
@@ -1241,7 +1267,7 @@ Patch schema for "update":
             }
             CronAction::Add => {
                 let cron_service = get_global_cron_service().ok_or_else(|| {
-                    OpenBitFunError::tool("cron service not initialized".to_string())
+                    OpenBitFunError::tool("Scheduled jobs are unavailable in this execution host. Use a host with scheduled-job support and keep it running until the job is due.".to_string())
                 })?;
                 let session_id =
                     self.resolve_effective_session_id(params.session_id.as_deref(), context)?;
@@ -1286,7 +1312,7 @@ Patch schema for "update":
             }
             CronAction::Update => {
                 let cron_service = get_global_cron_service().ok_or_else(|| {
-                    OpenBitFunError::tool("cron service not initialized".to_string())
+                    OpenBitFunError::tool("Scheduled jobs are unavailable in this execution host. Use a host with scheduled-job support and keep it running until the job is due.".to_string())
                 })?;
                 let job_id = params.job_id.ok_or_else(|| {
                     OpenBitFunError::tool("job_id is required for update".to_string())
@@ -1338,7 +1364,7 @@ Patch schema for "update":
             }
             CronAction::Remove => {
                 let cron_service = get_global_cron_service().ok_or_else(|| {
-                    OpenBitFunError::tool("cron service not initialized".to_string())
+                    OpenBitFunError::tool("Scheduled jobs are unavailable in this execution host. Use a host with scheduled-job support and keep it running until the job is due.".to_string())
                 })?;
                 let job_id = params.job_id.ok_or_else(|| {
                     OpenBitFunError::tool("job_id is required for remove".to_string())
@@ -1365,7 +1391,7 @@ Patch schema for "update":
             }
             CronAction::Run => {
                 let cron_service = get_global_cron_service().ok_or_else(|| {
-                    OpenBitFunError::tool("cron service not initialized".to_string())
+                    OpenBitFunError::tool("Scheduled jobs are unavailable in this execution host. Use a host with scheduled-job support and keep it running until the job is due.".to_string())
                 })?;
                 let job_id = params.job_id.ok_or_else(|| {
                     OpenBitFunError::tool("job_id is required for run".to_string())
@@ -1412,6 +1438,7 @@ mod tests {
             dialog_turn_id: None,
             workspace: None,
             loaded_deferred_tool_specs: Vec::new(),
+            model_client: None,
             primary_model_facts: tool_runtime::context::PrimaryModelFacts::default(),
             custom_data: HashMap::new(),
             computer_use_host: None,
@@ -1440,6 +1467,7 @@ mod tests {
                 session_identity,
             )),
             loaded_deferred_tool_specs: Vec::new(),
+            model_client: None,
             primary_model_facts: tool_runtime::context::PrimaryModelFacts::default(),
             custom_data: HashMap::new(),
             computer_use_host: None,

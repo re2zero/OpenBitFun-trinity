@@ -59,6 +59,7 @@ export { Avatar, AvatarGroup, type AvatarGroupProps, type AvatarProps, type Avat
 export { Button, type ButtonProps } from "./components/Button";
 export { Capsule, type CapsuleProps } from "./components/Capsule";
 export { Checkbox, type CheckboxProps, type CheckboxSize } from "./components/Checkbox";
+export { ColorPicker, type ColorPickerProps, type ColorPickerLabels } from "./components/ColorPicker";
 export {
   Card,
   CardBody,
@@ -102,6 +103,8 @@ export {
 } from "./components/MultiSelect";
 export {
   ConfirmDialog,
+  captureConfirmationAnchor,
+  type ConfirmationAnchor,
   type ConfirmDialogAction,
   type ConfirmDialogCloseReason,
   type ConfirmDialogProps,
@@ -166,6 +169,9 @@ export {
   type MenuPopoverParts,
   type MenuEntry,
   MenuItem,
+  MenuConfirmItem,
+  type MenuConfirmItemProps,
+  type MenuConfirmation,
   MenuList,
   MenuSection,
   MenuSeparator,
@@ -186,6 +192,7 @@ export {
   DialogFooter,
   DialogHeader,
   DialogHeaderActions,
+  DialogHeaderLeading,
   DialogHeading,
   DialogTitle,
   Sheet,
@@ -195,8 +202,10 @@ export {
   type DialogFooterAppearance,
   type DialogFooterProps,
   type DialogHeaderProps,
+  type DialogPreset,
   type DialogProps,
   type DialogSize,
+  type DialogTitleProps,
   type SheetPlacement,
   type SheetProps,
   type SheetSize,

@@ -3,8 +3,11 @@
  *
  * Tab rules:
  *   - Every explicitly opened scene stays in openTabs until the user closes it.
- *     Session tabs reference one session per workspace; the shell-owned
- *     sessionSceneLifecycle retires their tabs when that resource disappears.
+ *     Each session tab references one session of one device; several
+ *     sessions of a workspace, and sessions of other devices, keep their own
+ *     tabs. The shell-owned sessionSceneLifecycle retires a tab when its
+ *     session disappears from the rendered device; tabs of other devices stay
+ *     until the user closes them, and activating one renders its device.
  *   - Pinned tabs stay ahead of regular tabs; closeability is an independent
  *     scene-definition capability.
  *   - The app starts with no tabs. SceneViewport owns the tabless welcome
@@ -30,17 +33,19 @@ import {
   selectedSessionTab,
   selectCanvasInPane,
   selectSceneInPane,
+  standaloneSettingsPane,
   tabPane,
   vacantSelection,
   workbenchPanes,
   type ScenePaneState,
   type WorkbenchPane,
 } from '../workbench/scenePaneModel';
-import { sessionPaneLayoutStore } from '../scenes/session/sessionPaneLayoutStore';
+import { selectWorkbenchPaneHasSession, workbenchPaneLayoutStore } from '../workbench/workbenchPaneLayoutStore';
 import { useContentResourceStore } from '../workbench/contentResourceStore';
 import { requestContentClose } from '../workbench/contentResourceLifecycle';
 import { requestMiniAppClose } from '../scenes/miniapps/miniAppLifecycle';
 import { getActiveSurfaceId, getActiveSurfaceScope } from '@/infrastructure/peer-device/deviceSurface';
+import { getDeviceOpenIntent } from '@/infrastructure/peer-device/deviceOpenIntent';
 import {
   SCENE_TAB_REGISTRY,
   getSceneDef,
@@ -49,6 +54,7 @@ import {
 } from '../scenes/registry';
 import { getSceneNav } from '../scenes/nav-registry';
 import { useNavSceneStore } from './navSceneStore';
+import { useSettingsStore } from '../scenes/settings/settingsStore';
 import {
   getInteractionMotion,
   type InteractionMotion,
@@ -85,6 +91,24 @@ function isClosableScene(id: SceneTabId): boolean {
 
 function buildSceneTab(id: SceneTabId, now: number): SceneTab {
   return { id, lastUsed: now };
+}
+
+function rememberSession(tab: SceneTab, session: SessionSceneTarget): SceneTab {
+  return { ...tab, session, sessionHistory: [session.sessionId] };
+}
+
+/** Session tabs kept open; past this the least recently used idle ones close. */
+const MAX_SESSION_TABS = 12;
+
+/** Close the least recently used session tabs beyond the limit, never `keep` or a shown one. */
+function capSessionTabs(tabs: SceneTab[], keep: SceneTabId, shown: ReadonlySet<SceneTabId>): SceneTab[] {
+  const sessions = tabs.filter(tab => tab.session && !tab.pinned);
+  if (sessions.length <= MAX_SESSION_TABS) return tabs;
+  const closable = sessions.filter(tab => tab.id !== keep && !shown.has(tab.id) && !isHeldSessionTab(tab))
+    .sort((a, b) => a.lastUsed - b.lastUsed)
+    .slice(0, sessions.length - MAX_SESSION_TABS);
+  const closed = new Set(closable.map(tab => tab.id));
+  return tabs.filter(tab => !closed.has(tab.id));
 }
 
 /** Shell adapter: the tab owner never loads history or changes runtime state. */
@@ -147,6 +171,20 @@ interface SceneState extends ScenePaneState {
   goForward:    () => void;
   /** Reset tabs/history when entering or exiting Peer Device Mode. */
   resetForPeerSwitch: (restoreContent?: boolean) => void;
+  /**
+   * Show a session of another device in the primary pane at once, before its
+   * device is rendered. The tab survives the switch and session reconciliation
+   * while the cross-device open that owns it runs (see `DeviceOpenIntent`), so
+   * the session's loading presentation stays on screen the whole time.
+   */
+  holdSessionScene: (target: SessionSceneTarget) => void;
+}
+
+/** The session tab a running cross-device open shows; never reconciled away. */
+function isHeldSessionTab(tab: SceneTab): boolean {
+  const intent = getDeviceOpenIntent();
+  return Boolean(intent?.sessionId && tab.session
+    && tab.session.sessionId === intent.sessionId && tab.session.surfaceId === intent.surfaceId);
 }
 
 function buildDefaultTabs(): SceneTab[] {
@@ -232,6 +270,12 @@ export const useSceneStore = create<SceneState>((set, get) => ({
   },
 
   openScene: (requestedId) => {
+    // Keep scene destinations sent by older clients on the owning settings page.
+    if (requestedId === 'ecosystem-compatibility') {
+      useSettingsStore.getState().openPage('tools.external-import');
+      openSceneTarget('settings');
+      return;
+    }
     if (requestedId === 'file-viewer') {
       useNavSceneStore.getState().openNavScene('file-viewer');
       return;
@@ -272,8 +316,9 @@ export const useSceneStore = create<SceneState>((set, get) => ({
   updateSessionScene: (target) => {
     const id = getSessionSceneTabId(target);
     const state = get();
-    if (!state.openTabs.some(tab => tab.id === id && tab.session?.sessionId !== target.sessionId)) return;
-    set({ openTabs: state.openTabs.map(tab => tab.id === id ? { ...tab, session: target } : tab) });
+    if (!state.openTabs.some(tab => tab.id === id && tab.session !== target
+      && (tab.session?.sessionId !== target.sessionId || tab.session.workspaceKey !== target.workspaceKey))) return;
+    set({ openTabs: state.openTabs.map(tab => tab.id === id ? rememberSession(tab, target) : tab) });
   },
 
   reconcileSessionScenes: (targets) => {
@@ -286,21 +331,39 @@ export const useSceneStore = create<SceneState>((set, get) => ({
         tabs.set(tab.id, tab);
         continue;
       }
+      // Another device's sessions are not in this projection; its tabs stay.
+      if (isHeldSessionTab(tab) || (tab.session && tab.session.surfaceId !== getActiveSurfaceId())) {
+        tabs.set(tab.id, tab);
+        continue;
+      }
       const target = tab.session && targets.get(tab.session.sessionId);
       if (!target) continue;
       const id = getSessionSceneTabId(target);
+      const history = tab.sessionHistory?.filter(sessionId => {
+        const entry = targets.get(sessionId);
+        return entry?.surfaceId === target.surfaceId && entry.workspaceKey === target.workspaceKey;
+      });
+      const reconciled = id === tab.id && target.workspaceKey === tab.session?.workspaceKey
+        && history?.length === tab.sessionHistory?.length
+        ? tab : { ...tab, id, session: target, sessionHistory: history };
       remapped.set(tab.id, id);
       const existing = tabs.get(id);
       if (!existing || tab.id === state.activeTabId
         || (existing.session?.sessionId !== activeSessionId && tab.lastUsed > existing.lastUsed)) {
-        tabs.set(id, id === tab.id && target.workspaceKey === tab.session?.workspaceKey
-          ? tab : { ...tab, id, session: target });
+        tabs.set(id, reconciled);
       }
     }
     const nextTabs = [...tabs.values()];
-    if (nextTabs.length === state.openTabs.length && nextTabs.every((tab, i) => tab === state.openTabs[i])) return;
+    // Another device's session is shown only while its open renders that
+    // device; an open that failed or was superseded leaves the tab unselected.
+    const strandedId = [state.paneSelections.primary, state.paneSelections.secondary].map(selectedScene)
+      .find(id => {
+        const tab = id ? tabs.get(id) : undefined;
+        return Boolean(tab?.session && tab.session.surfaceId !== getActiveSurfaceId() && !isHeldSessionTab(tab));
+      }) ?? null;
+    if (!strandedId && nextTabs.length === state.openTabs.length && nextTabs.every((tab, i) => tab === state.openTabs[i])) return;
     const activeId = state.activeTabId && (remapped.get(state.activeTabId) ?? state.activeTabId);
-    const retainedActiveId = activeId && tabs.has(activeId) ? activeId : null;
+    const retainedActiveId = activeId && tabs.has(activeId) && activeId !== strandedId ? activeId : null;
     const mappedHistory = state.navHistory.map(id => remapped.get(id) ?? id);
     const navHistory = mappedHistory.filter(id => tabs.has(id));
     const retiredPendingTab = state.pendingTabId !== null
@@ -311,7 +374,7 @@ export const useSceneStore = create<SceneState>((set, get) => ({
       const id = selectedScene(state.paneSelections[pane]);
       if (!id) return state.paneSelections[pane];
       const nextId = remapped.get(id) ?? id;
-      return tabs.has(nextId) ? sceneSelection(nextId) : vacantSelection(pane, state.canvasPane);
+      return tabs.has(nextId) && nextId !== strandedId ? sceneSelection(nextId) : vacantSelection(pane, state.canvasPane);
     };
     const panes = reconcilePaneState({ ...state, openTabs: nextTabs,
       paneSelections: { primary: selection('primary'), secondary: selection('secondary') } });
@@ -322,8 +385,10 @@ export const useSceneStore = create<SceneState>((set, get) => ({
         ? mappedHistory.slice(0, state.navCursor + 1).filter(id => tabs.has(id)).length - 1 : -1,
     });
     if (!retainedActiveId && state.activeTabId) {
-      const fallback = paneFallback(nextTabs, state.focusedPane)
-        ?? [...nextTabs].sort((a, b) => b.lastUsed - a.lastUsed)[0]?.id;
+      // Never fall back onto another device's tab: that would render the device.
+      const local = nextTabs.filter(tab => !tab.session || tab.session.surfaceId === getActiveSurfaceId());
+      const fallback = paneFallback(local, state.focusedPane)
+        ?? [...local].sort((a, b) => b.lastUsed - a.lastUsed)[0]?.id;
       if (fallback) get().activateScene(fallback);
     }
   },
@@ -354,13 +419,34 @@ export const useSceneStore = create<SceneState>((set, get) => ({
       const contentId = openTabs.find(tab => tab.id === id)?.contentId;
       return navigateWorkbench(current => {
         if (!current.openTabs.some(tab => tab.id === id)) return null;
-        let panes = reconcilePaneState({ ...current, openTabs: current.openTabs.filter(tab => tab.id !== id) });
-        if (panes.paneSelections[panes.focusedPane].kind === 'empty'
+        const closingActiveSession = isSessionSceneId(id) && id === current.activeTabId;
+        // A background session close must not steal the currently viewed scene.
+        // Only the active session can leave the shell idle, and only when no
+        // session remains on the rendered surface.
+        const hasRemainingSurfaceSession = current.openTabs.some(tab => tab.id !== id
+          && tab.session?.surfaceId === getActiveSurfaceId());
+        const enterIdleState = closingActiveSession && !hasRemainingSurfaceSession;
+        const remainingTabs = current.openTabs.filter(tab => tab.id !== id);
+        const nextState = enterIdleState
+          ? {
+              ...current,
+              openTabs: remainingTabs,
+              paneSelections: {
+                ...current.paneSelections,
+                [current.focusedPane]: vacantSelection(current.focusedPane, current.canvasPane),
+              },
+            }
+          : { ...current, openTabs: remainingTabs };
+        let panes = reconcilePaneState(nextState);
+        if (!enterIdleState && panes.paneSelections[panes.focusedPane].kind === 'empty'
           && selectedScene(panes.paneSelections[otherPane(panes.focusedPane)])) {
           panes = { ...panes, focusedPane: otherPane(panes.focusedPane) };
         }
+        const history = enterIdleState
+          ? { navHistory: [], navCursor: -1 }
+          : removeFromHistory(current.navHistory, current.navCursor, id, focusedScene(panes));
         return { panes, reveal: id === current.activeTabId ? [panes.focusedPane] : [],
-          history: removeFromHistory(current.navHistory, current.navCursor, id, focusedScene(panes)) };
+          history };
       }, { guardSettings: false, onCommitted: () => {
         if (contentId) useContentResourceStore.getState().remove(contentId);
       } }).then(activated => {
@@ -406,6 +492,26 @@ export const useSceneStore = create<SceneState>((set, get) => ({
   goBack: () => navigateHistory(-1),
   goForward: () => navigateHistory(1),
 
+  holdSessionScene: (target) => {
+    navigationRequest++;
+    const state = get();
+    const id = getSessionSceneTabId(target);
+    const previous = state.openTabs.find(tab => tab.id === id);
+    const tab: SceneTab = {
+      ...previous, id, pane: 'primary', session: target, lastUsed: Date.now(), sessionHistory: [target.sessionId],
+    };
+    // An open tab keeps its place; a new one goes after the shown session tab.
+    const openTabs = previous
+      ? state.openTabs.map(candidate => candidate.id === id ? tab : candidate)
+      : insertAfterShown(state, tab);
+    const panes = reconcilePaneState({ ...state, openTabs, focusedPane: 'primary',
+      paneSelections: { ...state.paneSelections, primary: sceneSelection(id) } });
+    set({ ...projectPaneState(panes), pendingTabId: null,
+      ...pushHistory(state.navHistory, state.navCursor, id),
+      navigationMotion: 'instant', navigationSequence: state.navigationSequence + 1,
+    });
+  },
+
   resetForPeerSwitch: (restoreContent = false) => {
     navigationRequest++;
     abandonSettingsDraftsForContextSwitch();
@@ -416,8 +522,25 @@ export const useSceneStore = create<SceneState>((set, get) => ({
       ? useContentResourceStore.getState().resources[contentTabs[0].contentId]?.scope.surfaceId : undefined;
     if (origin) contentSurfaceTabs.set(origin, { ...projectPaneState(state), openTabs: contentTabs });
     const saved = restoreContent ? contentSurfaceTabs.get(getActiveSurfaceId()) : undefined;
-    const tabs = saved?.openTabs.filter(tab => tab.contentId && useContentResourceStore.getState().resources[tab.contentId]) ?? buildDefaultTabs();
-    const panes = saved ? reconcilePaneState({ ...saved, openTabs: tabs }) : createPaneState(tabs, tabs[0]?.id ?? null);
+    const restored = saved?.openTabs.filter(tab => tab.contentId && useContentResourceStore.getState().resources[tab.contentId])
+      ?? buildDefaultTabs();
+    // Session tabs of every device survive the switch; a cross-device open
+    // keeps its session in front.
+    const held = state.openTabs.find(isHeldSessionTab);
+    const sessionTabs = state.openTabs.filter(tab => tab.session);
+    const tabs = [...sessionTabs, ...restored.filter(tab => !tab.session && !sessionTabs.some(kept => kept.id === tab.id))];
+    // A kept session tab is shown again only through its own activation.
+    const base = saved ?? state;
+    const unselected = (pane: WorkbenchPane) => {
+      const id = selectedScene(base.paneSelections[pane]);
+      return id && tabs.some(tab => tab.id === id && tab.session) ? vacantSelection(pane, base.canvasPane) : base.paneSelections[pane];
+    };
+    const paneSelections = { primary: unselected('primary'), secondary: unselected('secondary') };
+    const panes = held
+      ? reconcilePaneState({ ...base, openTabs: tabs, focusedPane: 'primary',
+        paneSelections: { ...paneSelections, primary: sceneSelection(held.id) } })
+      : saved ? reconcilePaneState({ ...saved, openTabs: tabs, paneSelections })
+        : createPaneState(tabs, tabs.find(tab => !tab.session)?.id ?? null);
     const activeTabId = focusedScene(panes);
     set({ ...projectPaneState(panes), pendingTabId: null,
       navHistory: activeTabId ? [activeTabId] : [], navCursor: activeTabId ? 0 : -1,
@@ -425,6 +548,12 @@ export const useSceneStore = create<SceneState>((set, get) => ({
     });
   },
 }));
+
+/** Tests only: drop every tab, including the session tabs a switch keeps. */
+export function resetSceneStoreForTest(): void {
+  useSceneStore.setState({ openTabs: [], paneSelections: { primary: { kind: 'empty' }, secondary: { kind: 'canvas' } } });
+  useSceneStore.getState().resetForPeerSwitch();
+}
 
 export function registerSessionSceneNavigation(adapter: SessionSceneNavigation): () => void {
   sessionNavigation = adapter;
@@ -496,7 +625,10 @@ function navigateWorkbench(build: (state: SceneState) => WorkbenchNavigationPlan
       && useSceneStore.getState().paneSelections === previous.paneSelections;
     const commit = () => {
       if (!unchanged()) return false;
-      sessionPaneLayoutStore.getState().revealPanes(plan.reveal ?? [plan.panes.focusedPane]);
+      const paneLayout = workbenchPaneLayoutStore.getState();
+      if (standaloneSettingsPane(plan.panes.paneSelections, selectWorkbenchPaneHasSession(paneLayout)) === null) {
+        paneLayout.revealPanes(plan.reveal ?? [plan.panes.focusedPane]);
+      }
       useSceneStore.setState({ ...projectPaneState(plan.panes), ...plan.history, pendingTabId: null,
         navigationMotion: plan.motion ?? getInteractionMotion(), navigationSequence: previous.navigationSequence + 1 });
       options.onCommitted?.();
@@ -528,8 +660,11 @@ function openSceneTarget(id: SceneTabId, session?: SessionSceneTarget, options?:
     const presentation = selectedSessionTab(state);
     const created = { ...buildSceneTab(id, Date.now()),
       ...(session && presentation ? { pane: tabPane(presentation) } : {}) };
-    const tab = { ...(existing ?? created), ...(session ? { session } : {}), lastUsed: Date.now() };
-    const tabs = existing ? state.openTabs.map(candidate => candidate.id === id ? tab : candidate) : [...state.openTabs, tab];
+    const source = existing ?? created;
+    const tab = { ...(session ? rememberSession(source, session) : source), lastUsed: Date.now() };
+    const shown = new Set(workbenchPanes.map(pane => selectedScene(state.paneSelections[pane])).filter((value): value is SceneTabId => Boolean(value)));
+    const tabs = existing ? state.openTabs.map(candidate => candidate.id === id ? tab : candidate)
+      : session ? capSessionTabs(insertAfterShown(state, tab), id, shown) : [...state.openTabs, tab];
     let panes = selectSceneInPane({ ...state, openTabs: orderPinnedTabsFirst(tabs) }, id);
     if (options?.revealCanvas) panes = selectCanvasInPane(panes, false);
     if (options?.focus === false) panes = { ...panes, focusedPane: state.focusedPane };
@@ -540,6 +675,14 @@ function openSceneTarget(id: SceneTabId, session?: SessionSceneTarget, options?:
     if (navSceneId && options?.focus !== false) useNavSceneStore.getState().openNavScene(navSceneId);
     options?.onActivated?.();
   } });
+}
+
+/** A new session tab opens next to the session tab its pane shows, else last. */
+function insertAfterShown(state: ScenePaneState, tab: SceneTab): SceneTab[] {
+  const shownId = selectedScene(state.paneSelections[tab.pane ?? state.focusedPane]);
+  const index = shownId ? state.openTabs.findIndex(candidate => candidate.id === shownId && candidate.session) : -1;
+  if (index < 0) return [...state.openTabs, tab];
+  return [...state.openTabs.slice(0, index + 1), tab, ...state.openTabs.slice(index + 1)];
 }
 
 function navigateHistory(direction: -1 | 1): void {

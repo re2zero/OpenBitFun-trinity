@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { setIncludeSensitiveDiagnostics } from '@/shared/utils/logger';
+import { LogLevel, logger, setIncludeSensitiveDiagnostics } from '@/shared/utils/logger';
 import {
   DEFAULT_EVENT_MAX_LATENCY_MS,
   EventBatcher,
@@ -239,5 +239,50 @@ describe('EventBatcher dual latency', () => {
     expect(onFlush).toHaveBeenCalledTimes(1);
     expect(onFlush.mock.calls[0][0]).toHaveLength(2);
     batcher.destroy();
+  });
+
+  it('keeps raw event counts in slow-flush warnings when trace is disabled', () => {
+    const previousLevel = logger.getLevel();
+    logger.setLevel(LogLevel.WARN);
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const now = vi.spyOn(performance, 'now').mockReturnValue(0);
+    const batcher = new EventBatcher({
+      onFlush: () => now.mockReturnValue(11),
+    });
+
+    batcher.add('tool', { value: 1 }, 'replace');
+    batcher.add('tool', { value: 2 }, 'replace');
+    batcher.flushNow();
+
+    expect(warn).toHaveBeenCalledWith('Event batch processing took longer than expected', 'EventBatcher', {
+      rawEventCount: 2,
+      mergedEventCount: 1,
+      durationMs: 11,
+    });
+
+    batcher.destroy();
+    now.mockRestore();
+    warn.mockRestore();
+    logger.setLevel(previousLevel);
+  });
+});
+
+describe('EventBatcher.clearSession', () => {
+  it('drops only the stopped session and still flushes the others', () => {
+    vi.useFakeTimers();
+    try {
+      const flushed: Array<{ key: string; payload: any }> = [];
+      const batcher = new EventBatcher({ onFlush: events => flushed.push(...events) });
+      batcher.add('text:stopped', { sessionId: 'stopped', text: 'stale' });
+      batcher.add('text:other', { sessionId: 'other', text: 'final words' });
+
+      batcher.clearSession('stopped');
+      expect(batcher.getBufferSize()).toBe(1);
+      batcher.flushNow();
+
+      expect(flushed.map(event => event.payload.sessionId)).toEqual(['other']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

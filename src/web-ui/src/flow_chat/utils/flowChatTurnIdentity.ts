@@ -17,6 +17,21 @@ type TurnIdentitySession = Pick<
   'sessionId' | 'dialogTurns' | 'isPartial' | 'totalTurnCount' | 'turnCatalog'
 >;
 
+/**
+ * Catalog revisions minted by this client for catalogs it derived itself
+ * (relay replicas, optimistic truncation). The host never issues them, so they
+ * must not be sent back as optimistic-concurrency tokens.
+ */
+const LOCAL_TURN_CATALOG_REVISION_PREFIX = 'local:';
+
+export function localTurnCatalogRevision(source: string): string {
+  return `${LOCAL_TURN_CATALOG_REVISION_PREFIX}${source}`;
+}
+
+export function isHostIssuedTurnCatalogRevision(revision: string): boolean {
+  return !revision.startsWith(LOCAL_TURN_CATALOG_REVISION_PREFIX);
+}
+
 export function asLocalTurnIndex(value: number): LocalTurnIndex {
   return value as LocalTurnIndex;
 }
@@ -181,23 +196,30 @@ export function nextStorageTurnIndex(
 function buildCatalogOrdinalMaps(session: TurnIdentitySession): {
   ordinalByTurnId: Map<string, TurnOrdinal>;
   ordinalByStorageIndex: Map<number, TurnOrdinal>;
+  storageIndexByTurnId: Map<string | undefined, number>;
 } {
   const ordinalByTurnId = new Map<string, TurnOrdinal>();
   const ordinalByStorageIndex = new Map<number, TurnOrdinal>();
+  const storageIndexByTurnId = new Map<string | undefined, number>();
   for (const entry of validSessionTurnCatalog(session)?.entries ?? []) {
     const ordinal = asTurnOrdinal(entry.ordinal);
     if (entry.turnId) {
       ordinalByTurnId.set(entry.turnId, ordinal);
     }
     ordinalByStorageIndex.set(entry.storageTurnIndex, ordinal);
+    // resolveStorageTurnIndex uses the first matching catalog entry. Preserve
+    // that legacy fallback without scanning the catalog for every loaded Turn.
+    if (!storageIndexByTurnId.has(entry.turnId)) {
+      storageIndexByTurnId.set(entry.turnId, entry.storageTurnIndex);
+    }
   }
-  return { ordinalByTurnId, ordinalByStorageIndex };
+  return { ordinalByTurnId, ordinalByStorageIndex, storageIndexByTurnId };
 }
 
 export function createTurnOrdinalResolver(
   session: TurnIdentitySession,
 ): (localIndex: LocalTurnIndex | number) => TurnOrdinal | undefined {
-  const { ordinalByTurnId, ordinalByStorageIndex } = buildCatalogOrdinalMaps(session);
+  const { ordinalByTurnId, ordinalByStorageIndex, storageIndexByTurnId } = buildCatalogOrdinalMaps(session);
   const canonicalTurns = canonicalSessionTurns(session);
   const fallbackStartOrdinal = session.isPartial === true
     ? Math.max(0, projectedSessionTurnCount(session) - canonicalTurns.length)
@@ -213,7 +235,8 @@ export function createTurnOrdinalResolver(
       return undefined;
     }
 
-    const storageTurnIndex = resolveStorageTurnIndex(session, turn);
+    const storageTurnIndex = turn.storageTurnIndex ?? turn.backendTurnIndex
+      ?? storageIndexByTurnId.get(turn.id);
     return ordinalByTurnId.get(turn.id)
       ?? (storageTurnIndex !== undefined
         ? ordinalByStorageIndex.get(storageTurnIndex)

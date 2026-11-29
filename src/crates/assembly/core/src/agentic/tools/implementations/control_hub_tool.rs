@@ -13,7 +13,7 @@ use crate::agentic::tools::browser_control::automation_client::{
     BrowserAutomationClient, EXTERNAL_CDP_EXTENSIONS, SHARED_BROWSER_ACTIONS,
 };
 use crate::agentic::tools::browser_control::browser_launcher::{
-    BrowserKind, BrowserLauncher, DEFAULT_CDP_PORT,
+    BrowserKind, BrowserLauncher, CdpPortProbe, DEFAULT_CDP_PORT,
 };
 use crate::agentic::tools::browser_control::builtin_browser::{
     builtin_browser_host_available, connect_builtin_browser_for_session,
@@ -26,7 +26,8 @@ use crate::agentic::tools::browser_control::session_registry::{
     BrowserSession, BrowserSessionRegistry, BrowserSessionState, DialogHandler,
 };
 use crate::agentic::tools::framework::{
-    Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext, ValidationResult,
+    PermissionIntent, Tool, ToolExposure, ToolRenderOptions, ToolResult, ToolUseContext,
+    ValidationResult,
 };
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use crate::util::types::ToolImageAttachment;
@@ -52,10 +53,9 @@ static BROWSER_SESSIONS: std::sync::OnceLock<Arc<BrowserSessionRegistry>> =
 /// the headed browser sitting on that port.
 const DEFAULT_HEADLESS_CDP_PORT: u16 = DEFAULT_CDP_PORT + 1;
 
-/// Computer Use is an independent switch from browser control (`ai.computer_use_enabled`
-/// defaults to off, and there is no desktop host outside the desktop app), so ControlHub
+/// Computer Use has an independent setting and native provider from browser control, so ControlHub
 /// must never route recovery through a tool that is absent from the agent's tool list.
-const COMPUTER_USE_UNAVAILABLE_HINT: &str = "Desktop automation is unavailable in this session (Computer Use is off in Settings, or there is no desktop host). Do not call ComputerUse — it is not in your tool list. Use ControlHub browser.navigate for http(s) URLs on a Desktop host and ExecCommand for local files and scripts; ask the user to enable Computer Use in Settings if desktop control is genuinely required.";
+const COMPUTER_USE_UNAVAILABLE_HINT: &str = "Desktop automation is unavailable in this session (Computer Use is disabled, or the executing host has no native graphical provider). Do not call ComputerUse — it is not in your tool list. Use an available ControlHub browser target for http(s) URLs and ExecCommand for local files and scripts. A disabled setting can be changed in Settings or with `openbitfun computer-use enable`; native control also requires a graphical login session on the executing host.";
 
 fn browser_sessions() -> Arc<BrowserSessionRegistry> {
     BROWSER_SESSIONS
@@ -628,14 +628,12 @@ Results: `{ok, domain, action, data? , error?: {code, message, hints}}`. Check o
     ) -> OpenBitFunResult<Vec<ToolResult>> {
         match action {
             "capabilities" => {
-                // `terminal` (TerminalApi) is delivered through a global
-                // registry rather than a field on the context, so we can't be
-                // 100% sure here without round-tripping. We report "likely
-                // available iff a desktop host is present" because that bridge
-                // only exists in OpenBitFun's desktop runtime; the actual call will
-                // surface a clean error if the bridge is offline.
+                // CLI and Desktop register terminal and GUI providers separately.
+                // Read the same terminal registry used by the action dispatcher;
+                // this probe neither initializes the service nor opens a session.
                 let is_remote = context.is_remote();
-                let likely_terminal_available = !is_remote && context.computer_use_host.is_some();
+                let terminal_available =
+                    !is_remote && crate::service::terminal::TerminalApi::from_singleton().is_ok();
                 let browser_session_ids = if is_remote {
                     Vec::new()
                 } else {
@@ -745,7 +743,7 @@ Results: `{ok, domain, action, data? , error?: {code, message, hints}}`. Check o
                             "default_target": selection.as_ref().map(|s| s.target.as_str()).unwrap_or(if builtin_host_available { "builtin" } else { "external" }),
                             "shared_action_contract": true,
                         },
-                        "terminal": { "available": likely_terminal_available, "reason": if likely_terminal_available { Value::Null } else { json!("TerminalApi is only available in contexts that registered it") } },
+                        "terminal": { "available": terminal_available, "reason": if terminal_available { Value::Null } else { json!("TerminalApi is only available in local workspace contexts that registered it") } },
                         "meta":     { "available": true },
                     },
                     "local_client": {
@@ -762,7 +760,7 @@ Results: `{ok, domain, action, data? , error?: {code, message, hints}}`. Check o
                         } else if is_remote {
                             json!("Not available in remote workspace sessions")
                         } else {
-                            json!("Computer Use is disabled (ai.computer_use_enabled = false) or no desktop host is present")
+                            json!("Computer Use is disabled (ai.computer_use_enabled = false) or the executing host has no native provider")
                         },
                     },
                     "schema_version": "1.6",
@@ -1783,19 +1781,41 @@ Results: `{ok, domain, action, data? , error?: {code, message, hints}}`. Check o
                 }
                 let mode = if headless { "headless" } else { "default" };
 
-                if mode == "headless" && !BrowserLauncher::is_cdp_available(port).await {
-                    return Ok(err_response(
-                        "browser",
-                        "connect",
-                        ControlHubError::new(
-                            ErrorCode::NotAvailable,
-                            format!(
-                                "Headless browser test port {} is not available. Start the dedicated headless browser first, then connect via ControlHub browser actions.",
-                                port
-                            ),
-                        )
-                        .with_hints(Self::headless_browser_connect_hints(port)),
-                    ));
+                if mode == "headless" {
+                    match BrowserLauncher::probe_cdp_port(port).await {
+                        CdpPortProbe::Http => {}
+                        CdpPortProbe::GuardedNoHttp => {
+                            // Guarded remote debugging belongs to a user's
+                            // real browser profile, never a disposable test
+                            // browser, and it serves no /json endpoints.
+                            return Ok(err_response(
+                                "browser",
+                                "connect",
+                                ControlHubError::new(
+                                    ErrorCode::NotAvailable,
+                                    format!(
+                                        "Port {} answers 404 on its /json HTTP endpoints, so it is not a headless test browser. If it is a browser with guarded remote debugging, that is a user's real browser profile; the user can connect it from Settings > Browser control.",
+                                        port
+                                    ),
+                                )
+                                .with_hints(Self::headless_browser_connect_hints(port)),
+                            ));
+                        }
+                        CdpPortProbe::Unreachable => {
+                            return Ok(err_response(
+                                "browser",
+                                "connect",
+                                ControlHubError::new(
+                                    ErrorCode::NotAvailable,
+                                    format!(
+                                        "Headless browser test port {} is not available. Start the dedicated headless browser first, then connect via ControlHub browser actions.",
+                                        port
+                                    ),
+                                )
+                                .with_hints(Self::headless_browser_connect_hints(port)),
+                            ));
+                        }
+                    }
                 }
 
                 let kind = if headless {
@@ -2922,16 +2942,7 @@ Results: `{ok, domain, action, data? , error?: {code, message, hints}}`. Check o
                         // model never sees just invites endless retries with
                         // different params. Soft-degrade inside the envelope
                         // rather than erroring, so the turn is not broken.
-                        let text_only = !context.primary_model_supports_image_understanding();
-                        let no_multimodal_tool_output = !context
-                            .primary_model_facts()
-                            .multimodal_tool_output_supported();
-                        if text_only || no_multimodal_tool_output {
-                            let reason = if text_only {
-                                "primary_model_is_text_only"
-                            } else {
-                                "provider_no_multimodal_tool_output"
-                            };
+                        if let Some(reason) = context.image_observation_unavailable_reason() {
                             return Ok(vec![ToolResult::ok(
                                 json!({
                                     "success": false,
@@ -3680,6 +3691,88 @@ impl Tool for ControlHubTool {
         true
     }
 
+    fn permission_intents(
+        &self,
+        input: &Value,
+        _context: &ToolUseContext,
+    ) -> OpenBitFunResult<Vec<PermissionIntent>> {
+        let domain = input.get("domain").and_then(Value::as_str).unwrap_or("");
+        let action = input.get("action").and_then(Value::as_str).unwrap_or("");
+        let readonly = match domain {
+            "meta" => matches!(action, "capabilities" | "route_hint"),
+            "terminal" => action == "list_sessions",
+            // A legacy URL-bearing article read navigates the selected page.
+            "browser" if action == "read_article" => input
+                .get("params")
+                .and_then(|params| params.get("url"))
+                .is_none(),
+            "browser" => matches!(
+                action,
+                "list_pages"
+                    | "tab_query"
+                    | "list_sessions"
+                    | "snapshot"
+                    | "get"
+                    | "get_text"
+                    | "get_url"
+                    | "get_title"
+                    | "get_html"
+                    | "screenshot"
+                    | "wait"
+            ),
+            _ => false,
+        };
+        let params = input.get("params");
+        let field = |name| {
+            params
+                .and_then(|params| params.get(name))
+                .and_then(Value::as_str)
+        };
+        let (permission_action, resource, concrete_target) = match domain {
+            "browser" => {
+                let target = field("target")
+                    .or_else(|| field("browser_target"))
+                    .unwrap_or("selected");
+                let page = field("session_id").or_else(|| field("page_id"));
+                (
+                    if readonly {
+                        "browser.read"
+                    } else {
+                        "browser.interact"
+                    },
+                    format!("{target}:{}", page.unwrap_or("current-page")),
+                    page.is_some()
+                        && (field("target").is_some() || field("browser_target").is_some()),
+                )
+            }
+            "terminal" => {
+                let terminal = field("terminal_session_id");
+                (
+                    if readonly {
+                        "terminal.read"
+                    } else {
+                        "terminal.control"
+                    },
+                    format!("terminal:{}", terminal.unwrap_or("all")),
+                    terminal.is_some(),
+                )
+            }
+            "meta" if readonly => ("control.describe", "capabilities".to_string(), true),
+            _ => {
+                return Err(OpenBitFunError::validation(
+                    "Unsupported control domain".to_string(),
+                ))
+            }
+        };
+        let mut intent = PermissionIntent::new(permission_action, vec![resource]);
+        // An implicit selection can change before the next call; do not save a
+        // permanent grant for an unresolved browser page or UI terminal.
+        if !concrete_target {
+            intent.save_resources.clear();
+        }
+        Ok(vec![intent])
+    }
+
     async fn validate_input(
         &self,
         input: &Value,
@@ -4186,6 +4279,7 @@ mod control_hub_tests {
             dialog_turn_id: None,
             workspace: None,
             loaded_deferred_tool_specs: Vec::new(),
+            model_client: None,
             primary_model_facts: tool_runtime::context::PrimaryModelFacts::default(),
             custom_data: std::collections::HashMap::new(),
             computer_use_host: None,

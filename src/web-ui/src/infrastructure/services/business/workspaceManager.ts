@@ -1,5 +1,12 @@
  
 
+import {
+  clearPendingWorkspaceReveal,
+  orderWorkspacesForDisplay,
+  prepareWorkspacePromotion,
+  requestWorkspaceReveal,
+  setWorkspaceDisplayOrder,
+} from './workspaceDisplayOrder';
 import type {
   RemoteWorkspaceSnapshot,
   WorkspaceInfo,
@@ -97,6 +104,9 @@ export interface WorkspaceState {
 }
 
 export type WorkspaceSection = 'all' | 'assistants' | 'projects';
+
+export type OpenRemoteWorkspaceRequestOptions = OpenRemoteWorkspaceOptions;
+
 export type WorkspaceReorderPosition = 'before' | 'after';
 
 /**
@@ -168,6 +178,14 @@ class WorkspaceManager {
     // The activation commit swaps transport before listeners run, so consumers
     // can safely render this surface's cached workspace snapshot immediately.
     onSurfaceActivated(scope => {
+      // While this device was in the background its catalog may have changed
+      // its display order; show the cached list in that order at once, so the
+      // hand-over from the catalog projection moves no row.
+      const cached = this.getOpenedWorkspacesList();
+      const ordered = orderWorkspacesForDisplay(scope.surfaceId, cached);
+      if (ordered.some((workspace, index) => workspace !== cached[index])) {
+        this.state = { ...this.state, openedWorkspaces: this.buildOpenedWorkspaceMap(ordered) };
+      }
       this.emit({
         type: 'workspace:active-changed',
         workspace: this.state.currentWorkspace,
@@ -181,6 +199,16 @@ class WorkspaceManager {
         void this.syncWorkspaceStateAfterIdentityListenerReady();
       }
     });
+  }
+
+  /** Opened workspaces last loaded for a surface, rendered or not. */
+  public getSurfaceOpenedWorkspaces(surfaceId: DeviceSurfaceId): WorkspaceInfo[] {
+    // In the order the device is shown now: a background catalog read may
+    // have changed it since this list was loaded.
+    return orderWorkspacesForDisplay(
+      surfaceId,
+      Array.from(this.surfaceContainers.get(surfaceId)?.state.openedWorkspaces.values() ?? []),
+    );
   }
 
   private surfaceContainer(surfaceId: DeviceSurfaceId): WorkspaceSurfaceContainer {
@@ -323,10 +351,16 @@ class WorkspaceManager {
   }
 
   private setLoading(loading: boolean): void {
+    // State-quiet events: repeating an unchanged value would have listeners
+    // observe `workspace:loading` and `workspace:error` in the same tick —
+    // e.g. loading:true then error:null right after — and treat the pair as a
+    // load that failed instantly.
+    if (this.state.loading === loading) return;
     this.updateState({ loading }, { type: 'workspace:loading', loading });
   }
 
   private setError(error: string | null): void {
+    if (this.state.error === error) return;
     this.updateState({ error }, { type: 'workspace:error', error });
   }
 
@@ -347,36 +381,18 @@ class WorkspaceManager {
       : workspace.workspaceKind !== 'assistant';
   }
 
-  private preserveOpenedWorkspaceOrder(workspaces: WorkspaceInfo[]): WorkspaceInfo[] {
-    const currentOrder = Array.from(this.state.openedWorkspaces.keys());
-    const nextWorkspaceMap = this.buildOpenedWorkspaceMap(workspaces);
-    const orderedWorkspaces = currentOrder
-      .map(workspaceId => nextWorkspaceMap.get(workspaceId))
-      .filter((workspace): workspace is WorkspaceInfo => Boolean(workspace));
-
-    const existingIds = new Set(orderedWorkspaces.map(workspace => workspace.id));
-
-    for (const workspace of workspaces) {
-      if (!existingIds.has(workspace.id)) {
-        orderedWorkspaces.push(workspace);
-      }
-    }
-
-    return orderedWorkspaces;
-  }
-
   private buildReorderedOpenedWorkspaceIds(
     section: WorkspaceSection,
     sourceWorkspaceId: string,
     targetWorkspaceId: string,
-    position: WorkspaceReorderPosition
+    position: WorkspaceReorderPosition,
+    openedWorkspaces: readonly WorkspaceInfo[] = this.getOpenedWorkspacesList(),
   ): string[] | null {
     if (sourceWorkspaceId === targetWorkspaceId) {
       return null;
     }
 
-    const openedWorkspaces = this.getOpenedWorkspacesList();
-    const workspaceMap = this.buildOpenedWorkspaceMap(openedWorkspaces);
+    const workspaceMap = this.buildOpenedWorkspaceMap(Array.from(openedWorkspaces));
     const sourceWorkspace = workspaceMap.get(sourceWorkspaceId);
     const targetWorkspace = workspaceMap.get(targetWorkspaceId);
 
@@ -445,8 +461,14 @@ class WorkspaceManager {
     openedWorkspaces: WorkspaceInfo[],
     loading: boolean,
     error: string | null,
-    event?: WorkspaceEvent
+    event?: WorkspaceEvent,
+    options?: { surfaceId?: DeviceSurfaceId },
   ): void {
+    const surfaceId = options?.surfaceId ?? getActiveSurfaceId();
+    setWorkspaceDisplayOrder(
+      surfaceId,
+      openedWorkspaces.map(workspace => workspace.id),
+    );
     const openedWorkspaceMap = this.buildOpenedWorkspaceMap(openedWorkspaces);
 
     const resolvedCurrentWorkspace = currentWorkspace
@@ -699,7 +721,11 @@ class WorkspaceManager {
       return;
     }
     const container = this.activeSurface;
-    if (!container.isInitialized || container.catalogResyncInFlight || container.state.loading) {
+    if (
+      !container.isInitialized
+      || container.catalogResyncInFlight
+      || container.state.loading
+    ) {
       // The bootstrap, the running re-read, or this surface's own workspace
       // operation may have started before this change; whichever finishes
       // first re-reads once more (`updateState` drains the pending flag).
@@ -767,8 +793,11 @@ class WorkspaceManager {
     openedWorkspaces: WorkspaceInfo[],
   ): void {
     const previousOpened = this.state.openedWorkspaces;
-    const orderedOpened = this.preserveOpenedWorkspaceOrder(openedWorkspaces);
-    const nextOpened = this.buildOpenedWorkspaceMap(orderedOpened);
+    setWorkspaceDisplayOrder(
+      getActiveSurfaceId(),
+      openedWorkspaces.map(workspace => workspace.id),
+    );
+    const nextOpened = this.buildOpenedWorkspaceMap(openedWorkspaces);
 
     const previousActiveId = this.state.activeWorkspaceId;
     const keptActive = previousActiveId ? nextOpened.get(previousActiveId) ?? null : null;
@@ -776,7 +805,7 @@ class WorkspaceManager {
       ?? (hostCurrentWorkspace ? nextOpened.get(hostCurrentWorkspace.id) ?? null : null);
     const activeChanged = (currentWorkspace?.id ?? null) !== previousActiveId;
 
-    const openedNow = orderedOpened.filter(workspace => !previousOpened.has(workspace.id));
+    const openedNow = openedWorkspaces.filter(workspace => !previousOpened.has(workspace.id));
     const closedNow = Array.from(previousOpened.keys()).filter(id => !nextOpened.has(id));
 
     this.updateState({
@@ -1028,43 +1057,120 @@ class WorkspaceManager {
 
   /** Permanently release one detached peer's cached workspace projection. */
   public discardDeviceSurface(surfaceId: DeviceSurfaceId): void {
+    clearPendingWorkspaceReveal(surfaceId);
     this.surfaceContainers.delete(surfaceId);
   }
 
-  public async openWorkspace(path: string): Promise<WorkspaceInfo> {
+  /**
+   * Publish a workspace the host just opened. The backend owns workspace
+   * ordering (explicit project opens move to the front of the project slots,
+   * while background restores preserve positions); when an existing project row
+   * moved to slot 0, mounted views snapshot pre-commit rects for FLIP motion
+   * and scroll the row into view after state updates.
+   */
+  private publishOpenedWorkspace(
+    surface: SurfaceCapture,
+    workspace: WorkspaceInfo,
+    recentWorkspaces: WorkspaceInfo[],
+    openedWorkspaces: WorkspaceInfo[],
+    reveal: boolean,
+  ): void {
+    const surfaceId = surface.scope.surfaceId;
+    const isProject = this.isWorkspaceInSection(workspace, 'projects');
+    const previousProjects = this.getOpenedWorkspacesList()
+      .filter(item => this.isWorkspaceInSection(item, 'projects'));
+    const nextProjects = openedWorkspaces
+      .filter(item => this.isWorkspaceInSection(item, 'projects'));
+    const previousProjectIndex = previousProjects.findIndex(item => item.id === workspace.id);
+    const wasPromoted = reveal
+      && isProject
+      && previousProjectIndex > 0
+      && nextProjects[0]?.id === workspace.id;
+
+    if (wasPromoted) {
+      prepareWorkspacePromotion(surfaceId, workspace.id);
+    }
+
+    this.updateWorkspaceState(
+      workspace,
+      recentWorkspaces,
+      openedWorkspaces,
+      false,
+      null,
+      { type: 'workspace:opened', workspace },
+      { surfaceId },
+    );
+
+    if (reveal && isProject && this.isSurfaceUnchanged(surface)) {
+      requestWorkspaceReveal(surfaceId, workspace.id, wasPromoted);
+    }
+  }
+
+  private async runOpenWorkspaceFlow(
+    action: string,
+    options: { promoteIfOpened?: boolean },
+    openOnHost: () => Promise<WorkspaceInfo>,
+    handleSpecialError: (error: unknown) => boolean,
+  ): Promise<WorkspaceInfo> {
+    const { promoteIfOpened = true } = options;
     const surface = this.captureSurface();
+    const container = this.surfaceContainer(surface.scope.surfaceId);
     try {
       this.setLoading(true);
       this.setError(null);
 
-      log.info('Opening workspace', { path });
+      const workspace = await openOnHost();
+      this.assertSurfaceUnchanged(surface, action);
 
-      const workspace = await globalStateAPI.openWorkspace(path);
+      // Catalog hints emitted before these reads are covered by them.
+      container.catalogResyncPending = false;
       const [recentWorkspaces, openedWorkspaces] = await Promise.all([
         globalStateAPI.getRecentWorkspaces(),
         globalStateAPI.getOpenedWorkspaces(),
       ]);
-      this.assertSurfaceUnchanged(surface, 'open workspace');
+      this.assertSurfaceUnchanged(surface, action);
 
-      this.updateWorkspaceState(
+      this.publishOpenedWorkspace(
+        surface,
         workspace,
         recentWorkspaces,
         openedWorkspaces,
-        false,
-        null,
-        { type: 'workspace:opened', workspace }
+        promoteIfOpened,
       );
 
       return workspace;
     } catch (error) {
       if (!this.isSurfaceUnchanged(surface)) {
+        throw isSurfaceChangedError(error)
+          ? error
+          : new SurfaceChangedError(surface.scope.surfaceId, surface.scope.epoch, action);
+      }
+      if (handleSpecialError(error)) {
         throw error;
       }
-      log.error('Failed to open workspace', { path, error });
       const errorMessage = error instanceof Error ? error.message : String(error);
       this.updateState({ loading: false, error: errorMessage }, { type: 'workspace:error', error: errorMessage });
       throw error;
     }
+  }
+
+  /**
+   * Open a local folder as a workspace. The backend places newly opened and
+   * explicitly re-opened project workspaces at the front of the project slots.
+   */
+  public async openWorkspace(path: string): Promise<WorkspaceInfo> {
+    return this.runOpenWorkspaceFlow(
+      'open workspace',
+      {},
+      () => {
+        log.info('Opening workspace', { path });
+        return globalStateAPI.openWorkspace(path);
+      },
+      error => {
+        log.error('Failed to open workspace', { path, error });
+        return false;
+      },
+    );
   }
 
   public async openRemoteWorkspace(remoteWorkspace: {
@@ -1072,55 +1178,33 @@ class WorkspaceManager {
     connectionName: string;
     remotePath: string;
     sshHost?: string;
-  }, options: OpenRemoteWorkspaceOptions = {}): Promise<WorkspaceInfo> {
-    const surface = this.captureSurface();
-    try {
-      this.setLoading(true);
-      this.setError(null);
-
-      log.info('Opening remote workspace', remoteWorkspace);
-
-      const remotePath = normalizeRemoteWorkspacePath(remoteWorkspace.remotePath);
-
-      const workspace = await globalStateAPI.openRemoteWorkspace(
-        remotePath,
-        remoteWorkspace.connectionId,
-        remoteWorkspace.connectionName,
-        remoteWorkspace.sshHost,
-        options,
-      );
-
-      const [recentWorkspaces, openedWorkspaces] = await Promise.all([
-        globalStateAPI.getRecentWorkspaces(),
-        globalStateAPI.getOpenedWorkspaces(),
-      ]);
-      this.assertSurfaceUnchanged(surface, 'open remote workspace');
-
-      this.updateWorkspaceState(
-        workspace,
-        recentWorkspaces,
-        openedWorkspaces,
-        false,
-        null,
-        { type: 'workspace:opened', workspace }
-      );
-
-      return workspace;
-    } catch (error) {
-      if (!this.isSurfaceUnchanged(surface)) {
-        throw error;
-      }
-      if (isRemoteWorkspaceConnectionConflictError(error)) {
-        // The caller owns the decision; the record is unchanged on the host.
-        log.warn('Remote workspace is bound to another SSH connection', { remoteWorkspace });
-        this.setLoading(false);
-        throw error;
-      }
-      log.error('Failed to open remote workspace', { remoteWorkspace, error });
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      this.updateState({ loading: false, error: errorMessage }, { type: 'workspace:error', error: errorMessage });
-      throw error;
-    }
+  }, options: OpenRemoteWorkspaceRequestOptions = {}): Promise<WorkspaceInfo> {
+    const { promoteIfOpened = true } = options;
+    return this.runOpenWorkspaceFlow(
+      'open remote workspace',
+      { promoteIfOpened },
+      () => {
+        log.info('Opening remote workspace', remoteWorkspace);
+        const remotePath = normalizeRemoteWorkspacePath(remoteWorkspace.remotePath);
+        return globalStateAPI.openRemoteWorkspace(
+          remotePath,
+          remoteWorkspace.connectionId,
+          remoteWorkspace.connectionName,
+          remoteWorkspace.sshHost,
+          options,
+        );
+      },
+      error => {
+        if (isRemoteWorkspaceConnectionConflictError(error)) {
+          // The caller owns the decision; the record is unchanged on the host.
+          log.warn('Remote workspace is bound to another SSH connection', { remoteWorkspace });
+          this.setLoading(false);
+          return true;
+        }
+        log.error('Failed to open remote workspace', { remoteWorkspace, error });
+        return false;
+      },
+    );
   }
 
   /**
@@ -1250,6 +1334,7 @@ class WorkspaceManager {
         globalStateAPI.getOpenedWorkspaces(),
       ]);
       this.assertSurfaceUnchanged(surface, 'close workspace');
+      clearPendingWorkspaceReveal(surface.scope.surfaceId);
 
       this.updateWorkspaceState(
         currentWorkspace,
@@ -1410,6 +1495,8 @@ class WorkspaceManager {
     }
   }
 
+  private activeWorkspaceSwitchSequence = 0;
+
   public async setActiveWorkspace(workspaceId: string): Promise<WorkspaceInfo> {
     const surface = this.captureSurface();
     try {
@@ -1430,23 +1517,38 @@ class WorkspaceManager {
         ? await globalStateAPI.openWorkspaceById(workspaceId)
         : await globalStateAPI.setActiveWorkspace(workspaceId);
       this.assertSurfaceUnchanged(surface, 'set active workspace');
-      const [recentWorkspaces, openedWorkspaces] = await Promise.all([
-        globalStateAPI.getRecentWorkspaces(),
-        globalStateAPI.getOpenedWorkspaces(),
-      ]);
-      this.assertSurfaceUnchanged(surface, 'set active workspace');
-      const orderedOpenedWorkspaces = this.preserveOpenedWorkspaceOrder(openedWorkspaces);
-
+      clearPendingWorkspaceReveal(surface.scope.surfaceId);
+      // The host has switched: show it now, from the lists this window holds.
+      // The recent and opened lists are refreshed afterwards, off the path the
+      // user waits on (opening a session in another workspace waits on this).
+      const knownOpened = this.getOpenedWorkspacesList();
+      const opened = knownOpened.some(candidate => candidate.id === workspace.id)
+        ? knownOpened : [workspace, ...knownOpened];
+      const switchSequence = ++this.activeWorkspaceSwitchSequence;
       this.updateWorkspaceState(
         workspace,
-        recentWorkspaces,
-        orderedOpenedWorkspaces,
+        this.state.recentWorkspaces,
+        opened,
         false,
         null,
         { type: 'workspace:switched', workspace }
       );
-
       this.emit({ type: 'workspace:active-changed', workspace });
+      void Promise.all([
+        globalStateAPI.getRecentWorkspaces(),
+        globalStateAPI.getOpenedWorkspaces(),
+      ]).then(([recentWorkspaces, openedWorkspaces]) => {
+        // A newer switch (or another device) owns the state by now.
+        if (!this.isSurfaceUnchanged(surface) || switchSequence !== this.activeWorkspaceSwitchSequence) return;
+        this.updateWorkspaceState(
+          this.state.currentWorkspace,
+          recentWorkspaces,
+          openedWorkspaces,
+          false,
+          null,
+          { type: 'workspace:recent-updated' },
+        );
+      }).catch(error => log.warn('Failed to refresh workspace lists after a switch', { workspaceId, error }));
       return workspace;
     } catch (error) {
       if (!this.isSurfaceUnchanged(surface)) {
@@ -1502,20 +1604,25 @@ class WorkspaceManager {
       return;
     }
 
+    const surfaceId = surface.scope.surfaceId;
     this.updateWorkspaceState(
       previousCurrentWorkspace,
       previousRecentWorkspaces,
       reorderedOpenedWorkspaces,
       false,
       null,
-      { type: 'workspace:updated', workspace: reorderedEventWorkspace }
+      { type: 'workspace:updated', workspace: reorderedEventWorkspace },
+      { surfaceId },
     );
 
     try {
+      this.assertSurfaceUnchanged(surface, 'reorder opened workspaces');
       await globalStateAPI.reorderOpenedWorkspaces(reorderedOpenedWorkspaceIds);
     } catch (error) {
       if (!this.isSurfaceUnchanged(surface)) {
-        throw error;
+        throw isSurfaceChangedError(error)
+          ? error
+          : new SurfaceChangedError(surfaceId, surface.scope.epoch, 'reorder opened workspaces');
       }
       const errorMessage = error instanceof Error ? error.message : String(error);
       const rollbackEventWorkspace = previousCurrentWorkspace
@@ -1528,7 +1635,8 @@ class WorkspaceManager {
         previousOpenedWorkspaces,
         false,
         errorMessage,
-        { type: 'workspace:updated', workspace: rollbackEventWorkspace }
+        { type: 'workspace:updated', workspace: rollbackEventWorkspace },
+        { surfaceId },
       );
       this.emit({ type: 'workspace:error', error: errorMessage });
       throw error;

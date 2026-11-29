@@ -10,7 +10,6 @@ import { ComputerUseControlCard } from './components/ComputerUseControlCard';
 import { UpdateNotificationCard } from '@/infrastructure/update/UpdateNotificationCard';
 import { NotificationCenter } from '../shared/notification-system/components/NotificationCenter';
 import { ConfirmDialogRenderer } from '@/infrastructure/confirm-dialog';
-import { SessionUsageModal } from '../flow_chat/components/usage/SessionUsageModal';
 import { createLogger } from '@/shared/utils/logger';
 import { startupTrace } from '@/shared/utils/startupTrace';
 import { isTauriRuntime } from '@/infrastructure/runtime';
@@ -21,7 +20,6 @@ import { useDebugInspector } from '@/infrastructure/debug/useDebugInspector';
 import { useI18n } from '@/infrastructure/i18n';
 import { scheduleDeferredStartupSystems } from './startup/deferredStartupSystems';
 import { shouldScheduleDeferredStartupSystems } from './startup/deferredStartupGate';
-import { STARTUP_OVERLAY_HIDDEN_EVENT } from './startup/startupSignals';
 import {
   getStartupOverlayElapsedMs,
   hideStartupOverlay,
@@ -280,7 +278,6 @@ function App() {
           // The completed handoff still proves the layout and workspace mounted;
           // do not leave product control and customization waiting for a paint.
           releaseInteractiveShellReadyIfReady('startup-overlay-hidden', false);
-          window.dispatchEvent(new CustomEvent(STARTUP_OVERLAY_HIDDEN_EVENT));
         }
       });
     }, scheduledDelayMs);
@@ -423,6 +420,14 @@ function App() {
 
     return () => window.clearTimeout(timer);
   }, [verifyMainWindowVisible]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const subscription = import('@/infrastructure/api/adapters/figureInspectionBridge')
+      .then(bridge => bridge.listenForFigureChecks())
+      .catch(error => { log.error('Failed to attach the figure renderer', error); });
+    return () => { void subscription.then(off => off?.()); };
+  }, []);
 
   // Register presentation routing as soon as the product surface is usable.
   // Native discovery, readback, and settings mutations are installed during
@@ -776,10 +781,29 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    const subscription = import('@/infrastructure/api/service-api/DesktopExternalControlAPI')
+      .then(({ listenForControllerSessionOpen }) => listenForControllerSessionOpen(async (sessionId, workspaceId) => {
+        if (disposed) return;
+        try {
+          const { openAgentCompanionSession } = await import('./services/openAgentCompanionSession');
+          if (!disposed && !await openAgentCompanionSession(sessionId, 'local', workspaceId)) {
+            log.warn('External controller session could not be opened', { sessionId });
+          }
+        } catch (error) {
+          log.warn('Failed to navigate to external controller session', { sessionId, error });
+        }
+      }))
+      .catch(error => { log.warn('Failed to subscribe to external controller navigation', { error }); });
+    return () => { disposed = true; void subscription.then(remove => remove?.()); };
+  }, []);
+
+  useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void import('@tauri-apps/api/event')
-      .then(({ listen }) => listen<{ sessionId?: string }>(
+      .then(({ listen }) => listen<{ sessionId?: string; surfaceId?: string; workspaceId?: string }>(
         'agent-companion://open-session',
         async event => {
           if (disposed) return;
@@ -787,7 +811,11 @@ function App() {
           if (!sessionId) return;
 
           const { openAgentCompanionSession } = await import('./services/openAgentCompanionSession');
-          await openAgentCompanionSession(sessionId);
+          try {
+            await openAgentCompanionSession(sessionId, event.payload?.surfaceId, event.payload?.workspaceId);
+          } catch (error) {
+            log.warn('Failed to open Agent companion session', { sessionId, error });
+          }
 
           try {
             await api.invoke('show_main_window');
@@ -965,11 +993,6 @@ function App() {
 
               {/* Confirm dialog */}
               <ConfirmDialogRenderer />
-
-              {/* Session usage report. Mounted here rather than in a chat view:
-                  the request runs below any component, and the report outlives
-                  whichever session view is on screen. */}
-              <SessionUsageModal />
 
               {/* AskUserQuestion waiting-state aria-live announcer.
                   Mounted here (inside ToolbarModeProvider, outside LazyAppLayout)

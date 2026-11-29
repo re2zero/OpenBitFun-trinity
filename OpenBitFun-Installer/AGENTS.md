@@ -26,6 +26,9 @@ Install flow:
 Language Select → Options → Progress → Model Setup → Theme Setup
 ```
 
+For an existing installation at the selected path, the flow ends after
+`Progress`; model and theme setup are retained from the existing installation.
+
 ## Commands
 
 These are command references, not the default precheck list. Use Verification
@@ -70,6 +73,12 @@ For ZIP dependency or extraction changes, verify compatibility with old installe
 ```bash
 cargo test --manifest-path OpenBitFun-Installer/src-tauri/Cargo.toml --lib installer::extract::tests
 ```
+
+For transaction recovery, lock contention, locked Windows files and downgrade
+admission, run `cargo test --manifest-path OpenBitFun-Installer/src-tauri/Cargo.toml --lib`.
+The filesystem fixtures use temporary roots; they do not exercise real UAC or
+an existing user installation. Frontend race and retry checks are included in
+`pnpm --dir OpenBitFun-Installer run test`.
 
 Run the full installer build only for packaging, payload, native bundling,
 install/uninstall flow, registry, shortcut, or extraction changes:

@@ -59,7 +59,10 @@ describe('SessionsSection layout styles', () => {
     const trailingBlock = extractInlineItemBlock(stylesheet, 'trailing');
     expect(trailingBlock).toContain('display: grid;');
     expect(trailingBlock).toContain('flex: 0 0 var(--openbitfun-space-5);');
+    expect(trailingBlock).toContain('grid-template-rows: minmax(0, 1fr);');
+    expect(trailingBlock).toContain('place-content: center;');
     const statusBlock = extractInlineItemBlock(stylesheet, 'status');
+    expect(statusBlock).toContain('line-height: 0;');
     expect(statusBlock).toContain('grid-area: 1 / 1;');
     expect(statusBlock).not.toContain('margin-inline-end');
     expect(statusBlock).toContain('.openbitfun-nav-panel__inline-item:hover &');
@@ -96,6 +99,13 @@ describe('SessionsSection layout styles', () => {
     expect(sessionTooltip).toContain('content={tooltipContent}');
     expect(sessionTooltip).toContain('placement="right"');
     expect(sessionTooltip).not.toContain('followCursor');
+  });
+
+  it('presents discovery failures as transient notifications instead of a persistent list alert', () => {
+    const source = readSessionsSectionSource();
+    expect(source).toContain('notificationService.warning');
+    expect(source).not.toContain('<Alert');
+    expect(source).not.toContain('discoveryNotice');
   });
 
   it('centers empty session placeholder content', () => {
@@ -159,7 +169,7 @@ describe('SessionsSection layout styles', () => {
     expect(source).toMatch(/<OverflowText[^>]*className="openbitfun-nav-panel__inline-toggle-label"/);
     // The chip is decorative; the full sentence stays on the button's aria-label.
     expect(source).toContain('className="openbitfun-nav-panel__inline-toggle-count" aria-hidden');
-    expect(source).toContain("aria-label={isSessionCountComplete ? t('nav.sessions.showMore', {");
+    expect(source).toContain("ariaLabel: isSessionCountComplete ? t('nav.sessions.showMore', { count })");
     expect(source).toContain('aria-label={expandToggleLabels.ariaLabel}');
     expect(source).not.toContain('inline-toggle-dots');
   });

@@ -35,6 +35,8 @@ import {
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { SettingsPage } from '../shared/SettingsPage';
+import ExternalControlSection from './ExternalControlSection';
+import BrowserLinkSettingsSection from './BrowserLinkSettingsSection';
 const log = createLogger('DeviceControlSettingsPage');
 
 const IS_TAURI_DESKTOP = typeof window !== 'undefined' && '__TAURI__' in window;
@@ -80,6 +82,16 @@ function browserSetupUrlFallback(browser: string): string {
 }
 
 const DEFAULT_BROWSER_CONTROL_BROWSER = 'default';
+
+/**
+ * Browser Control setup commands wait on browser-owned consent: up to one
+ * minute for the Remote debugging toggle plus up to 90 seconds for the
+ * connection approval prompt. The default 30 s request deadline reported
+ * "Request timeout" while the backend was still waiting, so these requests
+ * outlast the backend budget (and the Peer RPC budget, which is 185 s).
+ */
+const BROWSER_CONTROL_SETUP_REQUEST_TIMEOUT_MS = 190_000;
+const BROWSER_CONTROL_SETUP_REQUEST_CONFIG = { timeout: BROWSER_CONTROL_SETUP_REQUEST_TIMEOUT_MS };
 
 const DeviceControlSettingsPage: React.FC = () => {
   const { t } = useTranslation('settings/runtime');
@@ -349,7 +361,11 @@ const DeviceControlSettingsPage: React.FC = () => {
   const handleBrowserControlLaunch = async () => {
     setBrowserControlBusy(true);
     try {
-      const result = await api.invoke<BrowserControlLaunchResponse>('browser_control_launch', { request: { port: 9222 } });
+      const result = await api.invoke<BrowserControlLaunchResponse>(
+        'browser_control_launch',
+        { request: { port: 9222 } },
+        BROWSER_CONTROL_SETUP_REQUEST_CONFIG,
+      );
       presentBrowserControlLaunchResult(result);
       await refreshBrowserControlStatus();
     } catch (error) {
@@ -376,6 +392,7 @@ const DeviceControlSettingsPage: React.FC = () => {
       const result = await api.invoke<BrowserControlLaunchResponse>(
         'browser_control_enable_default_cdp',
         { request: { port: 9222 } },
+        BROWSER_CONTROL_SETUP_REQUEST_CONFIG,
       );
       notificationService.dismiss(promptNotificationId);
       presentBrowserControlLaunchResult(result);
@@ -413,9 +430,11 @@ const DeviceControlSettingsPage: React.FC = () => {
     if (!browserRestartPrompt) return;
     setBrowserControlBusy(true);
     try {
-      const result = await api.invoke<BrowserControlLaunchResponse>('browser_control_restart_with_cdp', {
-        request: { port: 9222 },
-      });
+      const result = await api.invoke<BrowserControlLaunchResponse>(
+        'browser_control_restart_with_cdp',
+        { request: { port: 9222 } },
+        BROWSER_CONTROL_SETUP_REQUEST_CONFIG,
+      );
       if (result.success) {
         notificationService.success(
           t('browserControl.restartSuccess', { browser: result.browserKind }),
@@ -521,6 +540,7 @@ const DeviceControlSettingsPage: React.FC = () => {
 
   return (
     <SettingsPage pageId="tools.desktop-control" className="openbitfun-runtime-settings" data-openbitfun-component="runtime-settings" data-openbitfun-part="root" data-openbitfun-view="browser-desktop-control">
+      <BrowserLinkSettingsSection />
       {loadError ? (
         <ConfigRetryState message={t('loading.failed')} retryLabel={t('loading.retry')} onRetry={() => void loadPageData()} />
       ) : isLoading ? (
@@ -531,9 +551,6 @@ const DeviceControlSettingsPage: React.FC = () => {
           {/* ── Computer use (desktop) ─────────────────────────────── */}
           <ConfigPageSection
             title={t('computerUse.sectionTitle')}
-            description={
-              IS_TAURI_DESKTOP ? t('computerUse.sectionDescription') : t('computerUse.desktopOnly')
-            }
             extra={IS_TAURI_DESKTOP && !peerBrowserControlUnsupported ? (
               <ConfigRefreshButton
                 tooltip={t('computerUse.refreshStatus')}
@@ -649,7 +666,11 @@ const DeviceControlSettingsPage: React.FC = () => {
               >
                 <span />
               </ConfigPageRow>
-            ) : null}
+            ) : (
+              <ConfigPageRow label={t('computerUse.desktopOnly')}>
+                {null}
+              </ConfigPageRow>
+            )}
           </ConfigPageSection>
 
           {/* ── Browser control (CDP) ──────────────────────────────── */}
@@ -663,9 +684,6 @@ const DeviceControlSettingsPage: React.FC = () => {
                 onClick={() => void refreshBrowserControlStatus()}
               />
             ) : undefined}
-            description={
-              IS_TAURI_DESKTOP ? t('browserControl.sectionDescription') : t('browserControl.desktopOnly')
-            }
           >
             {IS_TAURI_DESKTOP && !peerBrowserControlUnsupported ? (
               <>
@@ -781,7 +799,11 @@ const DeviceControlSettingsPage: React.FC = () => {
               >
                 <span />
               </ConfigPageRow>
-            ) : null}
+            ) : (
+              <ConfigPageRow label={t('browserControl.desktopOnly')}>
+                {null}
+              </ConfigPageRow>
+            )}
           </ConfigPageSection>
 
           <Dialog
@@ -836,6 +858,7 @@ const DeviceControlSettingsPage: React.FC = () => {
 
         </>
       )}
+      {IS_TAURI_DESKTOP && !peerModeActive && <ExternalControlSection />}
     </SettingsPage>
   );
 };

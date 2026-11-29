@@ -10,6 +10,7 @@ import {
   isSurfaceChangedError,
 } from '@/infrastructure/peer-device/deviceSurface';
 import { isSurfaceReconcileEnabled } from '@/infrastructure/peer-device/deviceSurfaceReconcile';
+import { getDeviceOpenIntent, useDeviceOpenIntent } from '@/infrastructure/peer-device/deviceOpenIntent';
 import { remoteConnectAPI } from '@/infrastructure/api/service-api/RemoteConnectAPI';
 import { agentAPI } from '@/infrastructure/api/service-api/AgentAPI';
 import type {
@@ -33,10 +34,13 @@ import {
   SessionExecutionState,
 } from '../../state-machine/types';
 import type { AnyFlowItem, DialogTurn, FlowToolItem, Session } from '../../types/flow-chat';
+import { isUnmaterializedSessionDraft } from '../../utils/sessionDraft';
+import { isAcpFlowSession } from '../../utils/acpSession';
 import { installLiveSessionInteractionMailbox } from '../liveSessionInteractionStore';
 import { agenticEventListener } from '../AgenticEventListener';
 import { pendingQueueManager } from './PendingQueueModule';
 import type { FlowChatContext } from './types';
+import { normalizeStreamContent } from './TextChunkModule';
 
 const log = createLogger('PeerSessionRefresh');
 
@@ -78,8 +82,16 @@ export function isSessionProjectionAttachable(
 type RefreshRequester = (sessionId?: string) => void;
 let installedRefreshRequester: RefreshRequester | null = null;
 
+function canReconcileSession(sessionId?: string): boolean {
+  return isSurfaceReconcileEnabled()
+    || Boolean(sessionId && isRuntimeSessionProjectionStale(
+      getActiveSurfaceScope().surfaceId,
+      sessionId,
+    ));
+}
+
 export function requestPeerSessionRefresh(sessionId?: string): void {
-  if (!isSurfaceReconcileEnabled()) {
+  if (!canReconcileSession(sessionId)) {
     return;
   }
   installedRefreshRequester?.(sessionId);
@@ -119,7 +131,7 @@ function seedActiveTurnBuffers(
       }
       const baseKey = streamKey(round.id, item);
       const key = item.type === 'thinking' ? `thinking_${baseKey}` : baseKey;
-      contentBuffers.set(key, item.content || '');
+      contentBuffers.set(key, normalizeStreamContent(item.content || ''));
       activeTextItems.set(key, item.id);
     }
   }
@@ -413,6 +425,13 @@ export function installPeerSessionRefresh(context: FlowChatContext): () => void 
     const surface = getActiveSurfaceScope();
     const sessionId = context.flowChatStore.getState().activeSessionId;
     if (surface.surfaceId === 'local' || !sessionId) return;
+    const open = getDeviceOpenIntent();
+    // Surface activation temporarily selects its previous tab. Let the
+    // explicit open choose its target before starting another history read.
+    if (open?.surfaceId === surface.surfaceId && open.sessionId !== sessionId) return;
+    // A draft's reserved ID is unknown to the host until creation is accepted.
+    // The active-session selector below re-enters here after materialization.
+    if (isUnmaterializedSessionDraft(context.flowChatStore.getState().sessions.get(sessionId))) return;
     void context.flowChatStore.loadRelaySessionHistory(sessionId).then(() => {
       retryDelay = 1000;
     }).catch(error => {
@@ -442,10 +461,18 @@ export function installPeerSessionRefresh(context: FlowChatContext): () => void 
     requestedSessionId?: string,
     staleOnly = false,
   ): Promise<void> {
-    if (disposed || inFlight || !isSurfaceReconcileEnabled()) {
+    if (disposed || inFlight) {
       if (inFlight) {
         enqueueFollowUpRefresh(requestedSessionId);
       }
+      return;
+    }
+    const state = context.flowChatStore.getState();
+    const sessionId = requestedSessionId || state.activeSessionId;
+    // A pristine local window can reload while its host keeps executing. Its
+    // explicitly stale projection needs the same fenced journal replay as a
+    // device switch, without enabling reconciliation for ordinary idle opens.
+    if (!canReconcileSession(sessionId ?? undefined)) {
       return;
     }
     // Peer history and live records share the durable subscription. Runtime
@@ -472,8 +499,6 @@ export function installPeerSessionRefresh(context: FlowChatContext): () => void 
       void context.ensureLiveSubscription?.();
     }
 
-    const state = context.flowChatStore.getState();
-    const sessionId = requestedSessionId || state.activeSessionId;
     // Attach is per (surface, session), not per the tab currently focused.
     // After a switch, every live session on this surface may have missed
     // DialogTurnStarted; dropped-event refresh requests name those sessions
@@ -483,6 +508,15 @@ export function installPeerSessionRefresh(context: FlowChatContext): () => void 
     }
     const session = state.sessions.get(sessionId);
     if (!isSessionProjectionAttachable(session)) {
+      // A reloaded background ACP session may never have been clicked. Its
+      // still-running prompt must be recovered without making the controller
+      // activate that tab. Reuse the existing bounded, deduplicated prewarm.
+      if (session && isAcpFlowSession(session) && session.historyState === 'metadata-only') {
+        const scope = getActiveSurfaceScope();
+        void import('./SessionModule').then(({ prewarmHistoricalSession }) => {
+          if (scope.isCurrent()) prewarmHistoricalSession(context, sessionId);
+        });
+      }
       return;
     }
     ensureSubscription();
@@ -554,7 +588,7 @@ export function installPeerSessionRefresh(context: FlowChatContext): () => void 
           // every non-active running chat after a multi-session switch.
           requireActiveSession: false,
           shouldApply: () => {
-            if (!isSurfaceReconcileEnabled()) {
+            if (!canReconcileSession(sessionId)) {
               return false;
             }
             const currentMachine = stateMachineManager.get(sessionId);
@@ -763,12 +797,20 @@ export function installPeerSessionRefresh(context: FlowChatContext): () => void 
     }
     immediateTimer = setTimeout(() => {
       immediateTimer = null;
-      void runRefresh(sessionId);
+      void runRefresh(sessionId).finally(() => {
+        // A request can return before installing an attachment (for example,
+        // no active tab during startup). It must not strand a named repair
+        // queued behind that initial request.
+        if (!inFlight && immediateTimer === null) drainFollowUpRefresh();
+      });
     }, 0);
   }
 
   installedRefreshRequester = scheduleRefresh;
   const unsubscribeSourceGap = remoteConnectAPI.onSessionGap(event => scheduleRefresh(event.sessionId));
+  const unsubscribeOpenIntent = useDeviceOpenIntent.subscribe((state, previous) => {
+    if (previous.intent && !state.intent) scheduleRefresh();
+  });
 
   const unsubscribeActiveSession = context.flowChatStore.subscribeSelector(
     state => {
@@ -780,6 +822,7 @@ export function installPeerSessionRefresh(context: FlowChatContext): () => void 
         session?.workspaceId ?? '',
         session?.isTransient === true,
         session?.isHistorical === true,
+        isUnmaterializedSessionDraft(session),
       ]);
     },
     () => scheduleRefresh(),
@@ -807,7 +850,23 @@ export function installPeerSessionRefresh(context: FlowChatContext): () => void 
     document.addEventListener('visibilitychange', handleVisibilityChanged);
   }
 
-  scheduleRefresh();
+  // Hydration can finish before this listener is installed. Its explicit gap
+  // is durable, but the notification was not; repair background sessions too,
+  // without waiting for another token or requiring their tab to be activated.
+  const initialScope = getActiveSurfaceScope();
+  const initialState = context.flowChatStore.getState();
+  const initialGaps = new Set<string>();
+  if (initialScope.surfaceId === 'local') {
+    for (const sessionId of initialState.sessions.keys()) {
+      if (isRuntimeSessionProjectionStale(initialScope.surfaceId, sessionId)) {
+        initialGaps.add(sessionId);
+        scheduleRefresh(sessionId);
+      }
+    }
+  }
+  if (initialGaps.size === 0 || (initialState.activeSessionId && !initialGaps.has(initialState.activeSessionId))) {
+    scheduleRefresh(initialState.activeSessionId ?? undefined);
+  }
 
   return () => {
     disposed = true;
@@ -821,6 +880,7 @@ export function installPeerSessionRefresh(context: FlowChatContext): () => void 
     unsubscribeActiveSession();
     unsubscribeRuntimeGaps();
     unsubscribeSourceGap();
+    unsubscribeOpenIntent();
     if (typeof window !== 'undefined') {
       window.removeEventListener('peer-mode:changed', handlePeerModeChanged);
     }

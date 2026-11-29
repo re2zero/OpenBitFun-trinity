@@ -29,6 +29,7 @@ impl CreativeHarness {
                 "FinalizeMiniApp",
                 "PublishMiniApp",
                 "FrontendWorkbench",
+                "GenOfficeFile",
             ]
             .into_iter()
             .map(str::to_string),
@@ -88,6 +89,15 @@ mod tests {
         ] {
             assert!(tools.contains(&tool.to_string()), "missing {tool}");
         }
+    }
+
+    #[test]
+    fn creative_mode_can_operate_the_app_it_built() {
+        // Building a MiniApp without being able to open and use it leaves the
+        // Agent driving a copy in a headless browser instead of the app the
+        // user is watching.
+        let tools = CreativeHarness::new().default_tools();
+        assert!(tools.contains(&"MiniAppBrowser".to_string()));
     }
 
     #[test]

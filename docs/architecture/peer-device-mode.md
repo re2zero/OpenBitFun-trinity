@@ -105,7 +105,12 @@ Permission and other control events remain separate from transcript content.
 The relay stores none of this. A controller opens a stream with the
 `read_stream` device RPC (`{stream_id, after|before, epoch, subscribe}`), which
 answers a `stream_page` with `epoch`, `cursor`, `events`, `has_more` and
-`oldest_seq`; `unsubscribe_stream` releases the hint lease. While subscribed,
+`oldest_seq`; `unsubscribe_stream` releases the hint lease. A subscribing read
+holds the lease for 10 minutes and controllers renew it with a keepalive read
+every 4 minutes. Account presence ends a lease early only for a device that
+presence has reported and that is now absent. Hidden (user-scoped) controllers
+such as mobile web, KMP and HarmonyOS never appear in presence, so they keep
+their lease until they unsubscribe or stop renewing. While subscribed,
 the host fans out an encrypted `host-stream-changed` device event naming only
 the stream id, epoch and newest sequence; controllers treat it as a nudge and
 read the missing range themselves. The catalog is the `@host/catalog` stream,
@@ -124,6 +129,30 @@ cached on the controller beyond the rendered replica. The Surface epoch rejects
 records and responses from a device that is no longer rendered. Desktop
 `RelaySessionHistory` owns the subscription across initial loading, realtime
 delivery and older-page prefetch.
+
+Desktop/Web FlowChat history publishes complete Turns. The Rust subscriber offers
+`turn_history: {version: 1}` on `read_stream`; a response acknowledgement enables
+single-Turn snapshots. Hosts also advertise `host_stream_turn_history_v1`. The
+first read selects only the last Turn, independently of the ordering of live
+events. Large Turns travel in byte/event-bounded packets of one immutable snapshot;
+packet offsets and the older-Turn boundary are separate. The live cursor captured
+before source IO fences snapshot revisions, and normal live publication resumes
+after it. Snapshots are ephemeral, controller scoped, epoch fenced and byte bounded
+(one oversized Turn may exceed the budget); they add no persisted format or relay
+storage. Identity-only tombstone tracking preserves deletions without suppressing
+live publication to another controller.
+
+Hosts that omit the acknowledgement keep the record-page path: optional root
+`turnRecordIds` membership proves completeness across pages, including unchanged
+items older than a republished root. Older hosts without membership remain
+readable by finishing their available history before publication, so their first
+open can be slower. Missing records, non-advancing packets and epoch changes fail
+without exposing fragments. A terminal header alone never proves completeness.
+`RelaySessionHistory` stages controller-annotated `historyReplay` records outside
+the replica until ready. Live records remain incremental even while an older Turn
+is loading. After the last Turn is visibly presented, a visible view may prefetch
+one adjacent Turn; further reads follow reader demand. Switching back to a partial
+session does not automatically drain its history.
 
 Native mobile history keeps these record-page boundaries; a page is not a
 complete conversation turn. The initial replay and each older-history request
@@ -204,6 +233,119 @@ retain replayable request state and expose it through an attach/snapshot path.
 A one-shot frontend event plus an unresolved channel is not a complete
 multi-device implementation.
 
+### Sidebar device catalog
+
+The session list shows every online host of the account in place, grouped by
+device in a fixed order (this machine first, then peers by name). The rendered
+device's section is its live workspace container. Every other section, this
+machine included while a peer is rendered, is drawn from a read-only catalog
+(`infrastructure/peer-device/deviceWorkspaceCatalog.ts`):
+
+- Every online, compatible host's catalog is kept current while the sidebar
+  lists it, including the first session page of each of its workspaces
+  (bounded to two concurrent reads per device). That is what lets device
+  headers, session rows and the Agent companion show running, waiting and
+  unread sessions of every device at once. Desktop hosts do not fan
+  `agentic://` events out to controllers, so the host's catalog summary is the
+  freshest status for a background device; observed events only fill sessions
+  the catalog has no summary for.
+- A peer is read through a raw `host_invoke` device RPC limited to
+  `peer_mode_ping`, `get_opened_workspaces` and `list_persisted_sessions_page`
+  (`deviceCatalogTransport.ts`). It needs no control attachment and does not
+  fan out events. This machine is read through its own Tauri transport. Session
+  reads use `workspace_id` only when the host advertises
+  `workspace_id_references_v1`; older hosts get their own root path.
+- Freshness comes from invalidations, not polling. While a peer section is open
+  the controller subscribes the peer's `@host/catalog` stream. Its
+  `host-catalog-changed` hint is surface-scoped, so only the catalog observer
+  sees it. The catalog also observes local and attached-peer lifecycle events.
+  Hints are debounced (300 ms) and coalesced into one in-flight read per device.
+  A hint whose `workspacesRevision` did not move refreshes session pages only;
+  refreshes are held while the window is hidden or a cross-device open runs and
+  run once afterwards; the device that just became rendered is not re-read;
+  catalog notifications are coalesced per task.
+  A host without the stream is re-read when the window becomes visible and
+  every 60 s while it is visible. The stream is released 30 s after the section
+  closes. A newer session read of a workspace replaces an older one in flight,
+  and a host that refuses a read is asked again how it addresses sessions.
+- A failed read keeps the last rendered catalog and offers a retry. An
+  incompatible build is listed but not read.
+
+Navigation draws a background device from its own FlowChat container, seeded
+from the catalog through the same metadata-to-Session projection a metadata
+page uses (`flowChatStore.seedSurfaceSessions`; never the rendered surface).
+Rows use the live list's hierarchy, comparator, view filters, first-level
+limit and project disclosure (window-wide, keyed by surface), so a device looks
+the same before, during and after a switch. Seeds carry no history or state
+machine; they are promoted through the normal metadata path before any open,
+and a seed that has been opened is never replaced by a later seed.
+
+The displayed row count belongs to the surface/workspace/source view and is
+published when the user expands or collapses it. Live and background lists
+read the same snapshot during replacement; an unmount-time handoff is too late
+for React's incoming render. Collapsing a workspace resets its source views;
+Collapse All resets every view. Counts are window-local presentation state.
+Disconnecting a control attachment disposes transcripts but leaves the
+independent catalog read lease intact. Disposal invalidates the projection's
+array deduplication and immediately reseeds metadata from that catalog, so
+the still-visible sidebar does not empty while waiting for another read.
+
+A cross-device open publishes a `DeviceOpenIntent` for its whole duration. While
+it is set, every device keeps its background rows (the rendered device hands
+over to its live list once, after the open, so the live list's reads never
+compete with the open), catalog refreshes are held and run once afterwards, the
+session's tab is held in front (`sceneStore.holdSessionScene`) from the click through both switch resets and session-tab reconciliation,
+and the main area shows the session's open overlay from the click on. Low-priority peer
+requests (git, search, file tree, watchers, mini apps) queued during the open
+wait in the adapter and run once it settles; session-status reconciliation
+waits likewise (held for at most 8 s, so a slow host cannot starve them), and
+`set_active_workspace` is high priority.
+
+The open is ordered by what the user waits for. On click, the session's host
+stream is subscribed directly (`prewarmRelaySessionHistory`; the
+`account_subscribe_session` relay command does not depend on the rendered
+surface), so the host reads the session while the switch runs. The session's
+history owner adopts that stream and its buffered events once the device is
+rendered; an unadopted stream closes after 30 s. The switch does not wait for
+the device's config while an open runs: it reloads in the background (the
+config cache is already scoped to the surface epoch). A host that refuses
+device-control status is not polled again on that surface.
+
+The one write the catalog sends without rendering a device is "mark all
+read": `save_session_metadata` limited to `unreadCompletion` and
+`needsUserAttention`, applied optimistically and followed by a session-page
+refresh. It touches no workspace, tool or permission.
+
+Acting on a catalog entry (open a session or assistant, new session) first
+renders its device through `switchToDevice` / `switchToLocal`. It then runs the
+local handler on the now-rendered surface. Every mutation therefore keeps
+Peer Device Mode's ownership, capability gates, permission mailboxes and surface
+fences. The catalog never mutates a host. The create dialog does the same: it
+renders the chosen device before opening the project form, so folder picking,
+recent workspaces and sources belong to that device. The personal assistant is
+always created on this machine.
+
+The Agent companion lists background-device sessions next to the rendered
+device's, labelled with their device. Opening one renders its device first;
+replying from the companion is offered only for the rendered device. A switch
+reloads the target's config and workspace catalog concurrently, unless a
+cross-device open defers the config.
+
+### Session tabs across devices
+
+The top bar keeps one tab per session (`getSessionSceneTabId` keys surface,
+workspace and session), so several sessions of one workspace and sessions of
+other devices each have their own tab; past 12 session tabs the least recently
+used idle one closes. Session tabs of every device survive a switch.
+Reconciliation retires only tabs of the rendered device whose session is gone.
+When the bar holds tabs of more than one device, it shows each device's tabs
+side by side and names the device once, ahead of its group (tabs without a
+session belong to the rendered device); a bar of one device names none. A tab
+of another device is never selected without its device: activating it runs the same cross-device open as a sidebar row, a
+pane never falls back onto it, and an open that fails or is superseded leaves
+it in the bar, unselected. Returning to a device reselects the kept tab of its
+active session.
+
 ## Cloud account sync vs Peer Remote
 
 | Concern | Account cloud sync | Peer Device Mode |
@@ -248,17 +390,17 @@ not a whitelist assembled by the login UI. Its scope is:
 | `editor`, `terminal`, `workspace` | Preferences in the global document; workspace files and machine connection records are separate |
 | `tool_permissions`, `memories` | User permission policy and memory preferences; project permission files and generated memory content are separate |
 | `mcp_servers`, `acp_clients`, `plugin`, `project` | Declarations present in the global document; external executables, installed packages and separately stored project overlays are not copied |
-| `appearance`, `font` | Appearance selection and UI font preferences; imported skin assets are stored separately |
+| `appearance`, `font` | Appearance selection and UI font preferences; imported appearance assets are stored separately |
 
 The frontend refreshes the config cache and the appearance, font and language
 runtimes after a settings-applied event. Keybindings register a path watcher
 even when their initial value came from the bootstrap hint, and an empty or
 removed override restores the registered default. Applying these preferences
-does not save them again. An unavailable imported skin keeps the persisted
+does not save them again. An unavailable imported appearance keeps the persisted
 selection and exposes the existing degraded/unavailable state.
 
 This is settings synchronization, not a user-home backup: custom Agent and Skill
-source files, `hooks.json` declarations/scripts, plugin packages, skin/pet
+source files, `hooks.json` declarations/scripts, plugin packages, appearance/pet
 assets, local credential-vault entries, SSH profiles and browser storage are
 outside this payload. A synchronized declaration or asset path does not imply
 that its dependency is installed or usable on another host. Runtime-only model
@@ -337,6 +479,16 @@ FS) and must not be mixed with Peer Device Mode.
   epochs and lifecycle cancellation around `realtime_client`; TypeScript uses
   `AccountRealtime`. Replacing an account retires its socket and pending replies.
   Transient disconnection does not destroy the Runtime's tasks or journals.
+- The Relay keeps one machine-scoped socket per `device_id`, and every host on a
+  machine shares `device_identity.json`. Hosts therefore arbitrate locally
+  (`remote_connect::routing_lease`) instead of replacing each other's socket:
+  Desktop is the primary host, CLI/TUI/daemon the secondary one. Each holds an
+  OS file lock per Relay endpoint next to the identity file. A secondary host
+  connects only while no primary holds its lock, and stands by (`Standby`
+  connection state) otherwise. The OS releases the lock when a host exits or is
+  killed, so the standing-by host reconnects within about a second. Hosts of the
+  same priority take turns. A host built before this change does not
+  arbitrate.
 - Relay `rpc-call` routes to the authenticated target's registered method and
   carries the caller's deadline (120s when omitted). The server checks account
   membership before routing. Missing acknowledgement after dispatch is an unknown
@@ -356,12 +508,42 @@ FS) and must not be mixed with Peer Device Mode.
 - Desktop `PeerDeviceTransportAdapter` orders each pending dispatch burst as
   interactive, normal, then background work. It does not maintain an independent
   in-flight count limit or reserved slot. Actual admission belongs to the Relay
-  memory budget. Its read and mutation deadlines use the same 120s
-  `DEFAULT_RPC_TIMEOUT_MS` contract as `AccountRealtime`; explicit caller
-  deadlines continue to flow to the native transport and server. Retryable reads
-  retain bounded exponential-backoff recovery. Explicitly idempotent dialog
-  submissions reuse their stable session/turn identity; ordinary mutations remain
-  single-shot because a missing acknowledgement is an unknown outcome.
+  memory budget. Mutation deadlines use the same 120s `DEFAULT_RPC_TIMEOUT_MS`
+  contract as `AccountRealtime`; explicit caller deadlines continue to flow to
+  the native transport and server. Reads keep the 120s attempt by default, so
+  slow but legitimate reads (provider model lists, usage reports, statistics,
+  large file trees, remote-workspace directories) still complete. Only a named
+  hot-path set (session and workspace lists, config hydrate, the permission
+  mailbox, app state) uses a 25s attempt inside a 60s overall deadline. Reads
+  retry only a request that was never submitted or whose reply was lost; a
+  silent host ends in a typed `peer_host_not_responding` error that the read
+  owner presents with a retry.
+  Explicitly idempotent dialog submissions reuse their stable session/turn
+  identity for up to five attempts; both hosts coalesce retries of an attempt
+  still in flight and keep a settled outcome for 15 minutes only when it was
+  accepted (a CLI failure after Runtime admission also stays cached), so an
+  explicit Retry after a transient failure runs again. The Runtime's duplicate
+  Turn id refusal for the same identity is reported as accepted. Ordinary
+  mutations remain single-shot because a missing acknowledgement is an unknown
+  outcome.
+- A Desktop host executes product commands through its webview bridge, which
+  reports readiness with `peer_host_bridge_ready`. Until then the host refuses
+  product commands with `peer_host_ui_not_ready:` (definitely not executed),
+  after waiting up to 10s for a webview that is still starting, and
+  `peer_mode_ping` reports `host_ui_ready: false`; the controller shows the host
+  as starting and polls it. A main-webview reload clears readiness again. Older
+  hosts omit the field and are treated as ready.
+- Hosts advertising `peer_attachment_status_v1` answer `peer_mode_ping` with
+  `caller_attached` for the calling controller (Desktop by route and source
+  device, CLI by the `controller_device_id` argument). A controller that is no
+  longer attached re-attaches and re-reads the rendered device's permission
+  mailbox instead of reporting a link that receives no events as ready.
+- Relay route loss on a host (a blip, a routing restart, a stopped route) only
+  clears controller delivery targets. Pending permission requests stay with the
+  Runtime; a `peer_control_detach` that leaves no attached controller fails them
+  closed, including after a route loss already removed that controller. A
+  controller whose detach fails on transport still disconnects locally and
+  retries the detach in the background, and again when the host reappears.
 - Mobile delegated-auth recovery retries only a Relay HTTP 401. A decrypted host
   application error mentioning an upstream 401 must not repeat a mutation.
   Captured account and target identities fence credential refresh and delivery.
@@ -386,7 +568,12 @@ FS) and must not be mixed with Peer Device Mode.
   lose its subscription. SSH notification consumers tolerate broadcast lag and
   read the retained cursor. Controllers fetch bounded replay pages and render
   them in their terminal surface. Account retirement stops that publisher's
-  notification observers without terminating the PTY.
+  notification observers without terminating the PTY. `terminal-exit` and
+  `terminal-closed` on the same stream report the PTY lifecycle; an older CLI
+  host omits them and the controller learns of a removed session from the
+  session list. Hosts advertise this path as `terminal_cursor_replay_v1`; the
+  Desktop controller (`PeerTerminalReplay`) falls back to `host_type` for older
+  CLI hosts. Desktop hosts keep fanning out `terminal_event`.
 - During Peer Mode, controller-local SSH maintenance and selected background
   editor/Git/search refreshes retain their existing noise-reduction policy.
   These UI refresh policies are separate from durable session synchronization.

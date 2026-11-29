@@ -6,13 +6,13 @@
 
 #[cfg(feature = "workspace-runtime")]
 pub(crate) mod bootstrap; // Workspace persona bootstrap helpers
-#[cfg(feature = "canvas-runtime")]
-pub mod canvas; // Canvas service compatibility facade
 pub mod config; // Config management
 #[cfg(feature = "agent-runtime")]
 pub(crate) mod coordination_persistence;
 #[cfg(all(feature = "agent-runtime", feature = "scheduled-jobs"))]
 pub mod cron; // Scheduled jobs
+#[cfg(feature = "decision-model-credentials")]
+pub mod decision_model; // Shared decision-model connection and credentials
 #[cfg(feature = "dispatch-store")]
 pub mod dispatch; // Outbound dispatch observer index and target contracts
 #[cfg(feature = "filesystem")]
@@ -20,6 +20,9 @@ pub mod filesystem; // FileSystem management
 #[cfg(feature = "git")]
 pub mod git; // Git service
 pub mod i18n; // I18n service
+#[cfg(feature = "the-host")]
+pub mod the_host; // TheHost subject work-case ledger and blacklist audit
+
 #[cfg(feature = "agent-runtime")]
 pub(crate) mod instruction_context; // Workspace instruction file prompt helpers
 #[cfg(feature = "mcp-runtime")]
@@ -66,8 +69,6 @@ pub use terminal_core as terminal;
 // Re-export main components.
 #[cfg(feature = "workspace-runtime")]
 pub use bootstrap::reset_workspace_persona_files_to_default;
-#[cfg(feature = "canvas-runtime")]
-pub use canvas::{CanvasMemoryStore, CanvasService};
 pub use config::{ConfigManager, ConfigProvider, ConfigService};
 #[cfg(all(feature = "agent-runtime", feature = "scheduled-jobs"))]
 pub use cron::{
@@ -134,6 +135,8 @@ pub use system::{
     check_command, check_commands, run_command, run_command_simple, CheckCommandResult,
     CommandOutput, SystemError,
 };
+#[cfg(feature = "the-host")]
+pub use the_host::{get_global_the_host_service, set_global_the_host_service, TheHostService};
 #[cfg(feature = "agent-runtime")]
 pub use token_usage::{
     ModelTokenStats, SessionTokenStats, TimeRange, TokenUsageQuery, TokenUsageRecord,

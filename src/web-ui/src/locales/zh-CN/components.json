@@ -52,7 +52,11 @@
     "copyFilePath": "复制文件路径"
   },
   "imageLightbox": {
-    "label": "图片预览"
+    "label": "图片预览",
+    "copy": "复制图片",
+    "copySuccess": "图片已复制到剪贴板",
+    "copyFailed": "复制图片失败",
+    "copyCrossOrigin": "无法在此复制来自其他网站的图片"
   },
   "mermaidBlock": {
     "renderFailed": "图表渲染失败",
@@ -340,6 +344,7 @@
     "close": "关闭",
     "closeBtwTitle": "关闭侧问？",
     "confirmCloseBtw": "关闭后对话将消失，无法恢复。",
+    "skipCloseBtwConfirmation": "不再提示",
     "saveBtwAsFork": "保存为 Fork 会话",
     "saveBtwFailed": "保存失败，侧问已保留，请重试。",
     "closeBtwFailed": "暂时无法关闭侧问，标签页已保留，请重试。",
@@ -586,11 +591,9 @@
     "dropBottom": "下",
     "dropCenter": "放置",
     "empty": {
-      "title": "在会话旁打开工作内容",
-      "description": "文件、终端和预览都会显示在这里。",
-      "currentHost": "当前主机",
-      "workspaceUnavailable": "此工作区已断开连接。重新连接后可浏览文件或新建终端。",
-      "selectWorkspace": "选择工作区后可浏览文件或新建终端。",
+      "title": "暂无打开的内容",
+      "workspaceUnavailable": "工作区已断开，请重新连接。",
+      "selectWorkspace": "请先选择工作区。",
       "browseFiles": "浏览文件",
       "newTerminal": "新建终端",
       "reopen": "重新打开 {{title}}"
@@ -669,6 +672,8 @@
     "loading": "加载中…",
     "loadFailed": "无法加载此卡片。",
     "unsupportedTemplate": "此卡片需要更新版本的 OpenBitFun。",
+    "stackingFailed": "无法切换显示模式：{{error}}",
+    "pinRecoveryFailed": "无法将此卡片保持在桌面上，已改为普通窗口显示。可在菜单中重新固定。",
     "updated": "更新于{{time}}",
     "updatedWithWarning": "更新于{{time}}，部分数据可能缺失",
     "refreshFailed": "刷新失败：{{error}}",
@@ -677,7 +682,8 @@
       "refresh": "刷新",
       "openLink": "打开链接",
       "openSession": "打开来源会话",
-      "alwaysOnTop": "保持置顶",
+      "alwaysOnTop": "全局置顶",
+      "desktopPinned": "固定桌面",
       "hide": "隐藏卡片",
       "delete": "删除卡片"
     },

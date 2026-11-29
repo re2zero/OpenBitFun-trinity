@@ -35,6 +35,8 @@ server = [
     "openbitfun-core/tools-browser-web",
     "openbitfun-core/tools-computer-use",
     "openbitfun-core/tools-image-analysis",
+    "openbitfun-core/tools-image-generation",
+    "openbitfun-core/tools-office-documents",
     "openbitfun-core/tools-agent-control",
 ]
 
@@ -65,7 +67,9 @@ uuid = { workspace = true }
 sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+openbitfun-core = { path = "../../assembly/core", features = ["test-support"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

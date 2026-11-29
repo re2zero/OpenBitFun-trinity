@@ -2,15 +2,16 @@
 
 use crate::agentic::agents::{get_agent_registry, AgentToolPolicyOverrides};
 use crate::agentic::tools::framework::{Tool, ToolExposure, ToolResult};
+use crate::agentic::tools::implementations::agent_collaboration::with_collaboration_model_policy;
 use crate::agentic::tools::registry::{get_global_tool_registry, ToolRef};
 use crate::agentic::tools::tool_context_runtime::ToolUseContext;
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use crate::util::types::ToolDefinition;
 #[cfg(feature = "ptc-runtime")]
 use openbitfun_agent_tools::{
-    ptc_run_code_description, ptc_run_code_input_schema,
-    render_ptc_tool_calling_guide_with_options, render_ptc_typescript_sdk_with_options,
-    PtcToolContract, PTC_RUN_CODE_TOOL_NAME, PTC_TOOL_PRESENTATION_CONTEXT_KEY,
+    ptc_run_code_description_for_language, ptc_run_code_input_schema_for_language,
+    render_ptc_sdk_with_options, render_ptc_tool_calling_guide_for_language, PtcToolContract,
+    PTC_LANGUAGE_CONTEXT_KEY, PTC_RUN_CODE_TOOL_NAME, PTC_TOOL_PRESENTATION_CONTEXT_KEY,
     PTC_TOOL_PRESENTATION_MODE,
 };
 use openbitfun_agent_tools::{
@@ -20,6 +21,8 @@ use openbitfun_agent_tools::{
     ToolCatalogRuntime, ToolCatalogSnapshotProvider, ToolManifestDefinition,
     CALL_DEFERRED_TOOL_NAME, GET_TOOL_SPEC_TOOL_NAME,
 };
+#[cfg(feature = "ptc-runtime")]
+use openbitfun_core_types::PtcLanguage;
 use serde::Serialize;
 #[cfg(feature = "ptc-runtime")]
 use serde_json::json;
@@ -55,19 +58,22 @@ pub struct ToolInfoDto {
 /// same `dynamic_tool_info`. Desktop now delegates here; CLI reuses the same
 /// path so the two hosts never drift.
 pub async fn build_tool_info(tool: &Arc<dyn Tool>) -> ToolInfoDto {
-    let description = tool
-        .description()
-        .await
-        .unwrap_or_else(|_| "No description available".to_string());
-    ToolInfoDto {
-        name: tool.name().to_string(),
-        description,
-        input_schema: tool.input_schema_for_model().await,
-        output_schema: tool.output_schema(),
-        is_readonly: tool.is_readonly(),
-        is_concurrency_safe: tool.is_concurrency_safe(None),
-        dynamic_info: tool.dynamic_tool_info(),
-    }
+    with_collaboration_model_policy(async {
+        let description = tool
+            .description()
+            .await
+            .unwrap_or_else(|_| "No description available".to_string());
+        ToolInfoDto {
+            name: tool.name().to_string(),
+            description,
+            input_schema: tool.input_schema_for_model().await,
+            output_schema: tool.output_schema(),
+            is_readonly: tool.is_readonly(),
+            is_concurrency_safe: tool.is_concurrency_safe(None),
+            dynamic_info: tool.dynamic_tool_info(),
+        }
+    })
+    .await
 }
 
 /// Build the catalog DTO for every tool in the global registry, in registry
@@ -337,45 +343,49 @@ pub(crate) async fn resolve_product_tool_manifest(
     exposure_overrides: &AgentToolPolicyOverrides,
     context: &ToolUseContext,
 ) -> ContextualToolManifest<dyn Tool> {
-    let (mut allowed_tools, exposure_overrides) =
-        ProductToolCatalogProvider::resolve_manifest_inputs(
-            allowed_tools,
-            exposure_overrides,
+    with_collaboration_model_policy(async {
+        let (mut allowed_tools, exposure_overrides) =
+            ProductToolCatalogProvider::resolve_manifest_inputs(
+                allowed_tools,
+                exposure_overrides,
+                context,
+            );
+        let tool_snapshot = contextual_tool_snapshot(context).await;
+        append_selected_plugin_tool_names(&mut allowed_tools, &tool_snapshot, context).await;
+        let mut manifest = resolve_contextual_tool_manifest(
+            &tool_snapshot,
+            &allowed_tools,
+            &exposure_overrides,
             context,
-        );
-    let tool_snapshot = contextual_tool_snapshot(context).await;
-    append_selected_plugin_tool_names(&mut allowed_tools, &tool_snapshot, context).await;
-    let mut manifest = resolve_contextual_tool_manifest(
-        &tool_snapshot,
-        &allowed_tools,
-        &exposure_overrides,
-        context,
-        GET_TOOL_SPEC_TOOL_NAME,
-    )
-    .await;
+            GET_TOOL_SPEC_TOOL_NAME,
+        )
+        .await;
 
-    #[cfg(feature = "ptc-runtime")]
-    if context_is_ptc_mode(context) {
-        // PTC keeps deferred tools out of the initial full schema. Their
-        // generated SDK is attached to the prompt reminder by the resolved
-        // manifest facade below.
-        manifest.tool_definitions = vec![ToolManifestDefinition::new(
-            PTC_RUN_CODE_TOOL_NAME,
-            ptc_run_code_description(),
-            ptc_run_code_input_schema(),
-        )];
-        if !manifest
-            .allowed_tool_names
-            .iter()
-            .any(|name| name == PTC_RUN_CODE_TOOL_NAME)
-        {
-            manifest
+        #[cfg(feature = "ptc-runtime")]
+        if context_is_ptc_mode(context) {
+            // PTC keeps deferred tools out of the initial full schema. Their
+            // generated SDK is attached to the prompt reminder by the resolved
+            // manifest facade below.
+            let language = ptc_language(context);
+            manifest.tool_definitions = vec![ToolManifestDefinition::new(
+                PTC_RUN_CODE_TOOL_NAME,
+                ptc_run_code_description_for_language(language),
+                ptc_run_code_input_schema_for_language(language),
+            )];
+            if !manifest
                 .allowed_tool_names
-                .push(PTC_RUN_CODE_TOOL_NAME.to_string());
+                .iter()
+                .any(|name| name == PTC_RUN_CODE_TOOL_NAME)
+            {
+                manifest
+                    .allowed_tool_names
+                    .push(PTC_RUN_CODE_TOOL_NAME.to_string());
+            }
         }
-    }
 
-    manifest
+        manifest
+    })
+    .await
 }
 
 #[cfg(feature = "ptc-runtime")]
@@ -389,6 +399,22 @@ fn context_is_ptc_mode(context: &ToolUseContext) -> bool {
             .agent_type
             .as_deref()
             .is_some_and(|agent| agent.eq_ignore_ascii_case("PTC"))
+}
+
+#[cfg(feature = "ptc-runtime")]
+fn ptc_language(context: &ToolUseContext) -> PtcLanguage {
+    context
+        .custom_data
+        .get(PTC_LANGUAGE_CONTEXT_KEY)
+        .and_then(Value::as_str)
+        .map(|language| {
+            if language.eq_ignore_ascii_case("python") {
+                PtcLanguage::Python
+            } else {
+                PtcLanguage::TypeScript
+            }
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(feature = "ptc-runtime")]
@@ -536,46 +562,51 @@ pub(crate) async fn resolve_product_resolved_tool_manifest(
     exposure_overrides: &AgentToolPolicyOverrides,
     context: &ToolUseContext,
 ) -> ResolvedToolManifest {
-    let contextual_manifest =
-        resolve_product_tool_manifest(allowed_tools, exposure_overrides, context).await;
-    #[cfg(feature = "ptc-runtime")]
-    let ptc_tool_calling_guide = if context_is_ptc_mode(context) {
-        let include_deferred_tool_apis =
-            ProductToolCatalogProvider::deferred_tool_loading_enabled(context)
-                && !contextual_manifest.deferred_tool_names.is_empty();
-        let mut ptc_tools = contextual_manifest.direct_tools.clone();
-        for tool in &contextual_manifest.deferred_tools {
-            if !ptc_tools
-                .iter()
-                .any(|existing| existing.name() == tool.name())
-            {
-                ptc_tools.push(tool.clone());
+    with_collaboration_model_policy(async {
+        let contextual_manifest =
+            resolve_product_tool_manifest(allowed_tools, exposure_overrides, context).await;
+        #[cfg(feature = "ptc-runtime")]
+        let ptc_tool_calling_guide = if context_is_ptc_mode(context) {
+            let include_deferred_tool_apis =
+                ProductToolCatalogProvider::deferred_tool_loading_enabled(context)
+                    && !contextual_manifest.deferred_tool_names.is_empty();
+            let mut ptc_tools = contextual_manifest.direct_tools.clone();
+            for tool in &contextual_manifest.deferred_tools {
+                if !ptc_tools
+                    .iter()
+                    .any(|existing| existing.name() == tool.name())
+                {
+                    ptc_tools.push(tool.clone());
+                }
             }
-        }
-        let contracts = build_ptc_contracts(
-            &ptc_tools,
-            &contextual_manifest.deferred_tool_names,
-            context,
-        )
-        .await;
-        let sdk_source =
-            render_ptc_typescript_sdk_with_options(&contracts, include_deferred_tool_apis);
-        Some(render_ptc_tool_calling_guide_with_options(
-            &sdk_source,
-            include_deferred_tool_apis,
-        ))
-    } else {
-        None
-    };
+            let contracts = build_ptc_contracts(
+                &ptc_tools,
+                &contextual_manifest.deferred_tool_names,
+                context,
+            )
+            .await;
+            let language = ptc_language(context);
+            let sdk_source =
+                render_ptc_sdk_with_options(&contracts, language, include_deferred_tool_apis);
+            Some(render_ptc_tool_calling_guide_for_language(
+                &sdk_source,
+                language,
+                include_deferred_tool_apis,
+            ))
+        } else {
+            None
+        };
 
-    let mut manifest: ResolvedToolManifest = contextual_manifest.into();
-    let provider = ProductToolCatalogProvider;
-    manifest.catalog_generation = provider.catalog_generation().await;
-    #[cfg(feature = "ptc-runtime")]
-    {
-        manifest.ptc_tool_calling_guide = ptc_tool_calling_guide;
-    }
-    manifest
+        let mut manifest: ResolvedToolManifest = contextual_manifest.into();
+        let provider = ProductToolCatalogProvider;
+        manifest.catalog_generation = provider.catalog_generation().await;
+        #[cfg(feature = "ptc-runtime")]
+        {
+            manifest.ptc_tool_calling_guide = ptc_tool_calling_guide;
+        }
+        manifest
+    })
+    .await
 }
 
 pub(crate) async fn resolve_product_readonly_enabled_tools() -> Vec<ToolRef> {
@@ -585,15 +616,34 @@ pub(crate) async fn resolve_product_readonly_enabled_tools() -> Vec<ToolRef> {
         .await
 }
 
+#[cfg(feature = "ptc-runtime")]
+pub(crate) async fn resolve_product_deferred_tool_detail(
+    name: &str,
+    context: &ToolUseContext,
+) -> Result<openbitfun_agent_tools::GetToolSpecDetail, String> {
+    with_collaboration_model_policy(
+        openbitfun_agent_tools::resolve_get_tool_spec_detail_from_provider(
+            &ProductToolCatalogProvider,
+            name,
+            context,
+            GET_TOOL_SPEC_TOOL_NAME,
+        ),
+    )
+    .await
+}
+
 pub(crate) async fn resolve_product_get_tool_spec_results(
     input: &Value,
     context: &ToolUseContext,
     get_tool_spec_tool_name: &str,
 ) -> Result<Vec<ToolResult>, GetToolSpecExecutionError> {
-    let provider = ProductToolCatalogProvider;
-    GetToolSpecRuntime::new(&provider, get_tool_spec_tool_name)
-        .call_results(input, &context.loaded_deferred_tool_specs, context)
-        .await
+    with_collaboration_model_policy(async {
+        let provider = ProductToolCatalogProvider;
+        GetToolSpecRuntime::new(&provider, get_tool_spec_tool_name)
+            .call_results(input, &context.loaded_deferred_tool_specs, context)
+            .await
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -615,12 +665,12 @@ mod tests {
     use crate::agentic::tools::ToolRuntimeRestrictions;
     #[cfg(feature = "external-sources")]
     use crate::agentic::WorkspaceBinding;
-    #[cfg(feature = "ptc-runtime")]
-    use openbitfun_agent_tools::PTC_TOOL_PRESENTATION_CONTEXT_KEY;
     use openbitfun_agent_tools::{
         GetToolSpecCatalogProvider, ToolCatalogSnapshotProvider, CALL_DEFERRED_TOOL_NAME,
         GET_TOOL_SPEC_TOOL_NAME, PTC_RUN_CODE_TOOL_NAME,
     };
+    #[cfg(feature = "ptc-runtime")]
+    use openbitfun_agent_tools::{PTC_LANGUAGE_CONTEXT_KEY, PTC_TOOL_PRESENTATION_CONTEXT_KEY};
     use serde_json::{json, Value};
     use std::collections::HashMap;
     #[cfg(feature = "external-sources")]
@@ -722,6 +772,7 @@ mod tests {
             dialog_turn_id: None,
             workspace: None,
             loaded_deferred_tool_specs: Vec::new(),
+            model_client: None,
             primary_model_facts: tool_runtime::context::PrimaryModelFacts::default(),
             custom_data: HashMap::new(),
             computer_use_host: None,
@@ -812,6 +863,47 @@ mod tests {
             .expect("resolved PTC manifest should carry the SDK guide");
         assert!(guide.starts_with("# Tool Calling Guide\n"));
         assert!(guide.contains("ToolArgsMap"));
+        assert!(guide.contains("SessionHistory"));
+    }
+
+    #[cfg(feature = "ptc-runtime")]
+    #[tokio::test]
+    async fn resolved_python_ptc_manifest_uses_python_schema_and_guide() {
+        let mut context = tool_context(Some("Standard"));
+        context.custom_data.insert(
+            PTC_TOOL_PRESENTATION_CONTEXT_KEY.to_string(),
+            Value::String("ptc".to_string()),
+        );
+        context.custom_data.insert(
+            PTC_LANGUAGE_CONTEXT_KEY.to_string(),
+            Value::String("python".to_string()),
+        );
+        let manifest = resolve_product_resolved_tool_manifest(
+            &["Read".to_string(), "SessionHistory".to_string()],
+            &AgentToolPolicyOverrides::default(),
+            &context,
+        )
+        .await;
+        let run_code = manifest
+            .tool_definitions
+            .iter()
+            .find(|definition| definition.name == PTC_RUN_CODE_TOOL_NAME)
+            .expect("Python PTC manifest should expose RunCode");
+        assert!(run_code.description.contains("Python program"));
+        assert!(run_code
+            .description
+            .contains("Do not emit TypeScript/JavaScript"));
+        assert_eq!(run_code.parameters["properties"]["code"]["type"], "string");
+        assert_eq!(
+            run_code.parameters["properties"]["code"]["description"],
+            "Python source code executed inside an existing async function. Use top-level `await`; do not call `asyncio.run`."
+        );
+        let guide = manifest
+            .ptc_tool_calling_guide
+            .as_deref()
+            .expect("Python PTC manifest should carry the SDK guide");
+        assert!(guide.contains("Python program"));
+        assert!(guide.contains("tools.get_tool_spec"));
         assert!(guide.contains("SessionHistory"));
     }
 
@@ -1375,44 +1467,6 @@ mod tests {
                 .contains("already fully defined in the available tool list"),
             "unexpected assistant text: {result_for_assistant:?}"
         );
-    }
-
-    #[cfg(feature = "product-full")]
-    #[tokio::test]
-    async fn product_agentic_manifest_keeps_canvas_tools_opt_in() {
-        let policy = crate::agentic::agents::get_agent_registry()
-            .get_agent_tool_policy("Standard", None)
-            .await;
-        let manifest = resolve_product_resolved_tool_manifest(
-            &policy.allowed_tools,
-            &policy.exposure_overrides,
-            &tool_context(Some("Standard")),
-        )
-        .await;
-
-        assert!(!manifest
-            .allowed_tool_names
-            .contains(&"CreateCanvas".to_string()));
-        assert!(!manifest
-            .allowed_tool_names
-            .contains(&"PatchCanvas".to_string()));
-        assert!(manifest
-            .allowed_tool_names
-            .contains(&"ReviewPlatform".to_string()));
-        assert!(manifest
-            .allowed_tool_names
-            .contains(&"OpenBitFunControl".to_string()));
-        assert!(manifest
-            .deferred_tool_names
-            .contains(&"ReviewPlatform".to_string()));
-        assert!(!manifest
-            .tool_definitions
-            .iter()
-            .any(|tool| tool.name == "CreateCanvas"));
-        assert!(manifest
-            .tool_definitions
-            .iter()
-            .any(|tool| tool.name == "OpenBitFunControl"));
     }
 
     #[tokio::test]

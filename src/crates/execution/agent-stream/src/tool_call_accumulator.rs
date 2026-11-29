@@ -507,15 +507,11 @@ impl PendingToolCalls {
                 } else {
                     pending.append_arguments(&arguments);
                 }
-                let tool_name = pending.tool_name().to_string();
-                let params_chunk = arguments;
-                if !params_chunk.is_empty() {
-                    outcome.params_partial = Some(ToolCallParamsChunk {
-                        tool_id: pending.tool_id().to_string(),
-                        tool_name,
-                        params_chunk,
-                    });
-                }
+                outcome.params_partial = Some(ToolCallParamsChunk {
+                    tool_id: pending.tool_id().to_string(),
+                    tool_name: pending.tool_name().to_string(),
+                    params_chunk: arguments,
+                });
             }
         }
 

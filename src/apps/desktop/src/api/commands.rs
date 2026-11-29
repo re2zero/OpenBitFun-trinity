@@ -10,9 +10,10 @@ use crate::api::path_target::{
 };
 use crate::api::search_api::{
     build_content_search_request, group_search_results, prepare_content_search_runner,
-    remote_content_search_refusal, remote_content_search_refusal_message,
+    remote_content_search_refusal_message, remote_content_search_target,
     search_file_contents_via_workspace_search, search_metadata_from_content_result,
-    should_use_workspace_search, SearchMetadataResponse,
+    search_remote_contents, should_use_workspace_search, RemoteContentSearchQuery,
+    SearchMetadataResponse,
 };
 use crate::api::workspace_activation::spawn_workspace_background_warmup;
 use crate::startup_trace::DesktopStartupTrace;
@@ -380,6 +381,10 @@ pub struct OpenWorkspaceRequest {
     pub remote_connection_id: Option<String>,
 }
 
+fn default_promote_if_opened() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenRemoteWorkspaceRequest {
@@ -393,6 +398,11 @@ pub struct OpenRemoteWorkspaceRequest {
     /// connection to `connection_id`.
     #[serde(default)]
     pub rebind_connection: bool,
+    /// Move an already-opened record to the front of the project section.
+    /// Legacy callers omit this field and keep the explicit-open default (`true`);
+    /// background SSH restore sets `false` so reconnecting does not reorder rows.
+    #[serde(default = "default_promote_if_opened")]
+    pub promote_if_opened: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -472,6 +482,14 @@ pub struct TestAIConfigConnectionRequest {
 #[derive(Debug, Deserialize)]
 pub struct ListAIModelsByConfigRequest {
     pub config: openbitfun_core::service::config::types::AIModelConfig,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TestImageGenerationServiceRequest {
+    /// Draft service, not necessarily saved yet.
+    pub service: openbitfun_core::service::config::types::ImageServiceConfig,
+    /// Optional subject override for the check prompt.
+    pub prompt: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1108,6 +1126,7 @@ async fn create_transient_ai_client_for_config(
     );
 
     let mut ai_config: openbitfun_core::util::types::AIConfig = model_config
+        .clone()
         .try_into()
         .map_err(|e| format!("Failed to convert configuration: {}", e))?;
     let skip_ssl_verify = ai_config.skip_ssl_verify;
@@ -1131,7 +1150,7 @@ async fn create_transient_ai_client_for_config(
     .await
     .map_err(|e| format!("Failed to resolve subscription auth: {}", e))?;
 
-    Ok(
+    let client =
         openbitfun_core::infrastructure::ai::client_factory::apply_subscription_request_profile(
             &auth,
             openbitfun_core::infrastructure::ai::AIClient::new_with_runtime_options(
@@ -1139,7 +1158,13 @@ async fn create_transient_ai_client_for_config(
                 proxy_config,
                 stream_options,
             ),
-        ),
+        );
+    Ok(
+        openbitfun_core::infrastructure::ai::client_factory::apply_model_default_reasoning(
+            client,
+            &model_config,
+        )
+        .await,
     )
 }
 
@@ -1149,6 +1174,13 @@ pub async fn test_ai_config_connection(
     request: TestAIConfigConnectionRequest,
 ) -> Result<openbitfun_core::util::types::ConnectionTestResult, String> {
     let model_name = request.config.name.clone();
+    if let Some(result) = openbitfun_core::agentic::execution::round_model_routing::configuration::test_configured_router_connection(&request.config)
+        .await.map_err(|error| error.to_string())?
+    {
+        info!("Router model connection test completed: model={}, success={}, response_time={}ms",
+            model_name, result.success, result.response_time_ms);
+        return Ok(result);
+    }
     let supports_image_input = request.config.capabilities.iter().any(|cap| {
         matches!(
             cap,
@@ -1236,6 +1268,35 @@ pub async fn test_ai_config_connection(
             Err(format!("Connection test failed: {}", e))
         }
     }
+}
+
+/// Runs one real generation against an image service draft so the settings page
+/// can confirm the dialect, credentials and endpoint actually work together.
+#[tauri::command]
+pub async fn test_image_generation_service(
+    request: TestImageGenerationServiceRequest,
+) -> Result<openbitfun_core::agentic::image_generation::ImageServiceTestOutcome, String> {
+    const DEFAULT_PROMPT: &str =
+        "A cute minimalist mascot icon with a rounded-rectangle body, two small friendly oval eyes, and a short top antenna ending in a round joystick knob. Use a playful, harmonious color palette selected randomly for each generation, with no fixed colors. Centered composition, clean uncluttered background, polished product illustration.";
+
+    let prompt = request
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+        .unwrap_or(DEFAULT_PROMPT);
+    let dialect = request.service.dialect;
+    let service_id = request.service.id.clone();
+
+    let outcome =
+        openbitfun_core::agentic::image_generation::test_service(&request.service, prompt).await;
+
+    info!(
+        "Image generation service test completed: service={}, dialect={:?}, success={}, elapsed={}ms",
+        service_id, dialect, outcome.success, outcome.elapsed_ms
+    );
+
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -1352,7 +1413,7 @@ pub async fn open_remote_workspace(
     request: OpenRemoteWorkspaceRequest,
 ) -> Result<WorkspaceInfoDto, String> {
     use openbitfun_core::service::remote_ssh::normalize_remote_workspace_path;
-    use openbitfun_core::service::remote_ssh::workspace_state::remote_workspace_stable_id;
+    use openbitfun_core::service::remote_ssh::workspace_state::remote_workspace_stable_id_for_connection;
     use openbitfun_core::service::workspace::{
         remote_workspace_connection_conflict_message, RemoteConnectionRebind,
         WorkspaceCreateOptions,
@@ -1421,7 +1482,11 @@ pub async fn open_remote_workspace(
         request.connection_name.clone()
     });
 
-    let stable_workspace_id = remote_workspace_stable_id(&ssh_host, &remote_path);
+    let stable_workspace_id = remote_workspace_stable_id_for_connection(
+        &ssh_host,
+        Some(&request.connection_id),
+        &remote_path,
+    );
 
     let display_name = remote_path
         .split('/')
@@ -1436,6 +1501,7 @@ pub async fn open_remote_workspace(
         },
         auto_set_current: true,
         add_to_recent: true,
+        promote_if_opened: request.promote_if_opened,
         workspace_kind: WorkspaceKind::Remote,
         assistant_id: None,
         display_name: Some(display_name),
@@ -1588,6 +1654,38 @@ pub async fn set_primary_assistant_workspace(
     Ok(WorkspaceInfoDto::from_workspace_info(&workspace))
 }
 
+/// How deleting an assistant workspace record may touch its directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssistantWorkspaceDirectoryPlan {
+    /// Managed layout (current or legacy): delete the directory when present.
+    DeleteDirectoryWhenPresent,
+    /// The directory does not exist: remove the registry entry only.
+    RegistryEntryOnly,
+}
+
+/// Guards `delete_assistant_workspace` against deleting arbitrary directories.
+///
+/// Existing directories outside the managed assistant roots (the current
+/// layout and the pre-rename layout left behind by the brand migration) are
+/// refused; a record whose directory is already gone resolves to a
+/// registry-only cleanup.
+fn assistant_workspace_directory_plan(
+    path: &Path,
+    is_managed_path: bool,
+) -> Result<AssistantWorkspaceDirectoryPlan, String> {
+    if is_managed_path {
+        return Ok(AssistantWorkspaceDirectoryPlan::DeleteDirectoryWhenPresent);
+    }
+    if path.exists() {
+        Err(format!(
+            "Workspace path is not a managed assistant workspace: {}",
+            path.display()
+        ))
+    } else {
+        Ok(AssistantWorkspaceDirectoryPlan::RegistryEntryOnly)
+    }
+}
+
 #[tauri::command]
 pub async fn delete_assistant_workspace(
     state: State<'_, AppState>,
@@ -1615,15 +1713,11 @@ pub async fn delete_assistant_workspace(
         return Err("Primary assistant workspace cannot be deleted".to_string());
     }
 
-    if !state
+    let is_managed_path = state
         .workspace_service
-        .is_assistant_workspace_path(&workspace_info.root_path)
-    {
-        return Err(format!(
-            "Workspace path is not a managed assistant workspace: {}",
-            workspace_info.root_path.display()
-        ));
-    }
+        .is_manageable_assistant_workspace_path(&workspace_info.root_path);
+    let directory_plan =
+        assistant_workspace_directory_plan(&workspace_info.root_path, is_managed_path)?;
 
     let is_active_workspace = state
         .workspace_service
@@ -1642,11 +1736,26 @@ pub async fn delete_assistant_workspace(
 
     let workspace_path = workspace_info.root_path.to_string_lossy().to_string();
 
-    state
-        .filesystem_service
-        .delete_directory(&workspace_path, true)
-        .await
-        .map_err(|e| format!("Failed to delete assistant workspace files: {}", e))?;
+    // Re-check presence so a directory that disappears between the guard and
+    // the deletion still resolves as a registry-only cleanup.
+    let delete_files = matches!(
+        directory_plan,
+        AssistantWorkspaceDirectoryPlan::DeleteDirectoryWhenPresent
+    ) && workspace_info.root_path.exists();
+
+    if delete_files {
+        state
+            .filesystem_service
+            .delete_directory(&workspace_path, true)
+            .await
+            .map_err(|e| format!("Failed to delete assistant workspace files: {}", e))?;
+    } else {
+        info!(
+            "Assistant workspace directory is missing; removing registry entry only: workspace_id={}, path={}",
+            request.workspace_id,
+            workspace_info.root_path.display()
+        );
+    }
 
     state
         .workspace_service
@@ -1736,6 +1845,69 @@ async fn clear_directory_contents(directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
+mod assistant_workspace_delete_tests {
+    use super::{assistant_workspace_directory_plan, AssistantWorkspaceDirectoryPlan};
+
+    #[test]
+    fn managed_paths_may_delete_even_when_the_directory_is_missing() {
+        let temp = tempfile::tempdir().expect("temp root");
+        let missing = temp.path().join("workspace-44e0e781");
+
+        assert_eq!(
+            assistant_workspace_directory_plan(&missing, true),
+            Ok(AssistantWorkspaceDirectoryPlan::DeleteDirectoryWhenPresent)
+        );
+    }
+
+    #[test]
+    fn unmanaged_existing_directories_are_refused() {
+        let temp = tempfile::tempdir().expect("temp root");
+        let unmanaged = temp.path().join("Documents").join("foo");
+        std::fs::create_dir_all(&unmanaged).expect("create unmanaged directory");
+
+        let error = assistant_workspace_directory_plan(&unmanaged, false)
+            .expect_err("an existing unmanaged directory must be refused");
+
+        assert!(error.starts_with("Workspace path is not a managed assistant workspace"));
+        assert!(error.contains(&unmanaged.to_string_lossy().to_string()));
+        assert!(unmanaged.exists(), "the guard must not delete anything");
+    }
+
+    #[test]
+    fn unmanaged_missing_records_resolve_to_registry_only_cleanup() {
+        let temp = tempfile::tempdir().expect("temp root");
+        let orphan = temp.path().join("missing-root").join("workspace-44e0e781");
+
+        assert_eq!(
+            assistant_workspace_directory_plan(&orphan, false),
+            Ok(AssistantWorkspaceDirectoryPlan::RegistryEntryOnly)
+        );
+    }
+
+    #[test]
+    fn open_remote_workspace_request_defaults_promote_if_opened_for_legacy_payloads() {
+        let legacy: super::OpenRemoteWorkspaceRequest = serde_json::from_value(serde_json::json!({
+            "remotePath": "/srv/app",
+            "connectionId": "ssh-prod",
+            "connectionName": "Prod",
+        }))
+        .expect("legacy payload should deserialize");
+        assert!(legacy.promote_if_opened);
+        assert!(!legacy.rebind_connection);
+
+        let background_restore: super::OpenRemoteWorkspaceRequest =
+            serde_json::from_value(serde_json::json!({
+                "remotePath": "/srv/app",
+                "connectionId": "ssh-prod",
+                "connectionName": "Prod",
+                "promoteIfOpened": false,
+            }))
+            .expect("background restore payload should deserialize");
+        assert!(!background_restore.promote_if_opened);
+    }
+}
+
 #[tauri::command]
 pub async fn reset_assistant_workspace(
     state: State<'_, AppState>,
@@ -1757,7 +1929,7 @@ pub async fn reset_assistant_workspace(
 
     if !state
         .workspace_service
-        .is_assistant_workspace_path(&workspace_info.root_path)
+        .is_manageable_assistant_workspace_path(&workspace_info.root_path)
     {
         return Err(format!(
             "Workspace path is not a managed assistant workspace: {}",
@@ -3123,7 +3295,7 @@ pub async fn reset_workspace_persona_files(
     };
 
     if workspace.workspace_kind != WorkspaceKind::Assistant
-        || !service.is_assistant_workspace_path(&workspace.root_path)
+        || !service.is_manageable_assistant_workspace_path(&workspace.root_path)
     {
         return Err(format!(
             "Workspace {} is not a managed assistant workspace",
@@ -4837,31 +5009,26 @@ pub async fn search_files(
         request.search_content && should_use_workspace_search(&state, &workspace).await;
     let result = if request.search_content {
         if workspace.workspace_kind == WorkspaceKind::Remote {
-            if !use_workspace_search {
-                Err(
-                    remote_content_search_refusal(&state, "search_files", &workspace)
-                        .await
-                        .unwrap_or_else(|| {
-                            remote_content_search_refusal_message(
-                                "search_files",
-                                &request.root_path,
-                                "remote workspace search is unavailable",
-                            )
-                        }),
-                )
-            } else {
-                search_file_contents_via_workspace_search(
-                    &state,
-                    &workspace,
-                    &request.pattern,
-                    request.case_sensitive,
-                    request.use_regex,
-                    request.whole_word,
-                    max_results,
-                )
-                .await
-                .map(|result| result.outcome.results)
-            }
+            let outcome = match remote_content_search_target(&state, &workspace).await {
+                Ok(target) => {
+                    search_remote_contents(
+                        target,
+                        RemoteContentSearchQuery {
+                            pattern: request.pattern.clone(),
+                            case_sensitive: request.case_sensitive,
+                            use_regex: request.use_regex,
+                            whole_word: request.whole_word,
+                            limit: max_results,
+                            cancel_flag: cancel_flag.clone(),
+                        },
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            outcome.map(|outcome| outcome.results).map_err(|error| {
+                remote_content_search_refusal_message("search_files", &request.root_path, &error)
+            })
         } else {
             let filename_outcome = state
                 .filesystem_service
@@ -5095,12 +5262,21 @@ pub async fn search_file_contents(
     .await?;
     request.root_path = workspace.root_path.to_string_lossy().into_owned();
 
-    if let Some(message) =
-        remote_content_search_refusal(&state, "search_file_contents", &workspace).await
-    {
-        error!("Content search refused: {}", message);
-        return Err(message);
-    }
+    let remote_target = if workspace.workspace_kind == WorkspaceKind::Remote {
+        Some(
+            remote_content_search_target(&state, &workspace)
+                .await
+                .map_err(|error| {
+                    remote_content_search_refusal_message(
+                        "search_file_contents",
+                        &request.root_path,
+                        &error,
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
 
     let search_id = request.search_id.clone();
     let cancel_flag = register_search(&state, search_id.as_deref());
@@ -5115,7 +5291,28 @@ pub async fn search_file_contents(
         include_directories: false,
     };
 
-    let result = if should_use_workspace_search(&state, &workspace).await {
+    let result = if let Some(target) = remote_target {
+        search_remote_contents(
+            target,
+            RemoteContentSearchQuery {
+                pattern: request.pattern.clone(),
+                case_sensitive: request.case_sensitive,
+                use_regex: request.use_regex,
+                whole_word: request.whole_word,
+                limit,
+                cancel_flag,
+            },
+        )
+        .await
+        .map(|outcome| (outcome, None))
+        .map_err(|error| {
+            remote_content_search_refusal_message(
+                "search_file_contents",
+                &request.root_path,
+                &error,
+            )
+        })
+    } else if should_use_workspace_search(&state, &workspace).await {
         search_file_contents_via_workspace_search(
             &state,
             &workspace,
@@ -5337,12 +5534,21 @@ pub async fn start_search_file_contents_stream(
     .await?;
     request.root_path = workspace.root_path.to_string_lossy().into_owned();
 
-    if let Some(message) =
-        remote_content_search_refusal(&state, "start_search_file_contents_stream", &workspace).await
-    {
-        error!("Content search stream refused: {}", message);
-        return Err(message);
-    }
+    let remote_target = if workspace.workspace_kind == WorkspaceKind::Remote {
+        Some(
+            remote_content_search_target(&state, &workspace)
+                .await
+                .map_err(|error| {
+                    remote_content_search_refusal_message(
+                        "start_search_file_contents_stream",
+                        &request.root_path,
+                        &error,
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
 
     let search_id = ensure_search_id(request.search_id.clone(), "content-stream");
     let cancel_flag = register_search(&state, Some(&search_id));
@@ -5391,7 +5597,45 @@ pub async fn start_search_file_contents_stream(
     ));
 
     tokio::spawn(async move {
-        let result = if use_workspace_search {
+        let result = if let Some(target) = remote_target {
+            let result = search_remote_contents(
+                target,
+                RemoteContentSearchQuery {
+                    pattern: pattern.clone(),
+                    case_sensitive,
+                    use_regex,
+                    whole_word,
+                    limit,
+                    cancel_flag: cancel_flag.clone(),
+                },
+            )
+            .await;
+            if let Ok(outcome) = &result {
+                if !cancel_flag
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                {
+                    for group in group_search_results(outcome.results.clone()) {
+                        openbitfun_core::infrastructure::FileSearchProgressSink::report(
+                            progress_sink.as_ref(),
+                            group,
+                        );
+                    }
+                    openbitfun_core::infrastructure::FileSearchProgressSink::flush(
+                        progress_sink.as_ref(),
+                    );
+                }
+            }
+            result.map(|outcome| (outcome, None)).map_err(|error| {
+                openbitfun_core::util::errors::OpenBitFunError::service(
+                    remote_content_search_refusal_message(
+                        "start_search_file_contents_stream",
+                        &root_path,
+                        &error,
+                    ),
+                )
+            })
+        } else if use_workspace_search {
             let result = workspace_search_runner
                 .as_ref()
                 .expect("workspace search runner should exist when enabled")
@@ -6213,4 +6457,37 @@ mod quota_request_compatibility_tests {
         assert_eq!(request.model_id.as_deref(), Some("fixture"));
         assert_eq!(request.account_id, "model:fixture");
     }
+}
+
+#[tauri::command]
+pub async fn get_workspace_icon(
+    state: State<'_, AppState>,
+    request: openbitfun_core::service::workspace::WorkspaceIconRequest,
+) -> Result<openbitfun_core::service::workspace::WorkspaceIconSnapshot, String> {
+    state
+        .workspace_service
+        .get_workspace_icon(&request.workspace_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn set_workspace_icon(
+    state: State<'_, AppState>,
+    request: openbitfun_core::service::workspace::SetWorkspaceIconRequest,
+) -> Result<openbitfun_core::service::workspace::WorkspaceIconSnapshot, String> {
+    state.workspace_service.set_workspace_icon(request).await
+}
+
+/// Detect Magpie on the selected inference host without running inference.
+#[tauri::command]
+pub async fn probe_magpie_gateway(
+    state: State<'_, AppState>,
+    request: openbitfun_core_types::magpie::MagpieProbeRequest,
+) -> Result<openbitfun_core_types::magpie::MagpieProbeResult, String> {
+    let config: openbitfun_core::service::config::GlobalConfig = state
+        .config_service
+        .get_config(None)
+        .await
+        .map_err(|_| "Failed to read proxy configuration".to_string())?;
+    Ok(openbitfun_core::infrastructure::ai::magpie::probe(request, Some(config.ai.proxy)).await)
 }

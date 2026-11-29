@@ -3,6 +3,26 @@
   "catalog_kind": "openbitfun_builtin_provider_overlay",
   "providers": [
     {
+      "id": "magpie",
+      "display_order": 5,
+      "region": "any",
+      "name": "Magpie",
+      "description": "Connect models and routing groups through the Magpie gateway",
+      "help_url": "https://usemagpie.ai/docs/integrate",
+      "requires_api_key": false,
+      "catalog_provider_ids": [],
+      "endpoints": [
+        { "id": "openai", "base_url": "http://127.0.0.1:3425/v1", "api_format": "openai", "label": "openai", "is_default": true, "trusted_for_auto_detection": false, "catalog_provider_ids": [] },
+        { "id": "responses", "base_url": "http://127.0.0.1:3425/v1", "api_format": "responses", "label": "responses", "trusted_for_auto_detection": false, "catalog_provider_ids": [] },
+        { "id": "anthropic", "base_url": "http://127.0.0.1:3425", "api_format": "anthropic", "label": "anthropic", "trusted_for_auto_detection": false, "catalog_provider_ids": [] }
+      ],
+      "model_policy": {
+        "mode": "curated",
+        "curated_models": [],
+        "additional_models": []
+      }
+    },
+    {
       "id": "openbitfun",
       "display_order": 0,
       "region": "any",
@@ -192,6 +212,25 @@
       "model_policy": {
         "mode": "curated",
         "curated_models": ["mimo-v2.6-pro", "mimo-v2.6-flash", "mimo-v2.6-pro-ultraspeed", "mimo-v2.5-pro", "mimo-v2.5"],
+        "additional_models": []
+      }
+    },
+    {
+      "id": "openai",
+      "display_order": 66,
+      "region": "global",
+      "name": "OpenAI",
+      "description": "OpenAI GPT and reasoning models",
+      "help_url": "https://platform.openai.com/api-keys",
+      "requires_api_key": true,
+      "catalog_provider_ids": ["openai"],
+      "endpoints": [
+        { "id": "default", "base_url": "https://api.openai.com/v1/responses", "api_format": "responses", "label": "default", "is_default": true, "trusted_for_auto_detection": true, "catalog_provider_ids": ["openai"] },
+        { "id": "chat-completions", "base_url": "https://api.openai.com/v1", "api_format": "openai", "label": "chatCompletions", "trusted_for_auto_detection": true, "catalog_provider_ids": ["openai"] }
+      ],
+      "model_policy": {
+        "mode": "catalog_with_fallback",
+        "curated_models": ["gpt-6-astra", "gpt-5.4", "gpt-5.4-mini"],
         "additional_models": []
       }
     },

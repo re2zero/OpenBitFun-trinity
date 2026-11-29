@@ -48,11 +48,14 @@ export async function prepareSessionDraftForCommand(session: Session): Promise<S
 
 export function draftWorkspace(session: Session | undefined): WorkspaceInfo | undefined {
   const id = session?.draft?.workspaceId;
-  return id ? workspaceManager.getState().openedWorkspaces.get(id) : undefined;
+  if (!id) return undefined;
+  const state = workspaceManager.getState();
+  return state.openedWorkspaces.get(id) ?? state.assistantWorkspaces?.find(workspace => workspace.id === id);
 }
 
 export function canSelectSessionWorkspace(session: Session | undefined, submitting = false): boolean {
   return !!session && !!session.draft && session.draft.phase === 'editing'
+    && draftWorkspace(session)?.workspaceKind !== WorkspaceKind.Assistant
     && !isSessionBindingLocked(session, submitting)
     && !session.parentSessionId && !session.isTransient
     && !session.config.dispatchTarget && !session.config.dispatchJobId;
@@ -169,18 +172,32 @@ export async function materializeSessionDraft(context: FlowChatContext, sessionI
       const created = context.flowChatStore.getState().sessions.get(sessionId)!;
       const descriptor = createDefaultSessionTitleDescriptor((key, options) => i18nService.t(key, options));
       if (created.titleSource === 'i18n') {
-        const title = await initializeSessionTitleMetadata(sessionId, descriptor,
+        await initializeSessionTitleMetadata(sessionId, descriptor,
           requireSessionOwningWorkspaceId(created), scope);
         scope.assertCurrent('initialize draft title');
-        context.flowChatStore.setState(state => {
-          const current = state.sessions.get(sessionId);
-          return current ? { ...state, sessions: new Map(state.sessions).set(sessionId, {
-            ...current, workspaceSessionNumber: title.workspaceSessionNumber,
-          }) } : state;
-        });
       }
     }
     const ready = context.flowChatStore.getState().sessions.get(sessionId);
+    if (ready?.draft?.modelRouting !== undefined) {
+      const request = { sessionId, workspaceId: requireSessionOwningWorkspaceId(ready),
+        workspacePath: ready.projectWorkspacePath, remoteConnectionId: ready.remoteConnectionId,
+        remoteSshHost: ready.remoteSshHost };
+      const support = await agentAPI.getModelRoutingStatus(request).catch(error => {
+        if (ready.draft?.modelRouting === 'smart') return null;
+        throw error;
+      });
+      scope.assertCurrent('negotiate draft model routing');
+      if (ready.draft.modelRouting === 'manual' && support?.apiVersion !== 1) {
+        throw new Error('The execution host does not support model routing');
+      }
+      // Preserve old smart intent, but never activate it without explicit host availability.
+      if (support?.apiVersion === 1 && (ready.draft.modelRouting === 'manual' || support.available === true)) {
+        await agentAPI.updateSessionModel({ ...request, routingMode: ready.draft.modelRouting,
+          modelName: ready.draft.modelRouting === 'smart' ? 'primary' : ready.config.modelName ?? 'primary',
+          reasoningPreset: ready.config.reasoningPreset ?? null });
+        scope.assertCurrent('apply draft model routing');
+      }
+    }
     if (ready?.draft?.permissionMode !== undefined) {
       await agentAPI.updateSessionPermissionMode({ sessionId, mode: ready.draft.permissionMode,
         workspaceId: requireSessionOwningWorkspaceId(ready), workspacePath: ready.projectWorkspacePath,

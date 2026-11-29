@@ -16,7 +16,9 @@ impl ClawMode {
     pub fn new() -> Self {
         Self {
             default_tools: vec![
+                "AskUserQuestion".to_string(),
                 "AgentSpawn".to_string(),
+                "AgentFork".to_string(),
                 "AgentSendInput".to_string(),
                 "AgentControl".to_string(),
                 "AgentList".to_string(),
@@ -25,9 +27,11 @@ impl ClawMode {
                 "Read".to_string(),
                 "view_image".to_string(),
                 "analyze_image".to_string(),
+                "generate_image".to_string(),
                 "Write".to_string(),
                 "Edit".to_string(),
                 "Delete".to_string(),
+                "GenOfficeFile".to_string(),
                 "ExecCommand".to_string(),
                 "WriteStdin".to_string(),
                 "ExecControl".to_string(),
@@ -54,9 +58,7 @@ impl ClawMode {
                 "ControlHub".to_string(),
                 "ComputerUse".to_string(),
                 "OpenBitFunControl".to_string(),
-                "PublishAppearance".to_string(),
-                "PageDeploy".to_string(),
-                "PagePublish".to_string(),
+                "PageManage".to_string(),
             ],
         }
     }
@@ -116,6 +118,7 @@ mod tests {
         assert!(tools.contains(&"ListModels".to_string()));
         assert!(tools.contains(&"ListWorkspaces".to_string()));
         assert!(tools.contains(&"DesktopCard".to_string()));
+        assert!(tools.contains(&"AskUserQuestion".to_string()));
     }
 
     #[test]

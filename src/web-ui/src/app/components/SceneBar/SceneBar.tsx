@@ -5,28 +5,28 @@
  * Session tabs show only the referenced session title.
  */
 
-import React, { useCallback, useState, useEffect } from 'react';
+import React, { useCallback, useState, useEffect, useId, useMemo, useRef, useSyncExternalStore } from 'react';
 import { Pin, CircleAlert } from 'lucide-react';
 import { useSceneStore } from '../../stores/sceneStore';
 import { useContextMenuStore } from '@/shared/context-menu-system/store/ContextMenuStore';
 import { ContextType } from '@/shared/context-menu-system/types/context.types';
 import type { MenuItem } from '@/shared/context-menu-system/types/menu.types';
 
-import { Icon, TabGroup, type TabGroupItem } from '@openbitfun/ui';
+import { Icon, OverflowText, TabGroup, type TabGroupItem } from '@openbitfun/ui';
 import { useSceneTabNavigation } from './useSceneTabNavigation';
 import { useSceneManager } from '../../hooks/useSceneManager';
 import { useSessionTabLabels } from '../../hooks/useSessionTabLabels';
-import { SessionTitleNumber } from '@/flow_chat/components/SessionTitleNumber';
 import { isSceneTabClosable } from '../../scenes/registry';
 import { useContentResourceStore } from '../../workbench/contentResourceStore';
 import { dropSessionTabOnWorkbench, isSessionTabDrag, type WorkbenchTabDropTarget } from '../../workbench/canvasTabTransfer';
 import { useAgentCanvasStore } from '../panels/content-canvas/stores';
-import { onSurfaceActivated } from '@/infrastructure/peer-device/deviceSurface';
+import { getActiveSurfaceId, getActiveSurfaceScope, isLocalSurface, onSurfaceActivated } from '@/infrastructure/peer-device/deviceSurface';
+import { resolveDeviceNameFrom, useDeviceDirectory } from '@/infrastructure/account/deviceDirectory';
 import { useI18n } from '@/infrastructure/i18n/hooks/useI18n';
 import { dropSceneTab, isSceneTabDrag, writeSceneTabDrag, endSceneTabDrag } from '../../workbench/sceneTabTransfer';
 import type { WorkbenchPane } from '../../workbench/scenePaneModel';
 import { observeTabDragLifecycle } from '../../workbench/tabDragLifecycle';
-import type { SceneTabId } from './types';
+import type { SceneTab, SceneTabDef, SceneTabId } from './types';
 import { beginConversationTransfer, endConversationTransfer, isConversationTransfer, dropConversationInWorkbench } from '../../services/conversationDockTransfer';
 import './SceneBar.scss';
 
@@ -35,6 +35,64 @@ function getSceneIdFromTabTarget(target: EventTarget | null): SceneTabId | undef
   const item = target.closest<HTMLElement>('[data-openbitfun-part="item"]');
   const tab = item?.querySelector<HTMLElement>('[role="tab"][data-openbitfun-value]');
   return tab?.dataset.openbitfunValue as SceneTabId | undefined;
+}
+
+function clearContainedSelection(container: HTMLElement | null): void {
+  if (!container) return;
+  const selection = container.ownerDocument.defaultView?.getSelection?.();
+  if (!selection || selection.isCollapsed) return;
+  if (
+    (selection.anchorNode && container.contains(selection.anchorNode))
+    || (selection.focusNode && container.contains(selection.focusNode))
+  ) {
+    selection.removeAllRanges();
+  }
+}
+
+interface TabDeviceGroup {
+  /** Position among the groups; keys the group's label element. */
+  order: number;
+  surfaceId: string;
+  name: string;
+  /** The rendered device: its scenes, not only its sessions, sit in this group. */
+  current: boolean;
+}
+
+/**
+ * Tabs ordered so each device's tabs sit together, with the group each first
+ * tab opens. A tab without a session belongs to the rendered device. Groups
+ * keep the order their device first appears in, tabs keep theirs within it,
+ * and a window whose tabs share one device has no groups at all.
+ */
+function useTabDeviceGroups(tabs: readonly SceneTab[]): {
+  tabs: readonly SceneTab[];
+  groupStarts: ReadonlyMap<SceneTabId, TabDeviceGroup>;
+} {
+  const directory = useDeviceDirectory();
+  const activeSurfaceId = useSyncExternalStore(onSurfaceActivated, getActiveSurfaceId, getActiveSurfaceId);
+  return useMemo(() => {
+    const bySurface = new Map<string, SceneTab[]>();
+    for (const tab of tabs) {
+      const surfaceId = tab.session?.surfaceId ?? activeSurfaceId;
+      const group = bySurface.get(surfaceId);
+      if (group) group.push(tab);
+      else bySurface.set(surfaceId, [tab]);
+    }
+    const groupStarts = new Map<SceneTabId, TabDeviceGroup>();
+    if (bySurface.size < 2) return { tabs, groupStarts };
+    const ordered: SceneTab[] = [];
+    for (const [surfaceId, group] of bySurface) {
+      const deviceId = isLocalSurface(surfaceId) ? directory.localId : surfaceId;
+      groupStarts.set(group[0].id, {
+        order: groupStarts.size,
+        surfaceId,
+        name: deviceId ? resolveDeviceNameFrom(directory.devices, deviceId) : surfaceId,
+        current: surfaceId === activeSurfaceId,
+      });
+      ordered.push(...group);
+    }
+    return { tabs: ordered, groupStarts };
+  }, [activeSurfaceId, directory.devices, directory.localId, tabs]);
 }
 
 interface SceneBarProps {
@@ -57,7 +115,11 @@ const SceneBar: React.FC<SceneBarProps> = ({
     activateScene,
     closeScene,
   } = useSceneManager(pane);
+  const latestSceneStateRef = useRef({ openTabs, activeTabId, tabDefs });
+  latestSceneStateRef.current = { openTabs, activeTabId, tabDefs };
   const sessionLabels = useSessionTabLabels(openTabs);
+  const { tabs: shownTabs, groupStarts } = useTabDeviceGroups(openTabs);
+  const groupLabelId = useId();
   const resources = useContentResourceStore(state => state.resources);
   const selectedTabId = pendingTabId ?? activeTabId;
   const { t } = useI18n('common');
@@ -74,6 +136,7 @@ const SceneBar: React.FC<SceneBarProps> = ({
   const canAcceptTab = canAcceptCanvasTab || offeredSceneTab;
   const activeCanvasDrop = canAcceptTab ? canvasDrop : null;
   const sceneBarClassName = `openbitfun-scene-bar ${className}`.trim();
+  const openTabIds = useMemo(() => shownTabs.map(tab => tab.id), [shownTabs]);
   const {
     tabRegionRef,
     tabsRef,
@@ -84,8 +147,25 @@ const SceneBar: React.FC<SceneBarProps> = ({
   } = useSceneTabNavigation({
     activeTabId: selectedTabId,
     navigationMotion,
-    openTabIds: openTabs.map(tab => tab.id),
+    openTabIds,
   });
+
+  /**
+   * A hovered tab grows to reveal its close action. Near the scroll end that
+   * growth lands past the visible edge, so bring the grown tab fully in view
+   * once it has grown (or at once when the growth is not animated).
+   */
+  const revealGrownTab = useCallback((item: HTMLElement) => {
+    const scroller = tabsRef.current;
+    if (!scroller || !item.matches(':hover')) return;
+    // The visible edge is the scroller's, or the forward arrow's when it shows.
+    const arrow = scroller.parentElement?.querySelector<HTMLElement>('[data-openbitfun-part="scrollNext"]:not(:disabled)');
+    const edge = Math.min(scroller.getBoundingClientRect().right, arrow?.getBoundingClientRect().left ?? Infinity);
+    const overflow = item.getBoundingClientRect().right - edge;
+    if (overflow <= 0) return;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    scroller.scrollBy({ left: Math.ceil(overflow) + 2, behavior: reduced ? 'auto' : 'smooth' });
+  }, [tabsRef]);
 
   const handleTabValueChange = useCallback((value: string) => {
     activateScene(value as SceneTabId);
@@ -106,7 +186,16 @@ const SceneBar: React.FC<SceneBarProps> = ({
       setCanvasDrop(null);
     };
     const stopDragListener = observeTabDragLifecycle(offerDrop, clearDrop);
-    const stopSurfaceListener = onSurfaceActivated(clearDrop);
+    const stopSurfaceListener = onSurfaceActivated(() => {
+      clearDrop();
+      const menuState = useContextMenuStore.getState();
+      if (menuState.visible && menuState.context?.type === ContextType.CUSTOM && (
+        menuState.context.customType === 'workbench-tab'
+        || menuState.context.customType === 'workbench-tab-device-group'
+      )) {
+        menuState.hideMenu();
+      }
+    });
     return () => {
       stopDragListener();
       stopSurfaceListener();
@@ -120,7 +209,7 @@ const SceneBar: React.FC<SceneBarProps> = ({
       const rect = item.getBoundingClientRect();
       return { tabId, placement: event.clientX < rect.left + rect.width / 2 ? 'before' : 'after' };
     }
-    const last = openTabs[openTabs.length - 1];
+    const last = shownTabs[shownTabs.length - 1];
     return last ? { tabId: last.id, placement: 'after' } : undefined;
   };
 
@@ -154,6 +243,10 @@ const SceneBar: React.FC<SceneBarProps> = ({
   const handleContextMenu = (event: React.MouseEvent, id: SceneTabId) => {
     event.preventDefault();
     event.stopPropagation();
+    clearContainedSelection(
+      (event.currentTarget as HTMLElement).closest<HTMLElement>('[data-openbitfun-component="scene-bar"]')
+        ?? (event.currentTarget as HTMLElement),
+    );
     const tab = openTabs.find(candidate => candidate.id === id);
     if (!tab) return;
     const resource = tab.contentId ? resources[tab.contentId] : undefined;
@@ -185,48 +278,103 @@ const SceneBar: React.FC<SceneBarProps> = ({
     });
   };
 
-  const tabItems = openTabs.reduce<TabGroupItem[]>((items, tab) => {
-    const def = tabDefs.find(candidate => candidate.id === tab.id);
-    if (!def) return items;
+  const handleDeviceGroupContextMenu = (event: React.MouseEvent<HTMLElement>, group: TabDeviceGroup) => {
+    event.preventDefault();
+    event.stopPropagation();
+    clearContainedSelection(
+      event.currentTarget.closest<HTMLElement>('[data-openbitfun-component="scene-bar"]')
+        ?? event.currentTarget,
+    );
+    const scope = getActiveSurfaceScope();
+    const getClosableDeviceTabs = (tabs: readonly SceneTab[], defs: readonly SceneTabDef[]) =>
+      tabs.filter(candidate =>
+        (candidate.session?.surfaceId ?? scope.surfaceId) === group.surfaceId
+        && isSceneTabClosable(defs.find(def => def.id === candidate.id)),
+      );
+    const initialClosable = getClosableDeviceTabs(openTabs, tabDefs);
+    const closeDeviceTabs = async () => {
+      if (!scope.isCurrent()) return;
+      const { openTabs: currentTabs, activeTabId: currentActiveId, tabDefs: currentDefs } = latestSceneStateRef.current;
+      const targets = getClosableDeviceTabs(currentTabs, currentDefs).sort(
+        (a, b) => Number(a.id === currentActiveId) - Number(b.id === currentActiveId),
+      );
+      for (const target of targets) {
+        if (!scope.isCurrent()) break;
+        const trackedInStore = useSceneStore.getState().openTabs.some(candidate => candidate.id === target.id);
+        await closeScene(target.id);
+        if (!scope.isCurrent()) break;
+        if (trackedInStore && useSceneStore.getState().openTabs.some(candidate => candidate.id === target.id)) {
+          break;
+        }
+      }
+    };
+    useContextMenuStore.getState().showMenu(
+      { x: event.clientX, y: event.clientY },
+      [{
+        id: 'close-device-tabs',
+        label: t('sceneBar.closeDeviceTabs'),
+        disabled: initialClosable.length === 0,
+        onClick: () => { void closeDeviceTabs(); },
+      }],
+      {
+        type: ContextType.CUSTOM,
+        customType: 'workbench-tab-device-group',
+        data: { surfaceId: group.surfaceId, deviceName: group.name },
+        event,
+        targetElement: event.currentTarget,
+        position: { x: event.clientX, y: event.clientY },
+        timestamp: Date.now(),
+      },
+    );
+  };
 
-    const translatedLabel = def.labelKey ? t(def.labelKey) : def.label;
-    const sessionLabel = sessionLabels[tab.id];
-    const displayLabel = sessionLabel?.title || translatedLabel;
-    const closeLabel = t('sceneBar.closeTab', { label: sessionLabel?.number ? `${displayLabel} ${sessionLabel.number}` : displayLabel });
-    const closable = isSceneTabClosable(def);
+  // Each tab names its device through the label that opens its group.
+  const tabItems = useMemo<TabGroupItem[]>(() => {
+    let groupLabel: string | undefined;
+    return shownTabs.reduce<TabGroupItem[]>((items, tab) => {
+      const group = groupStarts.get(tab.id);
+      if (group) groupLabel = `${groupLabelId}-${group.order}`;
+      const def = tabDefs.find(candidate => candidate.id === tab.id);
+      if (!def) return items;
 
-    items.push({
-      value: tab.id,
-      label: displayLabel,
-      labelSuffix: sessionLabel?.number || tab.pinned || (tab.contentId && (resources[tab.contentId]?.isDirty || resources[tab.contentId]?.fileMissing)) ? <>
-        {sessionLabel?.number && <SessionTitleNumber number={sessionLabel.number} />}
-        {tab.pinned && <Pin size={12} aria-label={tComponents('tabs.unpin')} />}
-        {tab.contentId && resources[tab.contentId]?.isDirty && <span aria-label={tComponents('tabs.unsaved')}>•</span>}
-        {tab.contentId && resources[tab.contentId]?.fileMissing && <CircleAlert size={12} aria-label={tComponents('tabs.fileDeleted')} />}
-      </> : undefined,
-      labelTransitionKey: tab.session?.sessionId,
-      // Keep the close hit target stationary between pointer down and up;
-      // shrinking it can retarget the click at the button edge (issue #2210).
-      endAction: closable ? (
-        <button
-          type="button"
-          aria-label={closeLabel}
-          title={closeLabel}
-          data-motion="none"
-          data-scene-bar-part="closeTab"
-          data-scene-id={tab.id}
-          onClick={(event) => {
-            event.stopPropagation();
-            closeScene(tab.id);
-          }}
-          tabIndex={-1}
-        >
-          <Icon name="xmark" size="xs" aria-hidden="true" />
-        </button>
-      ) : undefined,
-    });
-    return items;
-  }, []);
+      const translatedLabel = def.labelKey ? t(def.labelKey) : def.label;
+      const sessionLabel = sessionLabels[tab.id];
+      const displayLabel = sessionLabel?.title || translatedLabel;
+      const closeLabel = t('sceneBar.closeTab', { label: displayLabel });
+      const closable = isSceneTabClosable(def);
+
+      items.push({
+        value: tab.id,
+        label: displayLabel,
+        tabProps: groupLabel ? { 'aria-describedby': groupLabel } : undefined,
+        labelSuffix: tab.pinned || (tab.contentId && (resources[tab.contentId]?.isDirty || resources[tab.contentId]?.fileMissing)) ? <>
+          {tab.pinned && <Pin size={12} aria-label={tComponents('tabs.unpin')} />}
+          {tab.contentId && resources[tab.contentId]?.isDirty && <span aria-label={tComponents('tabs.unsaved')}>•</span>}
+          {tab.contentId && resources[tab.contentId]?.fileMissing && <CircleAlert size={12} aria-label={tComponents('tabs.fileDeleted')} />}
+        </> : undefined,
+        labelTransitionKey: tab.session?.sessionId,
+        // Keep the close hit target stationary between pointer down and up;
+        // shrinking it can retarget the click at the button edge (issue #2210).
+        endAction: closable ? (
+          <button
+            type="button"
+            aria-label={closeLabel}
+            data-motion="none"
+            data-scene-bar-part="closeTab"
+            data-scene-id={tab.id}
+            onClick={(event) => {
+              event.stopPropagation();
+              closeScene(tab.id);
+            }}
+            tabIndex={-1}
+          >
+            <Icon name="xmark" size="xs" aria-hidden="true" />
+          </button>
+        ) : undefined,
+      });
+      return items;
+    }, []);
+  }, [closeScene, groupLabelId, groupStarts, resources, sessionLabels, shownTabs, t, tComponents, tabDefs]);
 
   return (
     <div data-openbitfun-component="scene-bar" data-openbitfun-part="root"
@@ -234,6 +382,7 @@ const SceneBar: React.FC<SceneBarProps> = ({
       data-workbench-pane={pane}
       data-canvas-drop-state={canAcceptTab ? (activeCanvasDrop ? 'active' : 'available') : undefined}
       data-canvas-drop-target={activeCanvasDrop ? 'true' : undefined}
+      onContextMenuCapture={event => clearContainedSelection(event.currentTarget)}
       onDragOver={event => {
         if (isConversationTransfer(event.dataTransfer) && !isSceneTabDrag(event.dataTransfer)) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; return; }
         if (isSceneTabDrag(event.dataTransfer)) setOfferedSceneTab(true);
@@ -292,13 +441,45 @@ const SceneBar: React.FC<SceneBarProps> = ({
             const tab = openTabs.find(candidate => candidate.id === tabId);
             const resource = tab?.contentId ? resources[tab.contentId] : undefined;
             const title = resource?.target.kind === 'file' ? [resource.scope.surfaceId, resource.scope.remoteConnectionId, resource.target.path].filter(Boolean).join(' · ') : undefined;
-            return <div className="openbitfun-scene-bar__item" draggable title={title}
+            const group = groupStarts.get(tabId);
+            const itemNode = <div className="openbitfun-scene-bar__item" draggable title={title}
               data-scene-tab-id={tabId}
+              data-pending={pendingTabId === tabId || undefined}
               data-canvas-drop-position={activeCanvasDrop?.target?.tabId === tabId ? activeCanvasDrop.target.placement : undefined}
+              onClick={event => {
+                // TabGroup falls back to its first item when the controlled
+                // value is empty. In the shell idle state that fallback must
+                // not swallow clicks on a retained background tab.
+                if (selectedTabId !== null) return;
+                if (event.target instanceof Element
+                  && event.target.closest('[data-scene-bar-part="closeTab"]')) return;
+                activateScene(tabId);
+              }}
               onContextMenu={event => handleContextMenu(event, tabId)}
+              onPointerEnter={event => {
+                const item = event.currentTarget;
+                requestAnimationFrame(() => revealGrownTab(item));
+              }}
+              onTransitionEnd={event => {
+                if (event.propertyName === 'padding-inline-end') revealGrownTab(event.currentTarget);
+              }}
               onDragStart={event => { writeSceneTabDrag(event.dataTransfer, tabId); if (tab?.session) beginConversationTransfer(event.dataTransfer, tab.session, tabId); }}
               onDragEnd={() => { endConversationTransfer(); endSceneTabDrag(); }}
             >{node}</div>;
+            if (!group) return itemNode;
+            // Named once, ahead of the device's tabs; the tabs carry the name
+            // to assistive tech through aria-describedby.
+            return <>
+              <span className="openbitfun-scene-bar__device-group" role="presentation"
+                id={`${groupLabelId}-${group.order}`}
+                data-current={group.current || undefined}
+                data-first={group.order === 0 || undefined}
+                data-openbitfun-component="scene-bar" data-openbitfun-part="tabDevice"
+                onContextMenu={event => handleDeviceGroupContextMenu(event, group)}>
+                <OverflowText className="openbitfun-scene-bar__device-group-name">{group.name}</OverflowText>
+              </span>
+              {itemNode}
+            </>;
           }}
           size="sm"
           value={selectedTabId ?? undefined}

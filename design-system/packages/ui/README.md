@@ -18,6 +18,91 @@ export function Example() {
 
 The package owns component anatomy, behavior, accessibility, and stable variants. It does not own theme selection persistence, product state, routes, locale resources, or platform APIs.
 
+## Subagent artwork motion
+
+The opt-in `@openbitfun/ui/brand` entry exports `useSubagentAvatarMotion` and
+`createSubagentMotionPlayer`. Their default `svg` rendering preserves existing
+avatar behavior. A standalone artwork surface may explicitly select `layers`
+(the hook's fifth argument, or the player's fourth argument) after native
+performance and rendering verification. The SVG must fill its sole parent
+surface, with the authored `xMidYMid meet` viewBox and no additional SVG offset.
+
+`layers` keeps the outer SVG as the layout and accessibility placeholder, moves
+its authored shapes into SVG leaves in HTML transform layers, and maps SVG units
+into the surface with a ResizeObserver. The HTML layers remain outside SVG:
+`foreignObject` geometry can appear correct while WebKit draws its accelerated
+contents at the wrong position or scale. Keyframes and playback controls are
+shared with the default renderer. Unmeasurable artwork keeps the SVG renderer;
+disposal cancels animation, disconnects sizing observation and restores markup.
+Keep this choice local to measured large artwork; do not promote every small
+avatar without measuring its memory and rendering cost. Verify actual native
+screenshots as well as transform matrices when changing either renderer.
+
+## Loading indicators
+
+Use `Spinner` for the shared loading indicator. Its default `logo` presentation
+uses the double-hexagon silhouette with a continuous 1.8-second cycle coupling
+rotation, whole-mark defocus, opacity and a subtle scale pulse. Both contours
+move together. Color follows `currentColor`; `xs`, `sm`, `md` and `lg` retain
+the existing 11, 14, 22 and 28 px allocation. Existing `Spinner` consumers use
+this presentation automatically. FlowChat's runtime status selects `md` so the
+visible mark is approximately 16–18 px beside its text, allowing for the logo's
+internal padding. Its leading slot follows the indicator's intrinsic width.
+
+```tsx
+import { Spinner } from "@openbitfun/ui";
+
+<Spinner size="sm" aria-label="Loading" />
+```
+
+The host supplies localized accessible text. Omit `aria-label` when adjacent
+copy already describes the activity. `active={false}` shows a still mark.
+Playback pauses offscreen or when the document is hidden and respects reduced
+motion. `LoadingState` composes the same indicator with optional support copy.
+`FlowChatRuntimeStatus` keeps its fixed slot mounted when hidden, but stops its
+indicator after the content's actual exit transitions finish or are cancelled.
+A reversed exit keeps the existing playback; a fully hidden slot owns no loop.
+The legacy `variant="matrix"` value resolves to `logo` for existing callers;
+`variant="bars"` selects the bar presentation. The legacy matrix layout tokens
+continue to define the established size allocations.
+
+## Color selection
+
+`ColorPicker` combines a round swatch, an editable HEX pill, an expandable flower
+palette and a curved lightness slider. Use `value` / `onValueChange` for a controlled
+draft, or `defaultValue` for an independent control. Opening the palette and
+focusing unchanged text do not emit a value change. `onValueChange` includes
+incomplete text; owners must require a six-digit HEX value before persistence.
+Enter, blur or the apply action expands three-digit shorthand. Invalid text keeps
+the last valid preview. `open` / `onOpenChange` can connect an external custom-color
+entry point; `defaultOpen` is available for inline authoring.
+
+The palette stays in normal document flow. Its petals are keyboard buttons; the
+lightness slider supports pointer capture, touch, arrow keys, Page Up/Down and
+Home/End. Escape first leaves text editing, then collapses the palette. Pass
+localized `labels` from the owning surface. Bloom motion respects reduced motion.
+
+`components/ColorPicker/color.ts` owns sRGB/HSL conversion and the sampled flower
+gamut. Palette colors, the current-color ring and the lightness ramp represent
+editable color content; they deliberately do not follow theme or status colors.
+Chrome, borders, focus and shadows use existing semantic/system tokens. No theme
+color literal or new token is needed. The component has no storage or host API.
+## Decorative paint ownership
+
+Components that paint their background in an existing `::before` layer advertise
+`data-openbitfun-paint-layer="before"` on that part (Button, IconButton and
+TabGroup tabs). Glass variants use `self`. Product paint adapters can target the
+existing background without inserting children, replacing pseudo-elements or
+changing geometry. TabGroup also advertises `data-openbitfun-edge-layer="before"`:
+its border and shadow follow the expanding surface, including the close action.
+Button and IconButton borders remain on their native element. Unmarked parts paint their own box. Switch exposes `input`,
+`track` and `thumb` parts; its native input still owns checked/disabled behavior.
+
+`data-openbitfun-paint-layer="none"` delegates a part's decorations to its
+container. SearchField uses it for embedded/panel inner Inputs and for its
+unpainted default wrapper. Skin adapters must omit those part decorations,
+including focus shadows, while retaining native input behavior and token colors.
+
 ## Pane layouts
 
 `SplitView` retains its primary and secondary content hosts across placement,
@@ -174,7 +259,12 @@ or contains visible keyboard focus. Leaving the viewport hides it; scrolling
 from streaming output does not reveal an unattended panel. Touch surfaces retain
 visible native thumbs, and forced colors retains system accessibility colors.
 Tracks stay transparent. Only color changes, so hover never changes viewport
-width, overflow, or scrollbar gutters.
+width, overflow, or scrollbar gutters. `DesignSystemProvider`, `ThemeRoot`, and
+standalone `ScrollArea` share one document focus subscription. It reads native
+`:focus-visible` after input/focus changes; streaming and scrolling do not write
+focus state. This avoids applying `:has()` to every descendant of the theme root.
+CSS-only consumers without these React owners keep `:focus-within` viewports
+visible as a conservative keyboard-accessibility fallback.
 
 `ScrollArea` keeps `scrollbarVisibility="auto"` as the default. `always` keeps
 the thumb visible and reserves a scrolling track; `hidden` deliberately hides
@@ -394,14 +484,16 @@ continues to own selection, keyboard navigation, label overflow, and end-action
 anatomy. Product wrappers own document states and layout, without replacing the
 tab's control styles or creating another tablist.
 
-`TabGroupItem.endAction` reserves space inside the tab surface. On pointer devices,
-the icon, label, and non-interactive suffix are centered together at rest, then
-shift toward the leading edge as the action fades in on hover. The tab and action
-hit areas keep fixed positions and widths. Keyboard focus reveals the action and
-moves the content immediately; touch keeps the action visible and the content
-clear of it. Reduced motion disables both transitions. Tabs without an end action
-keep their ordinary centered layout. Label overflow and rolling-text replacement
-remain inside the label slot, independent of this movement.
+`TabGroupItem.endAction` keeps the resting pointer-device capsule compact, with
+symmetrical padding around its centered content. Hover grows the capsule at its
+inline end, then fades in the action after expansion finishes. The icon, label
+slot, and non-interactive suffix retain their positions and widths; following
+tabs make room for the growing capsule. Keyboard focus expands and reveals the
+action immediately; touch keeps it visible. Reduced motion makes both steps
+immediate. Constrain the item's content width rather than a product wrapper's
+outer width so the action can grow beyond a capped label. Tabs without an end
+action keep their ordinary centered layout. Label overflow and rolling-text
+replacement remain inside the label slot, independent of action visibility.
 
 ## Mobile controls
 
@@ -465,6 +557,9 @@ except for error tone. Use `showIcon={false}` for text-only notices.
 uncontrolled open state, trigger/region accessibility wiring, focus exclusion
 while collapsed, reduced-motion behavior, and independent header actions.
 Product copy and the revealed content remain consumer-owned.
+Use `headerClassName` to style the default header surface while retaining its
+trigger, actions, and focus behavior. `triggerClassName` and `contentInnerClassName`
+allow consumers to align the indicator and revealed content without replacing the trigger.
 
 Use `Disclosure presentation="native"` when the browser must own the existing
 `details`/`summary` behavior. This mode renders a real details element, a direct
@@ -500,7 +595,7 @@ backing or fading parent cannot prevent it from sampling the content behind it.
 ### Capsule actions
 
 Wrap a pill-shaped `Button`, inline `Input`, or tag label in `Capsule`, matching
-its `size` to the child. Pass one `IconButton` (optionally inside `Tooltip`) to
+its `size` to the child. Pass an `IconButton` or an array of keyed `IconButton`s (optionally inside `Tooltip`) to
 `action`. The slot selects circular glass presentation and compact geometry;
 the consumer keeps the action's accessible label, tone, disabled/loading state,
 and callbacks. The action is a sibling of the primary control, never a nested
@@ -519,13 +614,14 @@ available. Its right inset equals the top and bottom clearance at every density.
 The default `actionPlacement="overlay"` floats over the intact label: do not clip,
 mask, hide, resize, or add action padding to its text when revealing the icon.
 Use `actionPlacement="reserved"` with a `Button` child for short selectable labels.
-The Button always reserves trailing padding for the action inside its pill surface,
-keeping the gaps between capsules compact. Its content is centered at rest, then
+The Button always reserves trailing padding for one action inside its pill surface,
+keeping the gaps between capsules compact. Additional actions overlay the content
+without adding padding. Its content is centered at rest, then
 shifts toward the leading edge as the icon fades in on pointer hover. Only the
 content transform and icon opacity change: hovering a row-end capsule cannot
 change its width or trigger wrapping. Keyboard focus reveals the action and moves
-the content immediately; touch keeps the action visible and the content clear of
-it. Reduced motion disables both transitions. Capsules without an action do not
+the content immediately; touch keeps the actions visible.
+Reduced motion disables both transitions. Capsules without an action do not
 reserve empty space.
 Normal constrained-width `OverflowText` behavior remains available.
 `TabGroupItem.endAction` uses a reserved slot as described above; removable
@@ -533,6 +629,15 @@ Normal constrained-width `OverflowText` behavior remains available.
 Leading identity icons stay in their label layout; this contract governs the
 independent trailing actions. Product CSS owns placement of capsules, not their
 action offsets, backgrounds, or visibility.
+
+`Capsule layout="split"` joins two direct child controls into equal-width halves
+with square inner corners, rounded outer ends, and no mismatched child borders.
+Set `splitSizing="content"` to fit both controls and the overall capsule to their
+content. Use a `Select variant="pill"` followed by
+a `Button`, with the same explicit size; set the Select's `width="content"` for
+content sizing or `width="full"` for equal halves. Each control
+keeps its own focus, disabled state, and action; the select popup remains portalled.
+Use exactly two controls and omit the floating `action` slot for this layout.
 
 For supplemental label annotations, compose `Tooltip trigger="hover-focus"
 openOnClick` with `IconButton variant="annotation" size="xs"` and an `info`
@@ -589,9 +694,32 @@ Use `Select` for simple options; its hidden native control preserves form
 participation. `width="content"` fits the collapsed control to the selected label;
 `popupWidth="content"` independently fits the expanded surface to its options,
 within the viewport. The defaults remain a full-width control and a popup that
-matches the trigger. `Combobox` adds searchable single
+matches the trigger. `variant="pill"` uses badge typography, spacing and rounded
+ends while retaining the selected control size. An option's `selectedLabel`
+shortens only the closed trigger; the expanded header, listbox and native form
+option retain its full `label`. Combine these with content widths for compact
+inline platform or scope selectors. Set `showGroupLabels={false}` to hide group
+headings while retaining the standard section spacing, and `showGroupDividers`
+to separate option groups with a themed border. `Combobox` adds searchable single
 selection, grouped options, explicit custom-value creation and async loading
-states. `MultiSelect` owns multiple selection, removable tags and select-all.
+states. Both `Select` and `Combobox` support `variant="pill"` for a filled capsule
+trigger and `bordered={false}` to omit its border while retaining keyboard focus
+feedback. `bordered="hover"` reveals the border only while hovering, without
+changing layout or removing keyboard focus feedback. Pill hover states retain
+the neutral surface. Expanded menus keep
+their standard surface. `MultiSelect` owns multiple
+selection, removable tags and select-all.
+`valuePrefix` places a caller-localized field name inside the closed trigger,
+so the label and selected value share one hit target. It does not alter option
+labels. Expanded surfaces match the complete trigger width by default.
+`hitArea="expanded"` extends the closed trigger's pointer target beyond its
+visual bounds using system spacing, without changing layout or popup geometry.
+`showIndicator={false}` removes the closed arrow and its reserved space. Pill
+controls then keep symmetric system padding around their visible content.
+Combobox `popupWidth="content"` fits the list to its options, using the trigger
+width as a minimum and the viewport as a maximum. Plain descriptions stay on
+one line so narrow viewports do not make rows grow. Filtering retains the
+measured width until the list closes.
 Controlled values are authoritative; option discovery remains host-owned.
 Wrap the product once in `DesignSystemProvider` to supply translated messages,
 the portal host, theme facts and the shared overlay layer stack.
@@ -660,6 +788,10 @@ the SearchField over that anchor.
 letting their shells reuse the grouped surface. The default field surface stays
 theme-owned, and portalled menus remain on the opaque panel surface.
 
+`FieldGroup fieldSurface="filled"` uses the theme's grouped field background with
+the standard resting, hover, focus, invalid, and forced-color borders. It applies to Input, Select, Combobox, Textarea, and NumberInput; nested
+groups can explicitly restore the default surface.
+
 `Menu` remains composable inline anatomy. `MenuPopover` composes it into a
 controlled anchored or coordinate popup. Pass `items`, `open`, `onClose` and
 either `anchorRef` or `position`. Entries can include `submenu`, `shortcut`,
@@ -667,6 +799,23 @@ either `anchorRef` or `position`. Entries can include `submenu`, `shortcut`,
 restores focus before dispatching `onSelect`; the host owns asynchronous work
 and error handling. The popup flips and clamps to the viewport, keeps keyboard
 navigation in the active menu, and supports safe pointer travel to either side.
+
+For a simple destructive menu action, add `confirmation: { description,
+confirmText, cancelText }` to its entry. `MenuConfirmItem` exposes the same
+behavior for composed menus: the row changes to Cancel / Confirm, focuses
+Cancel first, and Escape restores the original row. The confirmed action is
+awaited with both controls disabled; the host owns error presentation.
+Reopening a `MenuPopover` keeps that action disabled until it settles, and a late
+completion does not close the newly opened menu.
+
+Use `ConfirmDialog anchor={captureConfirmationAnchor(event.currentTarget)}`
+when a single-item action needs a short explanation beside its trigger. Capture
+the anchor before awaiting work or closing a menu. It retains the trigger's
+rectangle and overlay owner, lines its end edge up with the trigger's end edge
+(right in LTR), flips within the viewport, and restores focus to
+the trigger or its surviving owner. Without an anchor the dialog remains modal;
+keep this presentation for bulk deletion, overwrite, reset, and permission
+decisions. Confirmations focus Cancel first when it is available.
 
 Portals resolve through `DesignSystemProvider.portalHost`, then fall back to one
 document-owned overlay host above application content. Stable `parts` wrappers preserve host data hooks;
@@ -832,7 +981,36 @@ Dialog titles use 24px bold type with their own 29px line box and normal trackin
 
 Extra-large (`xl`) dialogs have an 800px maximum width and continue shrinking within the viewport gutter. Provider editing uses the floating footer; small workspace creation retains its attached footer and existing button/input sizes. The Lab workspace pattern uses local sample paths and callbacks only.
 
-Keep `Dialog` and `Sheet` mounted and set `open={false}` to close them. They retain the last committed children, size, placement, classes, and styles during the exit animation, with interaction disabled, so clearing an owner selection does not resize the surface. Reopening uses the latest presentation and cancels the pending exit. Owners that conditionally mount an editor can remove it in `onExitComplete`, which runs once after the surface unmounts.
+**Panel Dialog** (`Dialog preset="panel"`) is the fixed management-panel layout:
+800px wide, 640px high, with a 600px heading and content measure. The heading and
+body form one vertically centered group when content is short. Long content uses
+the available body height and scrolls; it does not resize the surface. The minimum
+top inset and heading-to-body gap share one measure: the header chrome inset plus
+16px. Floating footers reserve only their actual action height at the bottom,
+with trailing body space for the fade. Plain headings
+use the small control height, while a brand mark can grow naturally. Header
+actions or a standalone close button stay in the upper-right corner; use
+`DialogHeaderLeading` for a fixed upper-left back action. Width and height shrink
+within the viewport gutter. `DialogBody` owns scrolling and responsive horizontal
+insets. Use direct `DialogHeader` / `DialogHeading`, `DialogBody`, and optional
+`DialogFooter` children; group right-side actions in `DialogHeaderActions`.
+The preset selects `xl` regardless of `size`; the default preset retains the
+existing content-sized behavior. Keep product copy and account logic in consumers.
+The only new geometry token is `overlay.dialog.panelBlockSize`: the existing
+width and spacing scales cover the other dimensions, but do not define a fixed
+panel height.
+
+```tsx
+<Dialog open={open} onOpenChange={setOpen} preset="panel">
+  <DialogHeader>
+    <DialogHeading><DialogTitle>Manage accounts</DialogTitle></DialogHeading>
+    <DialogHeaderActions><DialogClose /></DialogHeaderActions>
+  </DialogHeader>
+  <DialogBody>{accountList}</DialogBody>
+</Dialog>
+```
+
+Keep `Dialog` and `Sheet` mounted and set `open={false}` to close them. They retain the last committed children, preset, size, placement, classes, and styles during the exit animation, with interaction disabled, so clearing an owner selection does not resize the surface. Reopening uses the latest presentation and cancels the pending exit. Owners that conditionally mount an editor can remove it in `onExitComplete`, which runs once after the surface unmounts.
 
 PageHeader `md` uses the settings title with a primary 15px description; `display` uses the welcome heading and medium 17px introduction with a 12px gap. ActionCard uses 12px padding, section-heading typography (15px semibold), and a primary 13px single-line action description. Its inset outline does not inflate the 62px medium minimum height; longer content keeps the independent sibling actions and OverflowText behavior.
 
@@ -841,6 +1019,8 @@ PageHeader `md` uses the settings title with a primary 15px description; `displa
 KeyHint uses 10px text on a 10px line and 2px block padding. StatusPill uses a 14px line with 2px block padding; opt into `emphasis` for short mode labels such as Ask, while ordinary status descriptions retain readable content colors. LauncherButton owns a 72px minimum width, 40px height, 10px side padding, 4px gap, 12px icon and 11px monospace text. Product shells may retain a deliberate compact greeting that expands into this geometry.
 
 Composer and ChatComposer share the 16px surface radius, 8px padding, 12px content gap, composer border, context tint, and composer shadow. Compact ChatComposer uses a 24px action track plus 8px padding on each side and two 1px borders (42px border-box height); expanded height follows editor content. The generic context shell has no duplicate outer border or surface inset. Queue and editor state remain owned by their existing slots and product adapters.
+
+Place a queued message preview and its `ChatComposerQueueAttachmentBadge` inside `ChatComposerQueueItemMessage`, within `ChatComposerQueueItemContent`. This keeps short text and attachments together while long previews shrink. Status descriptions remain siblings below the message line. `ChatComposerQueueItemActions` reserves consistent action widths and aligns controls to that first line; narrow trays keep icon actions accessible.
 
 ActivityItem `surface` uses a 40px minimum row with a centered outline, 12px
 radius, 9px block padding, 12px leading inset and 9px trailing inset. The 22px
@@ -898,3 +1078,14 @@ Checkbox, Select, Combobox, MultiSelect, NumberInput, SearchField and Textarea
 consume those references through intervening wrappers. A control's explicit name
 or own label takes precedence; descriptions are combined. Give each child in a
 composite field its own name. Nested `Field` controls retain their own labels.
+
+`ChatComposerQueue` has no outer border. Each row has equal block padding and starts with an inset hairline;
+the final row has no bottom hairline and meets the composer without an extra
+gap. `ChatComposerQueueItem.leadingControl` accepts an accessible interactive
+control; `leadingIcon` remains decorative. `useQueueReorder` supplies pointer
+capture, edge scrolling and cancellation when the authoritative
+revision changes. Pass only reorderable IDs and keep the actual order in the
+product owner until its mutation succeeds. Arrow keys do not reorder the queue;
+product action menus provide explicit move-up/down commands. Drag handles carry
+an accessible label without a hover tooltip. Disabled or legacy hosts must expose
+a clear reason in their product surface.

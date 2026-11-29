@@ -137,7 +137,14 @@ Important notes:
             .get("path")
             .and_then(Value::as_str)
             .ok_or_else(|| OpenBitFunError::validation("path parameter is required".to_string()))?;
-        file_permission_intents("edit", [path], context)
+        let mut intents = file_permission_intents("edit", [path], context)?;
+        let resources = intents
+            .iter()
+            .find(|intent| intent.action == "edit")
+            .map(|intent| intent.resources.clone())
+            .unwrap_or_default();
+        intents.push(PermissionIntent::new("delete", resources));
+        Ok(intents)
     }
 
     async fn validate_input(
@@ -446,6 +453,7 @@ mod tests {
                 dialog_turn_id: None,
                 workspace: Some(workspace),
                 loaded_deferred_tool_specs: Vec::new(),
+                model_client: None,
                 primary_model_facts: Default::default(),
                 custom_data: Default::default(),
                 computer_use_host: None,

@@ -16,9 +16,11 @@ use openbitfun_core::util::errors::OpenBitFunError;
 use openbitfun_events::{project_agentic_frontend_event, AgenticEvent};
 use openbitfun_product_domains::product_search::SessionContentSearchRequest;
 use openbitfun_runtime_ports::{
-    AgentSessionArchiveRequest, AgentSessionCreateRequest, AgentSessionDeleteRequest,
-    AgentSessionModeUpdateRequest, AgentSessionRenameRequest, AgentThreadGoalGetRequest,
-    SessionStoragePathRequest, SessionTurnWindowRequest,
+    AgentSessionArchiveRequest, AgentSessionArchiveStateRequest, AgentSessionCreateRequest,
+    AgentSessionDeleteRequest, AgentSessionForkAtTurnRequest, AgentSessionForkRequest,
+    AgentSessionLineageRequest, AgentSessionModeUpdateRequest, AgentSessionRenameRequest,
+    AgentSessionUsageRequest, AgentThreadGoalGetRequest, SessionStoragePathRequest,
+    SessionTurnWindowRequest,
 };
 
 use crate::diagnostics::{OUTCOME_UNKNOWN_ERROR_CODE, SESSION_IN_USE_ERROR_CODE};
@@ -207,12 +209,9 @@ pub(super) async fn resolved_session_storage_scope(
 /// Whether the controller named the session's workspace, by ID or by the
 /// legacy path projection. Only such requests can (re)load the session.
 fn has_session_workspace_scope(request: &Value) -> bool {
-    ["workspaceId", "workspacePath"].iter().any(|key| {
-        request
-            .get(key)
-            .and_then(Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty())
-    })
+    ["workspaceId", "workspacePath"]
+        .iter()
+        .any(|key| optional_string(request, key).is_some())
 }
 
 fn validated_session_id(request: &Value) -> Result<String, String> {
@@ -318,6 +317,16 @@ pub(crate) async fn list_persisted_sessions_page(
         .transpose()
         .map_err(|error| format!("Invalid session activity ids: {error}"))?;
     let query = session_catalog_query(request)?;
+    let refresh_external_discovery = request
+        .get("refresh_external_discovery")
+        .or_else(|| request.get("refreshExternalDiscovery"))
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or("Invalid external discovery refresh flag")
+        })
+        .transpose()?
+        .unwrap_or(false);
     let page = state
         .compatibility
         .list_persisted_sessions_page_with_activity_and_query(
@@ -327,6 +336,7 @@ pub(crate) async fn list_persisted_sessions_page(
             limit,
             session_ids.as_deref(),
             query.as_ref(),
+            refresh_external_discovery,
         )
         .await
         .map_err(|e| format!("Failed to list persisted session page: {e}"))?;
@@ -366,6 +376,26 @@ pub(crate) async fn list_persisted_sessions_count(
 
 /// CLI Peer observers can acknowledge results and persist title presentation
 /// without projecting Session history back into the Runtime.
+/// Read one session's persisted metadata, like Desktop
+/// `load_persisted_session_metadata`. Direct lookups also reach hidden child
+/// sessions, which list-level visibility filtering would drop. A controller
+/// uses it to adopt a freshly created or forked session and to seed title
+/// metadata; `null` means the host has no such session.
+pub(crate) async fn load_persisted_session_metadata(
+    state: &PeerHostState,
+    args: &Value,
+) -> Result<Value, String> {
+    let request = request_value(args);
+    let session_id = validated_session_id(request)?;
+    let workspace_path = resolved_session_storage_path(state, request).await?;
+    let metadata = state
+        .compatibility
+        .load_persisted_session_metadata(&workspace_path, &session_id)
+        .await
+        .map_err(|error| format!("Failed to load persisted session metadata: {error}"))?;
+    serde_json::to_value(metadata).map_err(|error| error.to_string())
+}
+
 pub(crate) async fn save_session_metadata(
     state: &PeerHostState,
     args: &Value,
@@ -454,6 +484,21 @@ pub(crate) async fn load_session_turn_window(
     state: &PeerHostState,
     args: &Value,
 ) -> Result<Value, String> {
+    read_session_turn_window(state, args, false).await
+}
+
+pub(crate) async fn load_session_trajectory(
+    state: &PeerHostState,
+    args: &Value,
+) -> Result<Value, String> {
+    read_session_turn_window(state, args, true).await
+}
+
+async fn read_session_turn_window(
+    state: &PeerHostState,
+    args: &Value,
+    trajectory: bool,
+) -> Result<Value, String> {
     let request = request_value(args);
     let session_id = validated_session_id(request)?;
     let workspace_path = resolved_session_storage_path(state, request).await?;
@@ -465,19 +510,62 @@ pub(crate) async fn load_session_turn_window(
                 workspace_path: workspace_path.clone(),
                 session_id,
                 include_internal: optional_bool(request, "includeInternal").unwrap_or(false),
-                target_storage_turn_index: request
-                    .get("targetStorageTurnIndex")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| "targetStorageTurnIndex is required".to_string())?
-                    as usize,
+                target_storage_turn_index: if trajectory
+                    && optional_bool(request, "catalogOnly").unwrap_or(false)
+                {
+                    usize::MAX
+                } else {
+                    request
+                        .get("targetStorageTurnIndex")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| "targetStorageTurnIndex is required".to_string())?
+                        as usize
+                },
                 expected_turn_id: optional_string(request, "expectedTurnId"),
                 expected_catalog_revision: optional_string(request, "expectedCatalogRevision"),
-                before: request.get("before").and_then(Value::as_u64).unwrap_or(4) as usize,
-                after: request.get("after").and_then(Value::as_u64).unwrap_or(12) as usize,
+                before: if trajectory {
+                    0
+                } else {
+                    request.get("before").and_then(Value::as_u64).unwrap_or(4) as usize
+                },
+                after: if trajectory {
+                    request
+                        .get("after")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(8)
+                        .clamp(1, 8) as usize
+                } else {
+                    request.get("after").and_then(Value::as_u64).unwrap_or(12) as usize
+                },
             },
         )
         .await
         .map_err(|e| format!("Failed to load session Turn window: {e}"))?;
+    if trajectory && optional_bool(request, "catalogOnly").unwrap_or(false) {
+        if let openbitfun_services_core::session::SessionTurnWindowResponse::NotFound { catalog }
+        | openbitfun_services_core::session::SessionTurnWindowResponse::Stale { catalog } =
+            response
+        {
+            return serde_json::to_value(
+                openbitfun_services_core::session::trajectory::SessionTrajectoryPage::Catalog {
+                    catalog,
+                },
+            )
+            .map_err(|e| format!("serialize trajectory catalog: {e}"));
+        }
+        return Err("Unexpected trajectory catalog response".into());
+    }
+    if trajectory {
+        let page = openbitfun_services_core::session::trajectory::project_session_trajectory(
+            response,
+            request.get("query").and_then(Value::as_str).unwrap_or(""),
+            request
+                .get("nodeOffset")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+        );
+        return serde_json::to_value(page).map_err(|e| format!("serialize trajectory: {e}"));
+    }
     serde_json::to_value(response).map_err(|e| format!("serialize Turn window: {e}"))
 }
 
@@ -695,6 +783,178 @@ pub(crate) async fn rename_session(state: &PeerHostState, args: &Value) -> Resul
     Ok(Value::Null)
 }
 
+/// Fork a session through the selected persisted turn, like Desktop
+/// `fork_session`. A controller uses it to branch from a turn and to save a
+/// temporary `/btw` side question as an independent session.
+pub(crate) async fn fork_session(state: &PeerHostState, args: &Value) -> Result<Value, String> {
+    let request = request_value(args);
+    let source_turn_id = get_string(request, "sourceTurnId")?;
+    if source_turn_id.trim().is_empty() {
+        return Err("source_turn_id is required".to_string());
+    }
+    branch_session(state, request, Some(source_turn_id)).await
+}
+
+/// Copy the whole session through its latest persisted turn, like Desktop
+/// `copy_session` (advertised as `whole_session_copy_v1`).
+pub(crate) async fn copy_session(state: &PeerHostState, args: &Value) -> Result<Value, String> {
+    branch_session(state, request_value(args), None).await
+}
+
+/// The Agent Runtime owns session copy semantics; this only resolves the
+/// owning workspace and projects the result in Desktop's `SessionBranchResult`
+/// wire shape.
+async fn branch_session(
+    state: &PeerHostState,
+    request: &Value,
+    source_turn_id: Option<String>,
+) -> Result<Value, String> {
+    let source_session_id = get_string(request, "sourceSessionId")?;
+    openbitfun_agent_runtime::session_control::validate_session_id(&source_session_id)?;
+    let scope = ensure_session_workspace_runtime_ownership(state, request).await?;
+    let workspace_id = optional_string(request, "workspaceId");
+    // The runtime resolves an owning workspace ID itself; the path is only the
+    // pre-ID upgrade input for controllers that cannot send one.
+    let workspace_path = if workspace_id.is_some() {
+        String::new()
+    } else {
+        scope.workspace_path.to_string_lossy().to_string()
+    };
+    let result = match source_turn_id {
+        Some(source_turn_id) => {
+            state
+                .agent_runtime
+                .fork_session_at_turn(AgentSessionForkAtTurnRequest {
+                    workspace_id,
+                    workspace_path,
+                    source_session_id,
+                    source_turn_id,
+                    remote_connection_id: scope.remote_connection_id,
+                    remote_ssh_host: scope.remote_ssh_host,
+                })
+                .await
+        }
+        None => {
+            state
+                .agent_runtime
+                .fork_session(AgentSessionForkRequest {
+                    workspace_id,
+                    workspace_path,
+                    source_session_id,
+                    remote_connection_id: scope.remote_connection_id,
+                    remote_ssh_host: scope.remote_ssh_host,
+                })
+                .await
+        }
+    }
+    .map_err(|error| format!("Failed to fork session: {}", error.into_message()))?;
+    Ok(json!({
+        "sessionId": result.session_id,
+        "sessionName": result.session_name,
+        "agentType": result.agent_type,
+    }))
+}
+
+/// Restore an archived session, like Desktop `unarchive_session`. Without it a
+/// session archived from a controller could never come back on this host.
+pub(crate) async fn unarchive_session(
+    state: &PeerHostState,
+    args: &Value,
+) -> Result<Value, String> {
+    let request = request_value(args);
+    let session_id = validated_session_id(request)?;
+    let scope = ensure_session_workspace_runtime_ownership(state, request).await?;
+    state
+        .agent_runtime
+        .set_session_archived(AgentSessionArchiveStateRequest {
+            workspace_id: optional_string(request, "workspaceId"),
+            workspace_path: scope.workspace_path.to_string_lossy().to_string(),
+            session_id,
+            archived: false,
+            remote_connection_id: scope.remote_connection_id,
+            remote_ssh_host: scope.remote_ssh_host,
+        })
+        .await
+        .map_err(|error| format!("Failed to save session metadata: {}", error.into_message()))?;
+    Ok(Value::Null)
+}
+
+/// The workspace's archived sessions, like Desktop `list_archived_sessions`.
+pub(crate) async fn list_archived_sessions(
+    state: &PeerHostState,
+    args: &Value,
+) -> Result<Value, String> {
+    use openbitfun_core::service::session::SessionStatus;
+    let request = request_value(args);
+    let workspace_path = resolved_session_storage_path(state, request).await?;
+    let archived: Vec<_> = state
+        .compatibility
+        .list_persisted_sessions(&workspace_path)
+        .await
+        .map_err(|error| format!("Failed to list sessions: {error}"))?
+        .into_iter()
+        .filter(|session| session.status == SessionStatus::Archived)
+        .collect();
+    serde_json::to_value(archived).map_err(|error| error.to_string())
+}
+
+/// Permanently delete every archived session in the workspace, like Desktop
+/// `delete_all_archived_sessions`; answers how many were deleted. Each
+/// deletion goes through the same runtime path as `delete_session`.
+pub(crate) async fn delete_all_archived_sessions(
+    state: &PeerHostState,
+    args: &Value,
+) -> Result<Value, String> {
+    use openbitfun_core::service::session::SessionStatus;
+    let request = request_value(args);
+    let workspace_path = resolved_session_storage_path(state, request).await?;
+    let archived = state
+        .compatibility
+        .list_persisted_sessions(&workspace_path)
+        .await
+        .map_err(|error| format!("Failed to list sessions: {error}"))?
+        .into_iter()
+        .filter(|session| session.status == SessionStatus::Archived);
+    let mut deleted: u32 = 0;
+    for session in archived {
+        state
+            .agent_runtime
+            .delete_session(AgentSessionDeleteRequest {
+                workspace_id: optional_string(request, "workspaceId"),
+                workspace_path: optional_string(request, "workspacePath").unwrap_or_default(),
+                session_id: session.session_id,
+                remote_connection_id: optional_string(request, "remoteConnectionId"),
+                remote_ssh_host: optional_string(request, "remoteSshHost"),
+            })
+            .await
+            .map_err(|error| format!("Failed to delete session: {}", error.into_message()))?;
+        deleted += 1;
+    }
+    Ok(json!(deleted))
+}
+
+/// The fork/branch tree around a session, like Desktop `get_session_lineage`.
+pub(crate) async fn get_session_lineage(
+    state: &PeerHostState,
+    args: &Value,
+) -> Result<Value, String> {
+    let request = request_value(args);
+    let session_id = validated_session_id(request)?;
+    let scope = session_storage_request(state, request).await?;
+    let lineage = state
+        .agent_runtime
+        .get_session_lineage(AgentSessionLineageRequest {
+            workspace_id: optional_string(request, "workspaceId"),
+            workspace_path: scope.workspace_path.to_string_lossy().to_string(),
+            anchor_session_id: session_id,
+            remote_connection_id: scope.remote_connection_id,
+            remote_ssh_host: scope.remote_ssh_host,
+        })
+        .await
+        .map_err(|error| format!("Failed to load session lineage: {}", error.into_message()))?;
+    serde_json::to_value(lineage).map_err(|error| error.to_string())
+}
+
 pub(crate) async fn archive_session(state: &PeerHostState, args: &Value) -> Result<Value, String> {
     let request = request_value(args);
     let session_id = validated_session_id(request)?;
@@ -765,6 +1025,49 @@ pub(crate) async fn get_session_thread_goal(
     Ok(json!({ "goal": goal }))
 }
 
+pub(super) async fn read_session_header_for_selector(
+    state: &PeerHostState,
+    request: &Value,
+    session_id: &str,
+) -> Result<openbitfun_core::agentic::core::Session, String> {
+    openbitfun_core_types::validate_session_id(session_id)?;
+    let storage_path = if has_session_workspace_scope(request) {
+        ensure_session_workspace_runtime_ownership(state, request).await?;
+        Some(resolved_session_storage_path(state, request).await?)
+    } else {
+        None
+    };
+    state
+        .compatibility
+        .read_session_header(
+            storage_path.as_deref(),
+            session_id,
+            optional_bool(request, "includeInternal").unwrap_or(false),
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn get_model_routing_status(
+    state: &PeerHostState,
+    args: &Value,
+) -> Result<Value, String> {
+    let request = request_value(args);
+    let session = if let Some(session_id) = optional_string(request, "sessionId") {
+        Some(read_session_header_for_selector(state, request, &session_id).await?)
+    } else {
+        None
+    };
+    let status =
+        openbitfun_core::agentic::execution::round_model_routing::configuration::session_status(
+            session.as_ref(),
+            optional_bool(request, "probe").unwrap_or(false),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    serde_json::to_value(status).map_err(|error| error.to_string())
+}
+
 pub(crate) async fn update_session_model(
     state: &PeerHostState,
     args: &Value,
@@ -772,6 +1075,7 @@ pub(crate) async fn update_session_model(
     let request = request_value(args);
     let session_id = validated_session_id(request)?;
     let model_name = get_string(request, "modelName")?;
+    let routing_mode = optional_string(request, "routingMode");
     let reasoning_preset = optional_string(request, "reasoningPreset")
         .map(|preset| preset.trim().to_string())
         .filter(|preset| !preset.is_empty());
@@ -780,11 +1084,12 @@ pub(crate) async fn update_session_model(
         let storage = resolved_session_storage_path(state, request).await?;
         state
             .compatibility
-            .update_session_model_selection_from_storage_path(
+            .update_session_model_selection_from_storage_path_with_routing(
                 &storage,
                 &session_id,
                 &model_name,
                 reasoning_preset.as_deref(),
+                routing_mode.as_deref(),
                 optional_bool(request, "includeInternal").unwrap_or(false),
             )
             .await
@@ -798,6 +1103,7 @@ pub(crate) async fn update_session_model(
             selection: AgentSessionModelSelection {
                 model_id: model_name,
                 reasoning_preset,
+                routing_mode,
             },
         })
         .await
@@ -895,6 +1201,31 @@ pub(crate) async fn get_available_modes(
     let mode_infos = get_agent_registry()
         .get_modes_info_for_workspace(workspace_id.as_deref(), workspace_id.is_some())
         .await;
+    let include_counts = request
+        .get("includeSubagentCounts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let counts = if include_counts {
+        let local_scope = match workspace_id.as_deref() {
+            Some(id) => {
+                state
+                    .workspace_service
+                    .require_workspace(id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .workspace_kind
+                    != openbitfun_core::service::workspace::WorkspaceKind::Remote
+            }
+            None => false,
+        };
+        Some(
+            get_agent_registry()
+                .mode_manageable_subagent_counts(&mode_infos, workspace_id.as_deref(), local_scope)
+                .await,
+        )
+    } else {
+        None
+    };
     let dtos: Vec<Value> = mode_infos
         .into_iter()
         .map(|info| {
@@ -902,7 +1233,11 @@ pub(crate) async fn get_available_modes(
                 .config_profile_id
                 .clone()
                 .unwrap_or_else(|| info.id.clone());
-            json!({
+            let count = counts
+                .as_ref()
+                .and_then(|counts| counts.get(&config_profile_id))
+                .copied();
+            let mut dto = json!({
                 "id": info.id,
                 "name": info.name,
                 "description": info.description,
@@ -916,7 +1251,13 @@ pub(crate) async fn get_available_modes(
                 "source": info.source,
                 "path": info.path,
                 "model": info.model,
-            })
+            });
+            if let Some(count) = count {
+                dto.as_object_mut()
+                    .unwrap()
+                    .insert("manageableSubagentCount".into(), Value::from(count));
+            }
+            dto
         })
         .collect();
     Ok(Value::Array(dtos))
@@ -955,6 +1296,80 @@ pub(crate) async fn get_session_stats(
         "total_turns": stats.total_turns,
         "total_changes": stats.total_changes
     }))
+}
+
+/// Builds the session usage / context-breakdown report with the same shared
+/// runtime port the Desktop command uses, so a controller reading this host's
+/// session gets an identical `SessionUsageReport` DTO. Read-only: the report
+/// owner opens its own consistent persisted-session view.
+pub(crate) async fn get_session_usage_report(
+    state: &PeerHostState,
+    args: &Value,
+) -> Result<Value, String> {
+    let request = request_value(args);
+    let session_id = validated_session_id(request)?;
+    let scope = session_storage_request(state, request).await?;
+    let options = usage_report_options(request)?;
+    let path_label = scope.workspace_path.to_string_lossy().into_owned();
+    let mut report = state
+        .agent_runtime
+        .generate_session_usage(AgentSessionUsageRequest {
+            workspace_id: optional_string(request, "workspaceId"),
+            session_id,
+            workspace_path: Some(path_label.clone()),
+            remote_connection_id: scope.remote_connection_id.clone(),
+            remote_ssh_host: scope.remote_ssh_host.clone(),
+            include_hidden_subagents: options.include_hidden_subagents,
+            include_system_prompt_preview: options.include_system_prompt_preview,
+            context_preview_category: options.context_preview_category,
+            context_estimate: options.context_estimate,
+        })
+        .await
+        .map_err(|error| {
+            format!(
+                "Failed to generate session usage report: {}",
+                error.into_message()
+            )
+        })?;
+    report.workspace.path_label = Some(path_label);
+    report.workspace.remote_connection_id = scope.remote_connection_id;
+    report.workspace.remote_ssh_host = scope.remote_ssh_host;
+    serde_json::to_value(report).map_err(|error| format!("serialize usage report: {error}"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct UsageReportOptions {
+    include_hidden_subagents: bool,
+    include_system_prompt_preview: bool,
+    context_preview_category: Option<openbitfun_core_types::UsageContextCategory>,
+    context_estimate: Option<openbitfun_core_types::UsageContextEstimateRequest>,
+}
+
+/// Reads the Desktop `GetSessionUsageReportRequest` option fields with the
+/// same defaults (hidden subagents included, no prompt preview). Accepts both
+/// the snake_case Tauri shape and camelCase, and ignores absent/null fields so
+/// older controllers keep working.
+fn usage_report_options(request: &Value) -> Result<UsageReportOptions, String> {
+    let context_preview_category = ["contextPreviewCategory", "context_preview_category"]
+        .iter()
+        .find_map(|key| request.get(*key))
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()
+        .map_err(|error| format!("Invalid context preview category: {error}"))?;
+    Ok(UsageReportOptions {
+        include_hidden_subagents: optional_bool(request, "includeHiddenSubagents").unwrap_or(true),
+        include_system_prompt_preview: optional_bool(request, "includeSystemPromptPreview")
+            .unwrap_or(false),
+        context_preview_category,
+        context_estimate: ["contextEstimate", "context_estimate"]
+            .iter()
+            .find_map(|key| request.get(*key))
+            .filter(|value| !value.is_null())
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+            .map_err(|error| format!("Invalid context estimate options: {error}"))?,
+    })
 }
 
 fn session_stats_validation_error(error: impl std::fmt::Display) -> String {
@@ -1004,6 +1419,57 @@ pub(crate) async fn save_session_turn(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn usage_report_options_match_desktop_defaults_and_legacy_payloads() {
+        use openbitfun_core_types::UsageContextCategory;
+        use serde_json::json;
+        assert_eq!(
+            super::usage_report_options(&json!({ "session_id": "s" })).unwrap(),
+            super::UsageReportOptions {
+                include_hidden_subagents: true,
+                include_system_prompt_preview: false,
+                context_preview_category: None,
+                context_estimate: None,
+            }
+        );
+        let snake = json!({
+            "include_hidden_subagents": false,
+            "include_system_prompt_preview": true,
+            "context_preview_category": "toolDefinitions",
+        });
+        assert_eq!(
+            super::usage_report_options(&snake).unwrap(),
+            super::UsageReportOptions {
+                include_hidden_subagents: false,
+                include_system_prompt_preview: true,
+                context_preview_category: Some(UsageContextCategory::ToolDefinitions),
+                context_estimate: None,
+            }
+        );
+        // A category a newer controller knows maps to Unknown instead of failing.
+        let future = json!({ "contextPreviewCategory": "somethingNew" });
+        assert_eq!(
+            super::usage_report_options(&future)
+                .unwrap()
+                .context_preview_category,
+            Some(UsageContextCategory::Unknown)
+        );
+        for key in ["contextEstimate", "context_estimate"] {
+            let options = super::usage_report_options(
+                &json!({key: {"includeContents": true, "contextOnly": true}}),
+            )
+            .unwrap();
+            assert_eq!(
+                options.context_estimate,
+                Some(openbitfun_core_types::UsageContextEstimateRequest {
+                    include_contents: true,
+                    context_only: true,
+                })
+            );
+        }
+        assert!(super::usage_report_options(&json!({ "context_preview_category": 3 })).is_err());
+    }
+
     use super::{
         overlay_live_session_state, peer_core_session_error, peer_runtime_session_error,
         restored_session_to_json, runtime_event_snapshot_to_json, session_stats_validation_error,
@@ -1020,6 +1486,18 @@ mod tests {
 
     #[test]
     fn session_catalog_query_keeps_legacy_peers_and_workspace_identity_compatible() {
+        for field in [
+            "workspace_id",
+            "workspaceId",
+            "workspace_path",
+            "workspacePath",
+        ] {
+            let mut request = serde_json::json!({"sessionId": "session-1"});
+            request[field] = serde_json::json!("workspace");
+            assert!(super::has_session_workspace_scope(&request));
+            request[field] = serde_json::json!(" ");
+            assert!(!super::has_session_workspace_scope(&request));
+        }
         let query =
             serde_json::json!({"workspaceId": "main", "ordering": "updated", "source": "codex"});
         for field in ["workspace_id", "workspaceId"] {

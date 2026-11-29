@@ -10,6 +10,36 @@ cross-compilation. Windows native execution, GNOME Wayland portal execution and
 remote end-to-end control remain acceptance gaps. Compilation is not native
 acceptance, and background support is limited to each provider's declared routes.
 
+## Native provider ownership
+
+`services/computer-use` owns the Windows, macOS and Linux native implementation.
+Desktop and graphical CLI execution inject the same `NativeComputerUseHost`;
+`tool-contracts::computer_use_host` owns the portable provider interface and
+`core::agentic::tools::computer_use_host` remains a source-path facade. Core
+continues to own tool orchestration and product permission policy. The provider
+receives the host's diagnostic directory instead of discovering Core config.
+
+CLI chat/exec (including the executing Shared/Peer host) register a provider only
+inside a graphical login session. macOS keeps the real main thread servicing
+CoreFoundation/main dispatch while the existing async Runtime runs on its worker.
+Shutdown revokes native control before that run loop ends. Startup never prompts
+for OS consent. The `computer-use` CLI command exposes status, the existing
+`ai.computer_use_enabled` switch and explicit native permission requests. The
+shared setting defaults to enabled when absent; saved true/false values survive
+upgrades. Provider availability, OS consent and tool approval are separate gates.
+Linux's GStreamer/Tesseract adapters load system libraries on demand so headless
+CLI startup does not require desktop packages. Missing libraries and plugins
+return explicit capture/OCR errors. The native contract and existing Linux
+portal/AT-SPI capability limits remain unchanged.
+
+Remote workspace refusal is unchanged. Remote control can drive a graphical CLI
+host's Agent with its own OS consent and normal cancellation; OS dialogs still
+require a person at that host. CLI does not advertise the Desktop sharing/preview
+capability. Detached Dispatch has no negotiated GUI provider and stays disabled;
+ACP and the stdio server likewise keep their provider-free initialization. No
+persisted record or remote wire shape changes in this extraction.
+
+
 ## Product contract
 
 Computer Use controls the GUI on the machine that owns the selected provider.
@@ -30,6 +60,15 @@ The operating system owns privacy/sharing indicators. OpenBitFun neither imitate
 macOS's Sharing menu on other systems nor suppresses native capture borders.
 Product feedback adds target, mode, action, preview and Stop without claiming to
 replace system consent or system Stop Sharing.
+
+The Desktop status response advertises `control-status-wait-v1`. After observing
+an idle or stopped state, a controller can pass its `generation` and `state` to
+the same status command. The native service registers a transition notification
+before reading state and returns on a change or after five seconds. Active,
+starting and sharing-request states return immediately. The card retains its
+one-second refresh gap and scopes pending responses to the device activation.
+Legacy hosts use the existing immediate status read. Status waits use background
+transport capacity, while Stop uses the interactive request queue.
 
 ## Browser tool orchestration
 
@@ -117,19 +156,35 @@ background input.
 
 ## Ownership and execution
 
-Portable DTOs and `AppInputAction` live in `tool-contracts`; the host port lives in
-Core. Desktop owns native resources and platform adapters. Assembly must not own
-OS APIs, native focus workarounds or concrete capture implementations.
+This section details the split stated in
+[Native provider ownership](#native-provider-ownership). Core does not depend on
+`services/computer-use`; it reaches the provider only through the injected port.
 
-The shared action catalog and structural target validation live in
-`tool-contracts`. Desktop's `control_session/admission.rs` is a deterministic
-owner/mode/lease state machine; its facade alone performs native cleanup and
-carries tokens across workers. `desktop_host/observation.rs` coordinates native
-reads, while `observation_cache.rs` stores bounded references without owning input
-permission. `computer_use_geometry` adapts the independent `computer-use-rust`
-project's image/content/surface mapping for all three platforms. The reference
-project's macOS-only capture/input and standalone MCP/session shell are not a
-replacement for the existing Windows, Linux or product runtime providers.
+| Owner | Owns | Must not |
+|---|---|---|
+| `tool-contracts` (`computer_use*` modules) | Portable DTOs, `AppInputAction` and its structural target validation, the shared action catalog (`ControlActionPolicy`), control and permission facts, `CaptureGeometry`, the settle decision and the `ComputerUseHost` port | Hold OS handles or make permission decisions |
+| `services/computer-use` | Native resources and platform adapters for Windows, macOS and Linux: capture, AX/UIA/AT-SPI, input, OS permission probes and requests, remembered grants, the control session and `NativeComputerUseHost`; `host_runtime` holds CLI graphical-session admission and the macOS main run loop | Import Core, Tauri or the CLI, or discover Core config |
+| Core (Assembly) | The ComputerUse tool and its permission policy, the `computer_use_program` executor, the `ai.computer_use_enabled`, missing-provider and remote-workspace gates, and release of a turn's control through the port; its `computer_use_host` module only re-exports that port | Own OS APIs, native focus workarounds or concrete capture implementations |
+| Desktop | Provider injection and its diagnostic directory, the Tauri status, permission, sharing and preview commands, and the devtools-only full Tool fixtures | Reintroduce a native implementation |
+| CLI | Provider injection and its diagnostic directory for chat/exec inside a graphical login session, the main-thread run-loop adapter and the `computer-use` command | Reintroduce a native implementation, or infer a provider for Dispatch, ACP or the stdio server |
+
+Service paths below are relative to
+`src/crates/services/computer-use/src/computer_use/`.
+`control_session/admission.rs` is a deterministic owner/mode/lease state machine
+with no OS handles; its facade `control_session.rs` alone performs native
+cleanup and carries tokens across workers. `desktop_host/` implements the port
+for `NativeComputerUseHost`. The directory kept its name when it moved out of
+the Desktop app; Desktop and CLI share it. `desktop_host/observation.rs`
+coordinates native reads, while `observation_cache.rs` stores bounded references
+without owning input permission. The
+[Native Computer Use guide](../../src/crates/services/computer-use/AGENTS.md)
+has the full module map.
+
+`tool-contracts::computer_use_geometry` adapts the independent
+`computer-use-rust` project's image/content/surface mapping for all three
+platforms. The reference project's macOS-only capture/input and standalone
+MCP/session shell are not a replacement for the existing Windows, Linux or
+product runtime providers.
 
 ### Reference implementation migration
 
@@ -139,8 +194,8 @@ runtime, build, test or filesystem dependency of OpenBitFun.
 
 | Area | Reference source | OpenBitFun owner and adaptation |
 |---|---|---|
-| Permission query/request | `src/native/permissions.rs`, native permission probes | `computer_use_permissions` contracts, Desktop `permissions.rs`, `ComputerUsePermissions.tsx`; four separate read-only probes and explicit request receipts; Windows capability/UIPI facts and Linux AT-SPI/session consent replace macOS-specific assumptions |
-| App sharing and control grants | `src/sharing.rs`, `src/grants.rs`, sharing controls in `src/gui.rs` | Admission state machine plus Desktop `sharing.rs`, `shared_preview.rs`, `process_identity.rs`, `grants.rs`, `share_grants.rs`; user-selected native window, observe first, separate revocable grant, executable-bound remembered preference, manual preview gestures |
+| Permission query/request | `src/native/permissions.rs`, native permission probes | `computer_use_permissions` contracts, native service `permissions.rs`, Web `ComputerUsePermissions.tsx`; four separate read-only probes and explicit request receipts; Windows capability/UIPI facts and Linux AT-SPI/session consent replace macOS-specific assumptions |
+| App sharing and control grants | `src/sharing.rs`, `src/grants.rs`, sharing controls in `src/gui.rs` | Admission state machine plus native service `sharing.rs`, `shared_preview.rs`, `process_identity.rs`, `grants.rs`, `share_grants.rs`; user-selected native window, observe first, separate revocable grant, executable-bound remembered preference, manual preview gestures |
 | Coordinate conversion | `CoordinateMap` in `src/sharing.rs` | Portable `CaptureGeometry` and Web `previewGeometry.ts`; image/content/global/preview round trips, aspect fit, negative origins, independent X/Y scales, strict padding rejection and immutable screenshot identity |
 | Virtual mouse | `src/cursor.rs`, GUI cursor rendering | Web `VirtualCursor.ts` ports the deterministic physical model, rendered by `PreviewCursor.tsx`; 63 Rust-generated reference samples cover movement, retargeting, immediate placement, resize and visibility. Existing passive native overlays remain platform adapters |
 | Background control | Native directed/semantic input and desktop-state comparison | Existing AX/UIA/AT-SPI and directed-input providers plus `background_guard.rs`; diagnostic focus/pointer/window-order evidence, explicit unsupported routes, no restore or replay. Concurrent human input does not revoke Agent control. The reference's implicit Command modifier is not copied because it changes the requested click |
@@ -368,15 +423,16 @@ until the next information boundary and reuses the returned observation. It does
 not reduce the user's selected reasoning effort or impose step/retry-count caps.
 
 `get_app_state`, `app_batch` and single app-input aliases accept optional
-`include_image` (default `true`). With `false`, Desktop reads AX and refreshes
-observation/node identities without retrieving or encoding a model screenshot.
-This is suitable for sufficient semantic state or known keyboard flows. Canvas,
-visual verification and selecting image coordinates still need an image-bearing
-observation. Target preparation, control leases, cancellation and native consent
-remain unchanged; AX-only is not a different input route. Legacy port providers
-can retain their old capture path and omit the image from its result. Existing
-callers/persisted tool calls omit the field and retain their previous behavior.
-The option is local tool presentation, not a new remote GUI capability.
+`include_image` (default `true`). With `false`, the native provider reads AX and
+refreshes observation/node identities without retrieving or encoding a model
+screenshot. This is suitable for sufficient semantic state or known keyboard
+flows. Canvas, visual verification and selecting image coordinates still need an
+image-bearing observation. Target preparation, control leases, cancellation and
+native consent remain unchanged; AX-only is not a different input route. Legacy
+port providers can retain their old capture path and omit the image from its
+result. Existing callers/persisted tool calls omit the field and retain their
+previous behavior. The option is local tool presentation, not a new remote GUI
+capability.
 
 Program receipts include `observation_elapsed_ms` alongside per-step and total
 elapsed time. These measure host execution, not model reasoning or end-to-end
@@ -533,6 +589,17 @@ popup whose pixels cannot be captured is still reported with
 their AX subtrees (popup AXWindows, and open application AXMenus matched to
 their window by frame) as extra top-level nodes, and AX target validation
 accepts elements of those windows.
+
+macOS remote AppKit file-panel controls may report an off-screen proxy window
+ID. Resolve the nearest native `AXWindow`/`AXSheet`/`AXDrawer` in their AX parent
+chain before comparing the identity with the bound window and its live overlays.
+Stop at that first surface; do not admit another window by title, matching bounds,
+or by climbing past an unrelated window. Semantic writes, pointer hit/focus checks
+and foreground destination checks use the same live overlay membership. Closing
+the panel or stopping control revokes access even to retained AX references.
+`node scripts/test-macos-file-panel.mjs` exercises a disposable real NSOpenPanel,
+its proxy descendants, semantic Cancel, same-app sibling rejection and revocation;
+it requires macOS Accessibility and screen-capture access, not user project files.
 
 Pointer input follows physical hit testing: a press, move or scroll whose point
 is inside such a window is routed to the front-most one there, using its own
@@ -868,7 +935,7 @@ checks discard stale preview responses and device-switch results.
 | Scenario | Required behavior |
 |---|---|
 | Remote workspace | Existing SSH/Docker workspace refusal; never operate the controller's local GUI as fallback |
-| Remote control | An executing Desktop's Agent selects and controls its own applications without requiring an App picker on Mobile/IM; cancellation remains reachable. Native OS consent and missing GUI providers are explicit limitations; no hidden app-selection dialog |
+| Remote control | An executing Desktop or graphical CLI host's Agent selects and controls its own applications without requiring an App picker on Mobile/IM; cancellation remains reachable. Native OS consent and missing GUI providers are explicit limitations; no hidden app-selection dialog |
 | Peer Device | Share/permission/preview commands proxy to the peer only after `computer_use_sharing_v1` negotiation; controller permission is not peer permission; old peers and CLI without GUI reject explicitly |
 | Detached Dispatch | Headless execution has no implied GUI capability or submitter UI dependency; require an explicitly negotiated target provider |
 
@@ -1181,13 +1248,14 @@ expanded. That visual harness mocks transport. It is not an end-to-end Tauri
 permission-dialog test. Full OS denied-to-granted/restart flows and system Stop
 Sharing UI interaction remain manual acceptance work.
 
-Run focused checks from the [Desktop Computer Use guide](../../src/apps/desktop/src/computer_use/AGENTS.md)
+Run focused checks from the [Native Computer Use guide](../../src/crates/services/computer-use/AGENTS.md)
 and [Core guide](../../src/crates/assembly/core/AGENTS.md). A build-only result,
 ignored native test or permissive first-click fixture is not a successful strict
 background-input run.
 
 | Area | Recorded evidence | Remaining scope |
 |---|---|---|
+| CLI shared native provider | macOS real CLI process observed a disposable native window, returned AX and image content, and stopped control; shared native directed-input and Desktop full Tool fixtures passed. Linux CLI compiled; shared-provider tests, GTK/AT-SPI under D-Bus/Xvfb, generated GStreamer frames, real Tesseract OCR and missing-runtime-library errors passed. Windows shared Rust library and tests type-checked | Windows native runtime/C linkage; Linux Wayland portal chooser, PipeWire seat input; all four remote scenarios remain without end-to-end GUI evidence |
 | macOS strict production Tool pipeline | User-selected share and separate grant; five-action non-AX canvas/text/menu/scroll/emoji program with one final observation; exactly one content click and one outside-frame focus pair; native preview input and revocation; observer foreground/key/stacking and human cursor unchanged; no observer input; Stop deactivated target | Wider applications, cross-Space behavior and visual system Sharing UI acceptance |
 | macOS capture/feedback | Dedicated native fixtures exercised obscured target pixels, binding retention, movement/resize, hidden/minimized errors, closure and pointer lifetime; earlier locked-session rejection evidence was not rerun | System Stop Sharing interaction and broader platform/application matrix |
 | Linux text semantics and scope | 65 production-module tests plus a real GTK/AT-SPI activation and UTF-8 insertion fixture under D-Bus/Xvfb; portable admission, permission, grant and geometry checks | Full Linux Desktop build, GNOME Wayland portal consent, real PipeWire/seat input and sharing UI; arbitrary background coordinates remain explicitly unsupported |

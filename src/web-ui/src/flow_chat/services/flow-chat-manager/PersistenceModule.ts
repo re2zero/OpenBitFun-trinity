@@ -1,3 +1,4 @@
+import type { SessionLastTurn } from '@/shared/types/session-history';
 import { requireSessionOwningWorkspaceId } from '../../utils/sessionOrdering';
 /**
  * Persistence module
@@ -6,8 +7,9 @@ import { requireSessionOwningWorkspaceId } from '../../utils/sessionOrdering';
 
 import { createLogger } from '@/shared/utils/logger';
 import type { UiSessionMetadataField } from '@/infrastructure/api/service-api/SessionAPI';
-import { getActiveSurfaceScope } from '@/infrastructure/peer-device/deviceSurface';
+import { getActiveSurfaceScope, isLocalSurface } from '@/infrastructure/peer-device/deviceSurface';
 import type { FlowChatContext, DialogTurn } from './types';
+import { isAcpFlowSession } from '../../utils/acpSession';
 import { buildSessionMetadata } from '../../utils/sessionMetadata';
 import { settleInterruptedDialogTurn } from '../../utils/dialogTurnStability';
 import {
@@ -62,57 +64,122 @@ function clearSaveTimer(context: FlowChatContext, key: string): void {
 async function runSerialDialogTurnSave(
   context: FlowChatContext,
   sessionId: string,
-  turnId: string
+  turnId: string,
+  strict = false
 ): Promise<void> {
+  const scope = getActiveSurfaceScope();
   const key = `${sessionId}:${turnId}`;
   const existingTask = context.turnSaveInFlight.get(key);
   if (existingTask) {
     context.turnSavePending.add(key);
-    await existingTask;
+    await existingTask.catch(error => { if (strict) throw error; });
+    if (strict) scope.assertCurrent();
+    if (strict) await runSerialDialogTurnSave(context, sessionId, turnId, true);
     return;
   }
 
-  const task = (async () => {
+  const task = Promise.resolve().then(async () => {
     try {
       do {
         context.turnSavePending.delete(key);
-        await performSaveDialogTurnToDisk(context, sessionId, turnId);
+        if (strict) scope.assertCurrent();
+        await performSaveDialogTurnToDisk(context, sessionId, turnId, strict);
       } while (context.turnSavePending.has(key));
     } finally {
-      context.turnSaveInFlight.delete(key);
-      context.turnSavePending.delete(key);
+      if (context.turnSaveInFlight.get(key) === task) {
+        context.turnSaveInFlight.delete(key);
+        context.turnSavePending.delete(key);
+      }
     }
-  })();
+  });
 
   context.turnSaveInFlight.set(key, task);
   await task;
 }
 
+function mixHashByte(state: { h1: number; h2: number }, code: number): void {
+  state.h1 = Math.imul(state.h1 ^ code, 16777619) >>> 0;
+  state.h2 = (Math.imul(state.h2, 33) + code) >>> 0;
+}
+
+function mixHashString(state: { h1: number; h2: number }, value: string): void {
+  mixHashByte(state, value.length);
+  for (let i = 0; i < value.length; i += 1) {
+    mixHashByte(state, value.charCodeAt(i));
+  }
+}
+
+function mixHashValue(state: { h1: number; h2: number }, value: unknown, seen: Set<object>): void {
+  if (value === null) {
+    mixHashByte(state, 1);
+    return;
+  }
+  if (value === undefined) {
+    mixHashByte(state, 2);
+    return;
+  }
+  const kind = typeof value;
+  if (kind === 'string') {
+    mixHashByte(state, 3);
+    mixHashString(state, value as string);
+    return;
+  }
+  if (kind === 'number') {
+    mixHashByte(state, 4);
+    mixHashString(state, Number.isFinite(value as number) ? String(value) : 'null');
+    return;
+  }
+  if (kind === 'boolean') {
+    mixHashByte(state, (value as boolean) ? 5 : 6);
+    return;
+  }
+  if (kind !== 'object') {
+    return;
+  }
+  const obj = value as object;
+  if (seen.has(obj)) {
+    mixHashByte(state, 7);
+    return;
+  }
+  seen.add(obj);
+  if (Array.isArray(obj)) {
+    mixHashByte(state, 8);
+    mixHashByte(state, obj.length);
+    for (let i = 0; i < obj.length; i += 1) {
+      mixHashValue(state, obj[i], seen);
+    }
+    seen.delete(obj);
+    return;
+  }
+  mixHashByte(state, 9);
+  const record = obj as Record<string, unknown>;
+  for (const key in record) {
+    if (Object.prototype.hasOwnProperty.call(record, key)) {
+      const child = record[key];
+      if (child !== undefined && typeof child !== 'function') {
+        mixHashString(state, key);
+        mixHashValue(state, child, seen);
+      }
+    }
+  }
+  seen.delete(obj);
+}
+
 /**
- * Calculate content hash for dialog turn (for deduplication)
+ * Calculate content hash for dialog turn (for deduplication) without allocating
+ * a multi-hundred-KB `JSON.stringify` buffer over tool results and round items.
  */
 export function calculateTurnHash(dialogTurn: DialogTurn): string {
-  const keyData = JSON.stringify({
-    status: dialogTurn.status,
-    roundsCount: dialogTurn.modelRounds.length,
-    lastRoundData: dialogTurn.modelRounds[dialogTurn.modelRounds.length - 1]
-      ? {
-          ...dialogTurn.modelRounds[dialogTurn.modelRounds.length - 1],
-          items: dialogTurn.modelRounds[dialogTurn.modelRounds.length - 1].items,
-        }
-      : null,
-    error: dialogTurn.error,
-    endTime: dialogTurn.endTime,
-    tokenUsage: dialogTurn.tokenUsage,
-  });
-  
-  let hash = 0;
-  for (let i = 0; i < keyData.length; i++) {
-    const char = keyData.charCodeAt(i);
-    hash = ((hash << 5) - hash) + char;
-    hash = hash & hash;
-  }
-  return hash.toString(36);
+  const state = { h1: 2166136261, h2: 5381 };
+  const seen = new Set<object>();
+  const lastRound = dialogTurn.modelRounds[dialogTurn.modelRounds.length - 1] ?? null;
+  mixHashValue(state, dialogTurn.status, seen);
+  mixHashByte(state, dialogTurn.modelRounds.length);
+  mixHashValue(state, lastRound, seen);
+  mixHashValue(state, dialogTurn.error, seen);
+  mixHashValue(state, dialogTurn.endTime, seen);
+  mixHashValue(state, dialogTurn.tokenUsage, seen);
+  return `${state.h1.toString(36)}_${state.h2.toString(36)}`;
 }
 
 /**
@@ -281,30 +348,48 @@ export async function saveDialogTurnToDisk(
   await runSerialDialogTurnSave(context, sessionId, turnId);
 }
 
+/** Await a real durable write; unsupported owners and IO failures reject. */
+export async function saveDialogTurnConfirmed(context: FlowChatContext, sessionId: string, turnId: string): Promise<void> {
+  clearSaveTimer(context, sessionId + ':' + turnId);
+  await runSerialDialogTurnSave(context, sessionId, turnId, true);
+}
+
 async function performSaveDialogTurnToDisk(
   context: FlowChatContext,
   sessionId: string,
-  turnId: string
+  turnId: string,
+  strict = false
 ): Promise<void> {
+  const scope = getActiveSurfaceScope();
+  const skip = (reason: string) => { if (strict) throw new Error(reason); };
   try {
     const { sessionAPI } = await import('@/infrastructure/api/service-api/SessionAPI');
 
+    scope.assertCurrent();
     const session = context.flowChatStore.getState().sessions.get(sessionId);
     if (!session) {
+      skip('GenUI session is unavailable');
       log.debug('Session not found, skipping save', { sessionId, turnId });
       return;
     }
     if (isTransientSession(session) || isObserverOnlyDispatchSession(sessionId, session)) {
+      skip('This session does not support controller-owned state persistence');
       return;
     }
 
     
     const dialogTurn = session.dialogTurns.find(turn => turn.id === turnId);
     if (!dialogTurn) {
+      skip('GenUI source turn is unavailable');
       log.debug('Dialog turn not found, skipping save', { sessionId, turnId });
       return;
     }
+    if (isAcpFlowSession(session) && dialogTurn.userMessage.metadata?.acpRuntimeOwnsHistory === true) {
+      skip('The ACP runtime owns this turn');
+      return;
+    }
     if (dialogTurn.recovery) {
+      skip('Runtime-owned recovered turns do not support GenUI state updates');
       // The Runtime owns the durable snapshot and generation CAS for an
       // interrupted/recovered turn. A frontend whole-turn save can otherwise
       // overwrite newly appended rounds or restore stale recovery metadata.
@@ -319,6 +404,7 @@ async function performSaveDialogTurnToDisk(
 
     const turnIndex = resolveStorageTurnIndex(session, dialogTurn);
     if (turnIndex === undefined) {
+      skip('GenUI source turn has no durable storage identity');
       context.deferredStorageIdentitySaves?.add(`${sessionId}:${turnId}`);
       log.debug('Dialog turn has no storage identity, deferring save', { sessionId, turnId });
       return;
@@ -328,10 +414,13 @@ async function performSaveDialogTurnToDisk(
       turnData,
       requireSessionOwningWorkspaceId(session));
     
+    scope.assertCurrent();
     await updateSessionMetadata(context, sessionId);
+    scope.assertCurrent();
     
   } catch (error) {
     log.error('Failed to save dialog turn', { sessionId, turnId, error });
+    if (strict) throw error;
   }
 }
 
@@ -438,6 +527,9 @@ export function convertDialogTurnToBackendFormat(dialogTurn: DialogTurn, turnInd
         roundGroupId: round.roundGroupId,
         timestamp: round.startTime,
         renderHints: round.renderHints,
+        modelConfigId: round.modelConfigId,
+        effectiveModelName: round.effectiveModelName,
+        routing: round.routing,
         textItems: round.items
           .map((item, index) => ({ item, index }))
           .filter(({ item }) => item.type === 'text')
@@ -535,6 +627,7 @@ export function convertDialogTurnToBackendFormat(dialogTurn: DialogTurn, turnInd
     finishReason: dialogTurn.finishReason,
     recovery: dialogTurn.recovery,
     recoveryEpoch: dialogTurn.recovery?.executionGeneration ?? dialogTurn.recoveryEpoch,
+    publishedFigures: dialogTurn.publishedFigures,
     hasFinalResponse: dialogTurn.hasFinalResponse,
     error: dialogTurn.error,
     errorDetail: dialogTurn.errorDetail,
@@ -554,8 +647,12 @@ export async function updateSessionMetadata(
   context: FlowChatContext,
   sessionId: string,
   fields?: UiSessionMetadataField[],
+  options?: { unreadReceipt?: SessionLastTurn },
 ): Promise<void> {
   const scope = getActiveSurfaceScope();
+  // Runtime checkpoints already update host activity and counts. A peer
+  // controller writes presentation metadata only for an explicit UI change.
+  if (!fields && !isLocalSurface(scope.surfaceId)) return;
   try {
     const { sessionAPI } = await import('@/infrastructure/api/service-api/SessionAPI');
     if (!scope.isCurrent()) return;
@@ -572,8 +669,12 @@ export async function updateSessionMetadata(
           sessionId,
           requireSessionOwningWorkspaceId(session));
       }
-    } catch {
-      // ignore
+    } catch (error) {
+      // A full checkpoint merges into the stored record. Without it (an
+      // unreachable remote workspace, a transient read failure) the write
+      // would reset tags and title facts; the next checkpoint retries.
+      log.debug('Skipped session metadata checkpoint: stored record unreadable', { sessionId, error });
+      return;
     }
     if (!scope.isCurrent()) return;
 
@@ -582,21 +683,25 @@ export async function updateSessionMetadata(
       const activity = sessionActivityStore.get(sessionId)?.summary;
       // lastTurn is a receipt guard in a UI patch, not a write to the host's
       // execution summary. A newer quiet run must not change its target.
-      const unreadTurn = activity?.unreadTurn;
-      if (unreadTurn) metadata.lastTurn = unreadTurn;
+      // The host accepts an acknowledgement only for its own record of the
+      // result, so that receipt wins over one rebuilt from (possibly unloaded)
+      // turns.
+      const receipt = options?.unreadReceipt ?? activity?.unreadTurn;
+      if (receipt) {
+        metadata.lastTurn = receipt;
+        metadata.customMetadata = { ...(metadata.customMetadata ?? {}), unreadCompletionTarget: receipt };
+      }
     }
 
+    // A remote-driven placeholder knows only a guessed title; until it adopts
+    // the host's record it must not rename the persisted session.
+    const defaultFields: UiSessionMetadataField[] = session.externalPlaceholder
+      ? ['tags', 'todos', 'unreadCompletion', 'needsUserAttention']
+      : ['sessionName', 'tags', 'todos', 'unreadCompletion', 'needsUserAttention', 'titleMetadata'];
     await sessionAPI.saveSessionMetadata(
       metadata,
       requireSessionOwningWorkspaceId(session),
-      fields ?? [
-        'sessionName',
-        'tags',
-        'todos',
-        'unreadCompletion',
-        'needsUserAttention',
-        'titleMetadata',
-      ]);
+      fields ?? defaultFields);
   } catch (error) {
     log.warn('Failed to update session metadata', { sessionId, error });
   }

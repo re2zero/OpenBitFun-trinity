@@ -5,6 +5,7 @@
 
 #[cfg(feature = "acp-bridge")]
 pub mod acp_tool_bridge;
+pub mod command_permission;
 #[cfg(feature = "computer-use-contract")]
 pub mod computer_use;
 #[cfg(feature = "computer-use-contract")]
@@ -59,7 +60,7 @@ pub use framework::{
     build_openbitfun_runtime_uri, build_prompt_visible_tool_manifest_definitions,
     build_tool_manifest_policy_tools, build_tool_path_policy_denial_message,
     build_tool_runtime_artifact_reference, build_tool_session_runtime_artifact_reference,
-    collect_loaded_deferred_tool_specs, get_tool_spec_input_schema,
+    collect_loaded_deferred_tool_specs, contextual_tool_spec, get_tool_spec_input_schema,
     get_tool_spec_is_concurrency_safe, get_tool_spec_is_readonly, get_tool_spec_short_description,
     is_miniapp_headless_agent_run, is_miniapp_market_strict_agent_run,
     is_openbitfun_current_session_uri, is_openbitfun_runtime_uri, is_openbitfun_tool_uri,
@@ -113,11 +114,13 @@ pub use openbitfun_runtime_ports::{
 };
 pub use permission_intent::PermissionIntent;
 pub use ptc::{
-    json_schema_to_typescript, ptc_run_code_description, ptc_run_code_input_schema,
-    render_ptc_loaded_tool_typescript_sdk, render_ptc_tool_calling_guide,
+    json_schema_to_typescript, ptc_run_code_description, ptc_run_code_description_for_language,
+    ptc_run_code_input_schema, ptc_run_code_input_schema_for_language, render_ptc_loaded_tool_sdk,
+    render_ptc_loaded_tool_typescript_sdk, render_ptc_sdk, render_ptc_sdk_with_options,
+    render_ptc_tool_calling_guide, render_ptc_tool_calling_guide_for_language,
     render_ptc_tool_calling_guide_with_options, render_ptc_typescript_sdk,
     render_ptc_typescript_sdk_with_options, PtcToolCallError, PtcToolContract,
-    PTC_NESTED_ALLOWED_TOOLS_CONTEXT_KEY, PTC_RUN_CODE_TOOL_NAME,
+    PTC_LANGUAGE_CONTEXT_KEY, PTC_NESTED_ALLOWED_TOOLS_CONTEXT_KEY, PTC_RUN_CODE_TOOL_NAME,
     PTC_TOOL_PRESENTATION_CONTEXT_KEY, PTC_TOOL_PRESENTATION_MODE,
 };
 pub use tool_execution_presentation::{
@@ -143,3 +146,6 @@ pub use tool_snapshot::{
     ToolCancellationContract, ToolEffectFacts, ToolEffectFactsSource, ToolEffectFilter,
     ToolProviderIdentity, ToolSnapshotCallError, ToolSnapshotItem,
 };
+
+#[cfg(feature = "computer-use-contract")]
+pub mod computer_use_host;

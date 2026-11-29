@@ -327,7 +327,7 @@ impl AuthService {
             .await
             .map_err(MarketError::internal)?;
         // INSERT is the first statement: serialize competing requests before quota evaluation.
-        let inserted = sqlx::query("INSERT INTO email_challenges(id, ticket_hash, email, code_hash, created_at, expires_at) SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM email_challenges WHERE email = ? AND created_at > ?) AND (SELECT COUNT(*) FROM email_challenges WHERE email = ? AND created_at > ?) < 20 AND (SELECT COUNT(*) FROM email_challenges WHERE created_at > ?) < 300")
+        let inserted = sqlx::query("INSERT INTO email_challenges(id, ticket_hash, email, code_hash, created_at, expires_at) SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM email_challenges WHERE email = ? AND created_at > ?) < 2 AND (SELECT COUNT(*) FROM email_challenges WHERE email = ? AND created_at > ?) < 20 AND (SELECT COUNT(*) FROM email_challenges WHERE created_at > ?) < 300")
             .bind(&id).bind(token_hash(&request.ticket)).bind(&email).bind(code_digest(&self.config.session_secret, &id, &code)).bind(now).bind(now + 600)
             .bind(&email).bind(now - 60).bind(&email).bind(now - 86400).bind(now - 60).execute(&mut *tx).await.map_err(MarketError::internal)?;
         if inserted.rows_affected() != 1 {
@@ -433,9 +433,10 @@ impl AuthService {
                 return_to,
                 ..
             } => (session_token, return_to),
-            CompletedOAuth::Desktop { session_token, .. } => {
-                (session_token, "https://auth.openbitfun.com/complete".into())
-            }
+            CompletedOAuth::Desktop { session_token, .. } => (
+                session_token,
+                format!("{}/complete", self.config.auth_base_url()),
+            ),
         };
         let grant = random_token(32);
         let now = Utc::now().timestamp();
@@ -481,6 +482,7 @@ impl AuthService {
 mod tests {
     use super::*;
     use crate::{auth::DesktopAuthPollRequest, config::MarketConfig, db::Database};
+    use std::collections::HashSet;
     async fn setup() -> (tempfile::TempDir, AuthService) {
         let dir = tempfile::tempdir().unwrap();
         let config = MarketConfig {
@@ -489,11 +491,14 @@ mod tests {
             database_path: dir.path().join("db"),
             artifact_dir: dir.path().join("artifacts"),
             web_dir: dir.path().into(),
-            github_callback_url: None,
+            github_callback_url: Some(
+                "https://auth.openbitfun.com/api/v1/auth/github/callback".into(),
+            ),
             github_client_id: Some("id".into()),
             github_client_secret: Some("secret".into()),
             session_secret: "test-only-session-secret-at-least-24".into(),
             admin_github_ids: [42, 0].into_iter().collect(),
+            admin_emails: HashSet::new(),
             public_browse: true,
             web_submissions_enabled: false,
         };
@@ -608,7 +613,7 @@ mod tests {
     async fn wrong_codes_exhaust_budget_and_cannot_cross_flows() {
         let (_dir, service) = setup().await;
         let a = service.start_web_login("/miniapp/").await.unwrap();
-        let b = service.start_web_login("/skin/").await.unwrap();
+        let b = service.start_web_login("/miniapp/second").await.unwrap();
         let (id, code) = code(&service, &a, "alice@example.com").await;
         assert!(service
             .verify_email_code(verify(&b, &id, &code))
@@ -764,22 +769,25 @@ mod tests {
     async fn new_flows_and_concurrent_sends_cannot_reset_address_quota() {
         let (_dir, service) = setup().await;
         let a = service.start_web_login("/miniapp/").await.unwrap();
-        let b = service.start_web_login("/skin/").await.unwrap();
+        let b = service.start_web_login("/miniapp/second").await.unwrap();
+        let c = service.start_web_login("/miniapp/").await.unwrap();
         let send = |ticket: &str| EmailSendRequest {
             ticket: ticket.into(),
             email: "ALICE@example.com".into(),
             locale: None,
         };
-        let (first, second) = tokio::join!(
+        let (first, second, third) = tokio::join!(
             service.prepare_email_code(send(&a)),
             service.prepare_email_code(send(&b)),
+            service.prepare_email_code(send(&c)),
         );
-        assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
+        let results = [first, second, third];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 2);
         assert_eq!(
-            first.err().or(second.err()).unwrap().code,
+            results.into_iter().find_map(Result::err).unwrap().code,
             "email_rate_limit"
         );
-        for _ in 1..20 {
+        for _ in 2..20 {
             sqlx::query("UPDATE email_challenges SET created_at = created_at - 61")
                 .execute(service.db.pool())
                 .await
@@ -805,6 +813,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 20);
+    }
+
+    #[tokio::test]
+    async fn email_send_quota_reopens_one_slot_when_oldest_send_expires() {
+        let (_dir, service) = setup().await;
+        let a = service.start_web_login("/miniapp/").await.unwrap();
+        let b = service.start_web_login("/miniapp/second").await.unwrap();
+        let (oldest, _) = code(&service, &a, "alice@example.com").await;
+        code(&service, &b, "ALICE@example.com").await;
+        sqlx::query("UPDATE email_challenges SET created_at = created_at - 61 WHERE id = ?")
+            .bind(oldest)
+            .execute(service.db.pool())
+            .await
+            .unwrap();
+        let c = service.start_web_login("/miniapp/").await.unwrap();
+        code(&service, &c, "alice@example.com").await;
+        let d = service.start_web_login("/miniapp/").await.unwrap();
+        assert_eq!(
+            service
+                .prepare_email_code(EmailSendRequest {
+                    ticket: d,
+                    email: "Alice@example.com".into(),
+                    locale: None,
+                })
+                .await
+                .unwrap_err()
+                .code,
+            "email_rate_limit"
+        );
     }
 
     #[tokio::test]
@@ -862,6 +899,8 @@ mod tests {
             Database::open(&dir.path().join("db")).await.unwrap(),
         )
         .unwrap();
+        let b = reopened.start_web_login("/miniapp/second").await.unwrap();
+        self::code(&reopened, &b, "ALICE@example.com").await;
         assert_eq!(
             reopened
                 .prepare_email_code(EmailSendRequest {
@@ -894,10 +933,7 @@ mod tests {
             service.verify_email_code(verify(&ticket, &id, &code))
         );
         assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
-        sqlx::query("UPDATE email_challenges SET created_at = created_at - 61")
-            .execute(service.db.pool())
-            .await
-            .unwrap();
+        // A second device can sign in immediately after the first consumes its code.
         let ticket = service.start_web_login("/miniapp/").await.unwrap();
         let (id, code) = self::code(&service, &ticket, "Alice@example.com").await;
         service
@@ -966,7 +1002,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let ticket = auth.start_web_login("/skin/submissions").await.unwrap();
+        let ticket = auth.start_web_login("/miniapp/submissions").await.unwrap();
         let (id, code) = code(&auth, &ticket, "alice@example.com").await;
         let completed = auth
             .verify_email_code(verify(&ticket, &id, &code))
@@ -984,16 +1020,15 @@ mod tests {
             .await
             .unwrap();
         assert!(response.status().is_redirection());
-        assert_eq!(response.headers()[header::LOCATION], "/skin/submissions");
+        assert_eq!(response.headers()[header::LOCATION], "/miniapp/submissions");
         let cookies: Vec<_> = response
             .headers()
             .get_all(header::SET_COOKIE)
             .iter()
             .map(|v| v.to_str().unwrap())
             .collect();
-        assert_eq!(cookies.len(), 4);
+        assert_eq!(cookies.len(), 2);
         assert!(cookies.iter().all(|v| !v.contains("Domain=")));
-        assert!(cookies.iter().any(|v| v.contains("Path=/skin")));
         assert!(cookies.iter().any(|v| v.contains("Path=/miniapp")));
         let cookie_header = cookies
             .iter()

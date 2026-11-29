@@ -4,11 +4,15 @@
 use super::*;
 use crate::service::workspace::{WorkspaceInfo, WorkspaceKind};
 use openbitfun_product_domains::session_import::ExternalSessionCatalog;
+#[cfg(test)]
+use openbitfun_product_domains::session_import::ExternalSessionImportWarning;
+use openbitfun_services_core::session::SessionDiscoveryDiagnostic;
 
 #[derive(Default)]
 struct DiscoveryState {
     enabled_sources: Option<Vec<String>>,
     activation_revision: Option<i64>,
+    changed: Arc<tokio::sync::Notify>,
     snapshot: DiscoverySnapshot,
     cancelled: Arc<AtomicBool>,
     worker: Arc<tokio::sync::Mutex<()>>,
@@ -18,6 +22,13 @@ struct DiscoveryState {
 pub struct DiscoverySnapshot {
     pub pending: bool,
     pub warnings: Vec<String>,
+    pub diagnostics: Vec<SessionDiscoveryDiagnostic>,
+}
+
+#[derive(Debug, Default)]
+struct DiscoveryResult {
+    warnings: Vec<String>,
+    diagnostics: Vec<SessionDiscoveryDiagnostic>,
 }
 
 type DiscoveryLocks = HashMap<String, Arc<tokio::sync::Mutex<DiscoveryState>>>;
@@ -47,8 +58,8 @@ async fn enabled_sources() -> Result<Vec<String>, String> {
 }
 
 /// Opening a workspace explicitly refreshes discovery. Metadata reads also run
-/// this once after startup (including restored background workspace rows), and
-/// after the user changes a source toggle. Concurrent readers share one scan.
+/// this once after startup and source-toggle changes. Explicit reveals refresh
+/// a completed snapshot; concurrent readers share a running scan.
 pub async fn discover_workspace(workspace: &WorkspaceInfo, refresh: bool) -> DiscoverySnapshot {
     let enabled = match enabled_sources().await {
         Ok(enabled) => enabled,
@@ -57,6 +68,7 @@ pub async fn discover_workspace(workspace: &WorkspaceInfo, refresh: bool) -> Dis
             return DiscoverySnapshot {
                 pending: false,
                 warnings: vec!["External session discovery preferences could not be read".into()],
+                diagnostics: Vec::new(),
             };
         }
     };
@@ -69,6 +81,7 @@ pub async fn discover_workspace(workspace: &WorkspaceInfo, refresh: bool) -> Dis
                 warnings: vec![
                     "Automatic external session discovery is unavailable for SSH workspaces".into(),
                 ],
+                diagnostics: Vec::new(),
             }
         };
     }
@@ -98,7 +111,7 @@ async fn schedule_discovery<F, Fut>(
 ) -> DiscoverySnapshot
 where
     F: FnOnce(Arc<AtomicBool>) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Vec<String>> + Send + 'static,
+    Fut: std::future::Future<Output = DiscoveryResult> + Send + 'static,
 {
     let lock = DISCOVERY
         .lock()
@@ -112,6 +125,7 @@ where
         state.enabled_sources = Some(enabled);
         state.activation_revision = activation_revision;
         state.snapshot = DiscoverySnapshot::default();
+        state.changed.notify_waiters();
         return state.snapshot.clone();
     }
     if state.enabled_sources.as_ref() == Some(&enabled)
@@ -128,6 +142,7 @@ where
     state.snapshot = DiscoverySnapshot {
         pending: true,
         warnings: Vec::new(),
+        diagnostics: Vec::new(),
     };
     let worker = state.worker.clone();
     let completion_state = lock.clone();
@@ -138,13 +153,15 @@ where
         if cancelled.load(Ordering::Acquire) {
             return;
         }
-        let warnings = work(cancelled.clone()).await;
+        let result = work(cancelled.clone()).await;
         let mut state = completion_state.lock().await;
         if Arc::ptr_eq(&state.cancelled, &cancelled) && !cancelled.load(Ordering::Acquire) {
             state.snapshot = DiscoverySnapshot {
                 pending: false,
-                warnings,
+                warnings: result.warnings,
+                diagnostics: result.diagnostics,
             };
+            state.changed.notify_waiters();
         }
     });
     state.snapshot.clone()
@@ -154,6 +171,16 @@ where
 /// remote workspace's synthetic local storage directory is never treated as a
 /// source directory and cannot cause a scan of controller-side history.
 pub async fn discover_for_storage_path(storage_path: &Path) -> DiscoverySnapshot {
+    discovery_for_storage_path(storage_path, false).await
+}
+
+/// A user reveal performs one refresh and waits for host-owned work. Completion
+/// wakes the request through a notification, never through timed status reads.
+pub async fn refresh_for_storage_path(storage_path: &Path) -> DiscoverySnapshot {
+    discovery_for_storage_path(storage_path, true).await
+}
+
+async fn discovery_for_storage_path(storage_path: &Path, refresh: bool) -> DiscoverySnapshot {
     let Some(service) = crate::service::workspace::get_global_workspace_service() else {
         return DiscoverySnapshot::default();
     };
@@ -162,13 +189,47 @@ pub async fn discover_for_storage_path(storage_path: &Path) -> DiscoverySnapshot
         crate::service::WorkspaceRuntimeService::new(crate::infrastructure::get_path_manager_arc());
     let mut snapshot = DiscoverySnapshot::default();
     for workspace in workspaces_for_storage_path(storage_path, &workspaces, &runtime) {
-        let discovery = discover_workspace(workspace, false).await;
+        let mut discovery = discover_workspace(workspace, refresh).await;
+        if refresh && discovery.pending {
+            let key = format!("{}:{}", workspace.id, normalized_path(&workspace.root_path));
+            discovery = wait_for_discovery(&key).await;
+        }
         snapshot.pending |= discovery.pending;
         snapshot.warnings.extend(discovery.warnings);
+        snapshot.diagnostics.extend(discovery.diagnostics);
     }
     snapshot.warnings.sort();
     snapshot.warnings.dedup();
+    snapshot.diagnostics.sort_by(|left, right| {
+        left.ecosystem_id
+            .cmp(&right.ecosystem_id)
+            .then_with(|| left.code.cmp(&right.code))
+    });
     snapshot
+        .diagnostics
+        .dedup_by(|left, right| left.ecosystem_id == right.ecosystem_id && left.code == right.code);
+    snapshot
+}
+
+async fn wait_for_discovery(key: &str) -> DiscoverySnapshot {
+    let lock = DISCOVERY
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+        .expect("pending discovery has a state")
+        .clone();
+    let changed = lock.lock().await.changed.clone();
+    loop {
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let state = lock.lock().await;
+        if !state.snapshot.pending {
+            return state.snapshot.clone();
+        }
+        drop(state);
+        notified.await;
+    }
 }
 
 fn workspaces_for_storage_path<'a>(
@@ -205,27 +266,46 @@ async fn discover_enabled(
     enabled: &[String],
     cancelled: Arc<AtomicBool>,
     requested_at: Instant,
-) -> Vec<String> {
+) -> DiscoveryResult {
     let Some(coordinator) = crate::agentic::coordination::get_global_coordinator() else {
-        return vec!["Runtime ownership is unavailable for external session discovery".into()];
+        return DiscoveryResult {
+            warnings: vec![
+                "Runtime ownership is unavailable for external session discovery".into(),
+            ],
+            ..DiscoveryResult::default()
+        };
     };
     if let Err(error) =
         coordinator.ensure_workspace_runtime_ownership(&workspace.root_path, None, None)
     {
         log::warn!("External session discovery could not acquire workspace ownership: {error}");
-        return vec![
-            "Another runtime owns this workspace; automatic session import is unavailable".into(),
-        ];
+        return DiscoveryResult {
+            warnings: vec![
+                "Another runtime owns this workspace; automatic session import is unavailable"
+                    .into(),
+            ],
+            ..DiscoveryResult::default()
+        };
     }
     let Some(service) = crate::service::workspace::get_global_workspace_service() else {
-        return vec!["Workspace service is unavailable for external session discovery".into()];
+        return DiscoveryResult {
+            warnings: vec![
+                "Workspace service is unavailable for external session discovery".into(),
+            ],
+            ..DiscoveryResult::default()
+        };
     };
     let workspaces = service.list_workspace_infos().await;
     let (store, project) = match import_storage(workspace).await {
         Ok(storage) => storage,
-        Err(error) => return vec![error.detail],
+        Err(error) => {
+            return DiscoveryResult {
+                warnings: vec![error.detail],
+                ..DiscoveryResult::default()
+            }
+        }
     };
-    let mut warnings = Vec::new();
+    let mut result = DiscoveryResult::default();
     for ecosystem in enabled {
         if cancelled.load(Ordering::Acquire) {
             break;
@@ -240,28 +320,28 @@ async fn discover_enabled(
         .await;
         match catalog {
             Ok(catalog) => {
-                warnings.extend(
-                    register_catalog(
-                        &store,
-                        workspace,
-                        &project,
-                        &workspaces,
-                        &catalog,
-                        cancelled.as_ref(),
-                    )
-                    .await,
-                );
+                let registration = register_catalog(
+                    &store,
+                    workspace,
+                    &project,
+                    &workspaces,
+                    &catalog,
+                    cancelled.as_ref(),
+                )
+                .await;
+                result.warnings.extend(registration.warnings);
+                result.diagnostics.extend(registration.diagnostics);
             }
             error => {
                 log::warn!("External session discovery failed for {ecosystem}: {error:?}");
-                warnings.push(format!(
+                result.warnings.push(format!(
                     "{} session history could not be discovered",
                     source.name()
                 ));
             }
         }
     }
-    warnings
+    result
 }
 
 #[derive(Debug)]
@@ -395,25 +475,55 @@ async fn register_catalog(
     workspaces: &[WorkspaceInfo],
     catalog: &SourceCatalog,
     cancelled: &AtomicBool,
-) -> Vec<String> {
+) -> DiscoveryResult {
     if cancelled.load(Ordering::Acquire) {
-        return Vec::new();
+        return DiscoveryResult::default();
     }
-    let mut warnings = Vec::new();
-    if !catalog.catalog.diagnostics.is_empty() {
-        warnings.push(format!(
+    let mut result = DiscoveryResult::default();
+    let has_workspace_unresolved = catalog
+        .catalog
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == "workspace_unresolved");
+    let has_read_failure = catalog
+        .catalog
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code != "workspace_unresolved");
+    if has_read_failure {
+        result.warnings.push(format!(
             "Some {} source records could not be read",
             catalog.catalog.ecosystem_id
         ));
     }
+    if has_workspace_unresolved {
+        result.warnings.push(format!(
+            "Some {} sessions could not be matched to a workspace",
+            catalog.catalog.ecosystem_id
+        ));
+    }
+    result
+        .diagnostics
+        .extend(
+            catalog
+                .catalog
+                .diagnostics
+                .iter()
+                .map(|diagnostic| SessionDiscoveryDiagnostic {
+                    ecosystem_id: catalog.catalog.ecosystem_id.clone(),
+                    code: diagnostic.code.clone(),
+                }),
+        );
     let candidates = catalog.workspace_candidates(workspace, workspaces, normalized_path);
     if let Err(error) =
         super::deferred::register(store.sessions_root(), workspace, project, candidates).await
     {
         log::warn!("External session index could not be updated: {error}");
-        warnings.push("External session discovery index could not be updated".into());
+        result
+            .warnings
+            .push("External session discovery index could not be updated".into());
     }
-    warnings
+    result
 }
 
 pub(super) fn belongs_to_workspace(
@@ -464,7 +574,10 @@ pub(super) mod tests {
             None,
             |_| async move {
                 wait.await.unwrap();
-                vec!["fixture warning".into()]
+                DiscoveryResult {
+                    warnings: vec!["fixture warning".into()],
+                    ..DiscoveryResult::default()
+                }
             },
         )
         .await;
@@ -495,6 +608,86 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_refresh_waits_for_notification_and_rescans_completed_work() {
+        let key = Uuid::new_v4().to_string();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        schedule_discovery(
+            key.clone(),
+            vec!["codex".into()],
+            false,
+            None,
+            |_| async move {
+                wait.await.unwrap();
+                DiscoveryResult {
+                    warnings: vec!["original catalog".into()],
+                    ..Default::default()
+                }
+            },
+        )
+        .await;
+        let waiter_key = key.clone();
+        let waiter = tokio::spawn(async move { wait_for_discovery(&waiter_key).await });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        let shared = schedule_discovery(key.clone(), vec!["codex".into()], true, None, |_| async {
+            panic!("A reveal must share the existing worker")
+        })
+        .await;
+        assert!(shared.pending);
+        release.send(()).unwrap();
+        let completed = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!completed.pending);
+        assert_eq!(completed.warnings, vec!["original catalog"]);
+        // A completion before subscription must also return immediately.
+        assert!(!wait_for_discovery(&key).await.pending);
+        schedule_discovery(key.clone(), vec!["codex".into()], true, None, |_| async {
+            DiscoveryResult {
+                warnings: vec!["new session catalog".into()],
+                ..Default::default()
+            }
+        })
+        .await;
+        let refreshed = tokio::time::timeout(Duration::from_secs(2), wait_for_discovery(&key))
+            .await
+            .unwrap();
+        assert_eq!(refreshed.warnings, vec!["new session catalog"]);
+    }
+
+    #[tokio::test]
+    async fn disabling_sources_wakes_an_explicit_refresh_waiter() {
+        let key = Uuid::new_v4().to_string();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        schedule_discovery(
+            key.clone(),
+            vec!["codex".into()],
+            false,
+            None,
+            |_| async move {
+                let _ = wait.await;
+                DiscoveryResult::default()
+            },
+        )
+        .await;
+        let waiter_key = key.clone();
+        let waiter = tokio::spawn(async move { wait_for_discovery(&waiter_key).await });
+        tokio::task::yield_now().await;
+        schedule_discovery(key, vec![], false, None, |_| async {
+            panic!("Disabled sources must not be scanned")
+        })
+        .await;
+        let disabled = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!disabled.pending);
+        assert!(disabled.warnings.is_empty());
+        let _ = release.send(());
+    }
+
+    #[tokio::test]
     async fn disabling_discovery_cancels_pending_work_without_retaining_stale_issues() {
         let key = Uuid::new_v4().to_string();
         let (started, start) = tokio::sync::oneshot::channel();
@@ -510,7 +703,10 @@ pub(super) mod tests {
                     tokio::task::yield_now().await;
                 }
                 stopped.send(()).unwrap();
-                vec!["must not become visible".into()]
+                DiscoveryResult {
+                    warnings: vec!["must not become visible".into()],
+                    ..DiscoveryResult::default()
+                }
             },
         )
         .await;
@@ -574,6 +770,52 @@ pub(super) mod tests {
             diagnostics: vec![],
             next_cursor: None,
         }
+    }
+
+    #[tokio::test]
+    async fn catalog_diagnostics_keep_read_and_workspace_failures_separate() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = workspace("project", temp.path(), WorkspaceKind::Normal);
+        let mut source_catalog = catalog("cursor", vec![]);
+        source_catalog.diagnostics = vec![
+            ExternalSessionImportWarning {
+                code: "source_unreadable".into(),
+                detail: "fixture source could not be read".into(),
+            },
+            ExternalSessionImportWarning {
+                code: "workspace_unresolved".into(),
+                detail: "fixture source has no workspace".into(),
+            },
+        ];
+
+        let result = register_catalog(
+            &OfflineSessionImportStore::new(temp.path().join("native")),
+            &workspace,
+            &workspace,
+            std::slice::from_ref(&workspace),
+            &SourceCatalog::new(source_catalog),
+            &AtomicBool::new(false),
+        )
+        .await;
+
+        assert_eq!(
+            result.warnings,
+            vec![
+                "Some cursor source records could not be read",
+                "Some cursor sessions could not be matched to a workspace",
+            ]
+        );
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .map(|diagnostic| (diagnostic.ecosystem_id.as_str(), diagnostic.code.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("cursor", "source_unreadable"),
+                ("cursor", "workspace_unresolved"),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -646,7 +888,10 @@ pub(super) mod tests {
             &AtomicBool::new(false),
         )
         .await;
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(
+            warnings.warnings.is_empty() && warnings.diagnostics.is_empty(),
+            "{warnings:?}"
+        );
         let native = store.list_metadata_including_internal().await.unwrap();
         assert_eq!(
             native.len(),
@@ -710,7 +955,7 @@ pub(super) mod tests {
                     vec!["codex".into()],
                     false,
                     Some(activation),
-                    |_| async { Vec::new() }
+                    |_| async { DiscoveryResult::default() }
                 )
                 .await
                 .pending
@@ -772,7 +1017,7 @@ pub(super) mod tests {
             &AtomicBool::new(true),
         )
         .await;
-        assert!(warnings.is_empty());
+        assert!(warnings.warnings.is_empty() && warnings.diagnostics.is_empty());
         assert!(!root.exists());
     }
 

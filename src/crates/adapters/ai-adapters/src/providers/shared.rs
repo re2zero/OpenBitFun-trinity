@@ -15,15 +15,6 @@ pub(crate) fn is_generic_reasoning_preset(preset: &ReasoningPresetDescriptor) ->
     preset.execution_provider.as_deref() == Some(GENERIC_REASONING_PROVIDER_ID)
 }
 
-pub(crate) fn normalize_generic_reasoning_effort(value: &str) -> Option<&'static str> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "low" => Some("low"),
-        "medium" => Some("medium"),
-        "high" => Some("high"),
-        _ => None,
-    }
-}
-
 /// Attribution for APIs that accept third-party harnesses under their own name.
 #[cfg(feature = "subscription-auth")]
 pub(crate) fn product_user_agent() -> String {
@@ -644,8 +635,10 @@ mod tests {
                 for context in [
                     None,
                     Some(ModelRequestContext {
+                        conversation_scope: None,
                         prompt_cache_route_key: Some("runtime-lineage".into()),
                         output_schema: Some(serde_json::json!({"type": "object"})),
+                        ..Default::default()
                     }),
                 ] {
                     assert_eq!(
@@ -669,6 +662,7 @@ mod tests {
                     client.client.post(url),
                     url,
                     Some(&ModelRequestContext {
+                        conversation_scope: None,
                         prompt_cache_route_key: Some("runtime-lineage".into()),
                         ..Default::default()
                     }),
@@ -700,14 +694,18 @@ mod tests {
                         None,
                         Some(ModelRequestContext::default()),
                         Some(ModelRequestContext {
+                            conversation_scope: None,
                             prompt_cache_route_key: Some(" ".into()),
                             output_schema: Some(serde_json::json!({"type":"object"})),
+                            ..Default::default()
                         }),
                         Some(ModelRequestContext {
+                            conversation_scope: None,
                             prompt_cache_route_key: Some("conversation-a".into()),
                             ..Default::default()
                         }),
                         Some(ModelRequestContext {
+                            conversation_scope: None,
                             prompt_cache_route_key: Some("conversation-b".into()),
                             ..Default::default()
                         }),
@@ -777,6 +775,7 @@ mod tests {
                 "{url}"
             );
             let context = crate::types::ModelRequestContext {
+                conversation_scope: None,
                 prompt_cache_route_key: Some("private-scope".into()),
                 ..Default::default()
             };
@@ -864,8 +863,10 @@ mod tests {
                         None,
                         Some(ModelRequestContext::default()),
                         Some(ModelRequestContext {
+                            conversation_scope: None,
                             prompt_cache_route_key: Some("  ".into()),
                             output_schema: Some(serde_json::json!({"type": "object"})),
+                            ..Default::default()
                         }),
                     ] {
                         let schema = initial
@@ -900,6 +901,7 @@ mod tests {
                         }
                     }
                     let context = ModelRequestContext {
+                        conversation_scope: None,
                         prompt_cache_route_key: Some("runtime-lineage".into()),
                         ..Default::default()
                     };
@@ -945,6 +947,7 @@ mod tests {
                     .with_max_tokens(Some(2048));
                 for scope in ["lineage-a", "lineage-b", "lineage-a"] {
                     let context = ModelRequestContext {
+                        conversation_scope: None,
                         prompt_cache_route_key: Some(scope.into()),
                         ..Default::default()
                     };
@@ -965,6 +968,7 @@ mod tests {
                     request_client(url).with_subscription_provider(SubscriptionProvider::Hermes);
                 assert!(prepare_request_context(&mismatch, None).is_none());
                 let context = ModelRequestContext {
+                    conversation_scope: None,
                     prompt_cache_route_key: Some("scope".into()),
                     ..Default::default()
                 };
@@ -984,6 +988,7 @@ mod tests {
         #[test]
         fn affinity_never_leaks_to_other_origins_or_lookalike_paths() {
             let context = ModelRequestContext {
+                conversation_scope: None,
                 prompt_cache_route_key: Some("opaque-scope".into()),
                 ..Default::default()
             };

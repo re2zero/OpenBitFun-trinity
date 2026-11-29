@@ -114,8 +114,8 @@ export const CONTRACT_VAR_DEFINITION_PATH_PARTS = [
   'design-system/packages/design-tokens/src',
   'design-system/packages/theme-openbitfun/src',
   'infrastructure/appearance',
+  'infrastructure/visual-skin',
   'src/mobile-web/src/styles/global.scss',
-  'tools/openbitfun-canvas/runtime/styles',
   'tools/generative-widget/appearancePayload.ts',
 ];
 
@@ -169,11 +169,6 @@ export const COLOR_DOMAIN_RULES = [
     key: 'generatedWidget',
     label: 'Generated widget',
     pathParts: ['tools/generative-widget'],
-  },
-  {
-    key: 'openbitfunCanvas',
-    label: 'OpenBitFun Canvas',
-    pathParts: ['tools/openbitfun-canvas'],
   },
   {
     key: 'mermaid',
@@ -238,7 +233,7 @@ export const COLOR_DOMAIN_LABELS = Object.fromEntries([
 export const COLOR_DOMAIN_CONTRACTS = [
   {
     key: 'assetMetadata',
-    owner: 'src/web-ui/src/app/components/NavPanel/assets; src/web-ui/public/assets; src/mobile-web/src/assets; src/miniapp-market-web/public; src/skin-market-web/public',
+    owner: 'src/web-ui/src/app/components/NavPanel/assets; src/web-ui/public/assets; src/mobile-web/src/assets; src/miniapp-market-web/public',
     reason: 'Favicons, install metadata, and self-contained vector assets cannot consume runtime CSS variables and therefore own their serialized colors at the asset boundary.',
     mergePolicy: 'Keep only identity or platform metadata colors here; any rendered application UI color must move to a canonical theme token.',
   },
@@ -271,12 +266,6 @@ export const COLOR_DOMAIN_CONTRACTS = [
     owner: 'src/web-ui/src/tools/generative-widget',
     reason: 'Generated widgets run in an isolated iframe boundary and need an explicit payload instead of scraping host CSS variables.',
     mergePolicy: 'Derive fallback values from a builtin Appearance package and keep iframe payload keys canonical.',
-  },
-  {
-    key: 'openbitfunCanvas',
-    owner: 'src/web-ui/src/tools/openbitfun-canvas',
-    reason: 'OpenBitFun Canvas renders generated TSX inside a dedicated iframe runtime with an SDK palette that must stay isolated from app chrome tokens.',
-    mergePolicy: 'Keep Canvas iframe and SDK colors in the Canvas Appearance contract; promote only reusable host chrome roles to shared app tokens.',
   },
   {
     key: 'mermaid',
@@ -344,24 +333,29 @@ export const SURFACE_TOKEN_RENAME_CONTRACTS = [];
 
 export const DYNAMIC_VAR_FAMILY_CONTRACTS = [
   {
+    prefix: '--openbitfun-skin-asset-',
+    owner: 'src/web-ui/src/infrastructure/visual-skin/part-paint.ts',
+    reason: 'Validated component material images are declared once per package instead of duplicating base64 bytes for every control and interaction state.',
+  },
+  {
     prefix: '--openbitfun-appearance-asset-',
     owner: 'src/web-ui/src/infrastructure/appearance/compiler/AppearanceCompiler.ts; src/web-ui/src/infrastructure/appearance/runtime/AppearanceRuntime.ts',
     reason: 'Appearance package image ids are validated by the package schema, then projected to host-created blob URL variables for registered component parts.',
   },
   {
-    prefix: '--openbitfun-canvas-',
-    owner: 'src/web-ui/src/tools/openbitfun-canvas/runtime/canvasRuntimeInstaller.ts; src/web-ui/src/tools/openbitfun-canvas/runtime/styles/canvas-runtime.scss',
-    reason: 'OpenBitFun Canvas iframe runtime receives host Appearance values through a scoped CSS variable family that must stay isolated from app root tokens.',
+    prefix: '--openbitfun-skin-slot-',
+    owner: 'src/web-ui/src/infrastructure/visual-skin/runtime.ts; src/web-ui/src/app/styles/visual-skin.scss',
+    reason: 'Imported visual skin packages project validated slot values into a fixed product-owned CSS variable family; the runtime and projection stylesheet are the only owners.',
+  },
+  {
+    prefix: '--openbitfun-skin-surface-',
+    owner: 'src/web-ui/src/infrastructure/visual-skin/runtime.ts; src/web-ui/src/app/styles/visual-skin.scss; src/web-ui/src/app/layout/WorkspaceBody.scss',
+    reason: 'Imported visual skin packages project validated backdrop, scrim, and radius values into a fixed paint layer family; workspace layout consumes its resolved underlay radius to cover exposed scene corners without covering the whole workbench.',
   },
   {
     prefix: '--openbitfun-font-size-',
     owner: 'src/web-ui/src/infrastructure/font-preference/core/FontPreferenceService.ts',
     reason: 'Font preference runtime overrides the canonical design-system font-size primitives so every semantic role follows one global scale.',
-  },
-  {
-    prefix: '--mobile-',
-    owner: 'src/apps/mobile/design-system/preview/preview.js; src/apps/mobile/design-system/preview/preview.css',
-    reason: 'The native comparison preview projects the validated mobile token contract into a scoped device canvas without exposing those values as canonical web theme tokens.',
   },
 ];
 

@@ -35,7 +35,12 @@ interface ChatComposerBarProps {
   pendingImages: PendingImage[];
   promptSuggestion?: string | null;
   onAcceptPromptSuggestion?: (suggestion: string) => void;
+  onSendPromptSuggestion?: (suggestion: string) => void;
   remoteUnavailable: boolean;
+  /** Sending waits on a state the composer explains through `composerStatus`. */
+  sendBlocked?: boolean;
+  /** One-line progress or wait state shown above the composer. */
+  composerStatus?: string | null;
   streaming: boolean;
 }
 
@@ -61,30 +66,47 @@ export default function ChatComposerBar({
   pendingImages,
   promptSuggestion,
   onAcceptPromptSuggestion,
+  onSendPromptSuggestion,
   remoteUnavailable,
+  sendBlocked = false,
+  composerStatus = null,
   streaming,
 }: ChatComposerBarProps) {
   const { t } = useI18n();
   const attachDisabled = imageAnalyzing || pendingImages.length >= 5;
-  const visibleSuggestion = promptSuggestion && onAcceptPromptSuggestion && !input && !streaming && !sending && !imageAnalyzing && !remoteUnavailable
+  const visibleSuggestion = promptSuggestion && onAcceptPromptSuggestion && !input && !streaming && !sending && !imageAnalyzing && !remoteUnavailable && !sendBlocked
     ? promptSuggestion
     : null;
 
   return (
     <div className={`chat-page__input-wrap ${expanded ? 'is-expanded' : ''}`} ref={containerRef}>
       {queueContent}
+      {composerStatus ? (
+        <p className="chat-page__composer-status" role="status" aria-live="polite">{composerStatus}</p>
+      ) : null}
       {visibleSuggestion ? (
-        <MobileButton
-          appearance="secondary"
-          aria-label={t('chat.promptSuggestionAccept', { suggestion: visibleSuggestion })}
-          className="chat-page__prompt-suggestion"
-          data-testid="chat-prompt-suggestion"
-          onClick={() => onAcceptPromptSuggestion?.(visibleSuggestion)}
-          size="sm"
-          trailing={<LucideCornerDownLeft width="14" height="14" aria-hidden="true" />}
-        >
-          {visibleSuggestion}
-        </MobileButton>
+        <div className="chat-page__prompt-suggestion">
+          <MobileButton
+            appearance="secondary"
+            aria-label={t('chat.promptSuggestionAccept', { suggestion: visibleSuggestion })}
+            className="chat-page__prompt-suggestion-accept"
+            data-testid="chat-prompt-suggestion"
+            onClick={() => onAcceptPromptSuggestion?.(visibleSuggestion)}
+            size="sm"
+            trailing={<LucideCornerDownLeft width="14" height="14" aria-hidden="true" />}
+          >
+            {visibleSuggestion}
+          </MobileButton>
+          <MobileIconButton
+            appearance="surface"
+            aria-label={t('chat.promptSuggestionSend', { suggestion: visibleSuggestion })}
+            className="chat-page__prompt-suggestion-send"
+            data-testid="chat-prompt-suggestion-send"
+            icon={<LucideArrowUp width="14" height="14" aria-hidden="true" />}
+            onClick={() => (onSendPromptSuggestion ?? onAcceptPromptSuggestion)?.(visibleSuggestion)}
+            size="sm"
+          />
+        </div>
       ) : null}
       <MobileComposer
         aria-label={t('chat.collapsedInputPlaceholder')}
@@ -108,7 +130,7 @@ export default function ChatComposerBar({
                 appearance="plain"
                 aria-label={t('common.submit')}
                 className="chat-page__send-btn"
-                disabled={remoteUnavailable || sending || (!input.trim() && pendingImages.length === 0)}
+                disabled={remoteUnavailable || sendBlocked || sending || (!input.trim() && pendingImages.length === 0)}
                 icon={(
                   <LucideArrowUp width="12" height="12" aria-hidden="true" />
                 )}

@@ -52,6 +52,7 @@ pub(crate) async fn handle_dispatch_action(action: DispatchAction) -> Result<()>
         openbitfun_core::product_assembly::DeliveryProfile::Cli,
     )?;
     let verb = match action {
+        DispatchAction::Outbound { action } => return crate::dispatch::outbound::run(action).await,
         DispatchAction::Run { job } => return crate::dispatch::run_worker(job).await,
         DispatchAction::WorkspaceProvisionRun { job } => {
             return crate::dispatch::run_workspace_provision(job)
@@ -186,7 +187,8 @@ pub(crate) async fn handle_exec_command(config: CliConfig, args: ExecCommandArgs
 
     let approval_policy = match args.approval_mode {
         ExecApprovalMode::Reject => crate::runtime::approval::CliApprovalPolicy::Reject,
-        ExecApprovalMode::Auto => crate::runtime::approval::CliApprovalPolicy::Auto,
+        ExecApprovalMode::Auto => crate::runtime::approval::CliApprovalPolicy::ImmediateAllow,
+        ExecApprovalMode::Model => crate::runtime::approval::CliApprovalPolicy::Model,
     };
     let runtime = match crate::initialize_core_services(
         workspace_path_resolved
@@ -951,6 +953,8 @@ pub(crate) async fn serve_acp_stdio() -> Result<()> {
     let agentic_system = crate::agent::agentic_system::init_agentic_system(
         openbitfun_core::product_assembly::DeliveryProfile::Acp,
         std::sync::Arc::new(runtime_ownership),
+        // This protocol host has no negotiated native GUI provider.
+        None,
     )
     .await
     .context("Failed to initialize agentic system")?;

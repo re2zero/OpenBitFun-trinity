@@ -26,11 +26,26 @@ function pruneEmptyBuckets(entries: OwnedRange[]): void {
   }
 }
 
+const SKIPPED_SUBTREE_SELECTOR = 'button, [aria-hidden="true"], .katex-mathml';
+
 function readRuns(root: HTMLElement): { runs: TextRun[]; text: string } {
-  const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    acceptNode: node => node.parentElement?.closest('button, [aria-hidden="true"], .katex-mathml')
-      ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
-  });
+  // Rejecting excluded elements at the element level skips their entire subtree
+  // in O(1) instead of walking `parentElement.closest(...)` up to document root
+  // for every text node in syntax-highlighted code blocks and tables.
+  const walker = root.ownerDocument.createTreeWalker(
+    root,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+    {
+      acceptNode: node => {
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          return (node as Element).matches(SKIPPED_SUBTREE_SELECTOR)
+            ? NodeFilter.FILTER_REJECT
+            : NodeFilter.FILTER_SKIP;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    },
+  );
   const runs: TextRun[] = [];
   let text = '';
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -106,17 +121,21 @@ export function useStreamingTextReveal(
     const api = view as (Window & HighlightAPI) | null;
     const registry = api?.CSS?.highlights;
     const Highlight = api?.Highlight;
+    const reduced = view?.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    // Settled history never creates arrival ranges. Do not walk/copy a whole
+    // document on each virtual remount, or when this browser cannot paint them.
+    if ((!streaming && arrivals.current.length === 0)
+      || !view || !registry || !Highlight || reduced || root.ownerDocument.hidden) {
+      stopRef.current();
+      arrivals.current = [];
+      previous.current = null;
+      return;
+    }
     const before = previous.current;
     // Do not traverse settled history on unrelated renderer updates.
     if (before?.source === source && arrivals.current.length === 0) return;
     const current = readRuns(root);
     previous.current = { source, text: current.text };
-    const reduced = view?.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    if (!view || !registry || !Highlight || reduced || root.ownerDocument.hidden) {
-      stopRef.current();
-      arrivals.current = [];
-      return;
-    }
     const appended = before && source.startsWith(before.source) && source.length > before.source.length;
     if (before && (!source.startsWith(before.source) || !current.text.startsWith(before.text))) arrivals.current = [];
     // Reinterpreting Markdown may replace earlier nodes. Never replay those

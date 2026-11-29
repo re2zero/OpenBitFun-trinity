@@ -1,6 +1,9 @@
 use super::GeminiMessageConverter;
 use crate::client::sse::execute_sse_request;
 use crate::client::{AIClient, StreamResponse};
+use crate::providers::reasoning::{
+    self, resolve_reasoning_rule, ReasoningApiFormat, ReasoningRule,
+};
 use crate::providers::shared;
 use crate::stream::handle_gemini_stream;
 use crate::trace::ModelExchangeTraceConfig;
@@ -9,7 +12,47 @@ use crate::types::{
 };
 use anyhow::{anyhow, Result};
 use log::debug;
+use openbitfun_core_types::errors::AiProviderError;
 use reqwest::RequestBuilder;
+use std::io::{self, Write};
+
+const GEMINI_INLINE_REQUEST_LIMIT: usize = 20_000_000;
+
+#[derive(Default)]
+struct JsonByteCount(usize);
+
+impl Write for JsonByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn check_inline_request_size(url: &str, body: &serde_json::Value) -> Result<()> {
+    // The public Gemini API limits the whole inline request, including JSON
+    // framing and base64. Custom gateways can enforce their own HTTP limits.
+    if !reqwest::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https" && url.host_str() == Some("generativelanguage.googleapis.com")
+    }) {
+        return Ok(());
+    }
+    let mut size = JsonByteCount::default();
+    serde_json::to_writer(&mut size, body)?;
+    if size.0 > GEMINI_INLINE_REQUEST_LIMIT {
+        return Err(AiProviderError::from_parts(
+            "The Gemini request exceeds the 20 MB inline request limit.".into(),
+            None,
+            None,
+            Some(413),
+        )
+        .into());
+    }
+    Ok(())
+}
 
 pub(crate) fn apply_headers(
     client: &AIClient,
@@ -97,27 +140,36 @@ fn compile_reasoning_action(
         .trim()
         .to_ascii_lowercase();
     let is_generic_reasoning = shared::is_generic_reasoning_preset(preset);
+    let rule = resolve_reasoning_rule(ReasoningApiFormat::Gemini, "google", "", &model);
     match action {
         ReasoningPresetAction::Effort { value }
-            if model.starts_with("gemini-3-") || is_generic_reasoning =>
+            if matches!(rule, ReasoningRule::Gemini3 { .. }) =>
         {
-            let value = if is_generic_reasoning {
-                shared::normalize_generic_reasoning_effort(value)
-                    .ok_or_else(|| anyhow!("Generic reasoning effort '{}' is unsupported", value))?
-            } else {
-                value.trim()
-            };
+            let normalized = reasoning::normalize_gemini_reasoning_effort(&model, value)
+                .ok_or_else(|| anyhow!("Gemini reasoning effort '{}' is unsupported", value))?;
             insert_generation_field(
                 request_body,
                 "thinkingConfig",
                 serde_json::json!({
                     "includeThoughts": true,
-                    "thinkingLevel": value.to_ascii_uppercase(),
+                    "thinkingLevel": normalized,
                 }),
             );
             Ok(true)
         }
-        ReasoningPresetAction::BudgetTokens { value } if model.starts_with("gemini-2.5-") => {
+        ReasoningPresetAction::Effort { value } if is_generic_reasoning => {
+            reasoning::compile_format_fallback(
+                ReasoningApiFormat::Gemini,
+                &ReasoningPresetAction::Effort {
+                    value: value.clone(),
+                },
+                request_body,
+                max_tokens,
+            )
+        }
+        ReasoningPresetAction::BudgetTokens { value }
+            if matches!(rule, ReasoningRule::Gemini25 { .. }) =>
+        {
             if max_tokens.is_some_and(|limit| *value > limit) {
                 return Err(anyhow!(
                     "Gemini reasoning budget {} exceeds max output tokens {}",
@@ -135,7 +187,9 @@ fn compile_reasoning_action(
             );
             Ok(true)
         }
-        ReasoningPresetAction::Toggle { enabled } if model.starts_with("gemini-2.5-flash") => {
+        ReasoningPresetAction::Toggle { enabled }
+            if matches!(rule, ReasoningRule::Gemini25 { flash: true }) =>
+        {
             insert_generation_field(
                 request_body,
                 "thinkingConfig",
@@ -164,9 +218,26 @@ fn compile_reasoning_action(
             );
             Ok(true)
         }
-        ReasoningPresetAction::Effort { .. }
-        | ReasoningPresetAction::Toggle { .. }
-        | ReasoningPresetAction::BudgetTokens { .. } => Ok(false),
+        ReasoningPresetAction::Effort { value } => reasoning::compile_format_fallback(
+            ReasoningApiFormat::Gemini,
+            &ReasoningPresetAction::Effort {
+                value: value.clone(),
+            },
+            request_body,
+            max_tokens,
+        ),
+        ReasoningPresetAction::Toggle { enabled } => reasoning::compile_format_fallback(
+            ReasoningApiFormat::Gemini,
+            &ReasoningPresetAction::Toggle { enabled: *enabled },
+            request_body,
+            max_tokens,
+        ),
+        ReasoningPresetAction::BudgetTokens { value } => reasoning::compile_format_fallback(
+            ReasoningApiFormat::Gemini,
+            &ReasoningPresetAction::BudgetTokens { value: *value },
+            request_body,
+            max_tokens,
+        ),
         ReasoningPresetAction::RequestPatch { .. } => {
             unreachable!("patches are compiled by shared code")
         }
@@ -540,6 +611,7 @@ pub(crate) async fn send_stream(
         extra_body,
         request_context.as_ref(),
     )?;
+    check_inline_request_size(&url, &request_body)?;
     let idle_timeout = client.stream_options.idle_timeout;
     let ttft_timeout = client.stream_options.ttft_timeout;
 
@@ -563,6 +635,22 @@ pub(crate) async fn send_stream(
 mod tests {
     use super::*;
     use crate::providers::gemini::{code_assist, discovery};
+
+    #[test]
+    fn gemini_inline_request_limit_counts_serialized_json_only_on_public_api() {
+        let url =
+            "https://generativelanguage.googleapis.com/v1beta/models/test:streamGenerateContent";
+        let mut data = "a".repeat(GEMINI_INLINE_REQUEST_LIMIT - 2);
+        assert!(check_inline_request_size(url, &data.clone().into()).is_ok());
+        // A quote occupies two bytes when escaped in a JSON string.
+        data.pop();
+        data.push('"');
+        let body = data.into();
+        let error = check_inline_request_size(url, &body).unwrap_err();
+        let provider = error.downcast_ref::<AiProviderError>().unwrap();
+        assert_eq!(provider.http_status, Some(413));
+        assert!(check_inline_request_size("http://localhost:8080/gemini", &body).is_ok());
+    }
 
     fn api_key_client(base_url: &str) -> AIClient {
         AIClient::new(

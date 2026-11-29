@@ -10,7 +10,7 @@ use openbitfun_core::service::remote_connect::remote_server::RemoteResponse;
 
 use super::commands;
 use super::control::{
-    attach_controller, detach_controller, parse_controller_device_id, peer_mode_ping_value,
+    attach_controller, detach_controller, parse_controller_device_id, peer_mode_ping_for_args,
 };
 use super::state::peer_host_state;
 use openbitfun_product_domains::remote_surface::{
@@ -123,7 +123,7 @@ async fn handle_control_plane(command: &str, args: Value) -> HostInvokeBridgeRes
             detach_controller(&controller_id).await;
             HostInvokeBridgeResult::ok_value(json!({ "detached": true }))
         }
-        "peer_mode_ping" => HostInvokeBridgeResult::ok_value(peer_mode_ping_value()),
+        "peer_mode_ping" => HostInvokeBridgeResult::ok_value(peer_mode_ping_for_args(&args)),
         other => HostInvokeBridgeResult::err(format!(
             "command '{other}' is registered as peer host control plane but this CLI build has no handler for it"
         )),
@@ -350,6 +350,37 @@ mod tests {
     #[test]
     fn interactive_tools_and_tool_catalog_are_not_refused_before_dispatch() {
         for command in ["cancel_tool", "get_all_tools_info", "submit_user_answers"] {
+            assert!(
+                !is_local_only_command(command),
+                "{command} must be routable to the peer host"
+            );
+            assert!(
+                !is_cli_unsupported_command(command),
+                "{command} must reach its implemented handler, not the unsupported gate"
+            );
+        }
+    }
+
+    /// The file explorer controller reads the workspace through the
+    /// `explorer_*` aliases, while the editor reads metadata, sync hashes and
+    /// watch state. These rows used to be refused as "no remote-workspace UI
+    /// surface", which broke the file tree, the `@` reference picker and the
+    /// editor breadcrumb in every CLI Peer session even though this host
+    /// already served the same reads under the historical names.
+    #[test]
+    fn file_explorer_surface_is_not_refused_before_dispatch() {
+        for command in [
+            "explorer_get_children",
+            "explorer_get_children_paginated",
+            "explorer_get_file_tree",
+            "get_file_tree",
+            "get_file_metadata",
+            "get_file_editor_sync_hash",
+            "create_file",
+            "start_file_watch",
+            "stop_file_watch",
+            "get_watched_paths",
+        ] {
             assert!(
                 !is_local_only_command(command),
                 "{command} must be routable to the peer host"

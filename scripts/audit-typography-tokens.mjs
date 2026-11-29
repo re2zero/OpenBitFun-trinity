@@ -55,6 +55,15 @@ const COMPLETE_PRODUCT_STYLE_ROOTS = [
   'OpenBitFun-Installer/src/',
 ];
 
+// These files are intentionally vendored style resources. Their typography is
+// part of the upstream renderer contract and is scoped by the GenUI host before
+// it reaches the product surface. Keep this allowlist narrow: product-owned
+// GenUI styles continue to use the canonical OpenBitFun type roles below.
+const VENDORED_TYPOGRAPHY_OWNER_ROOTS = [
+  'src/web-ui/src/tools/generative-ui/components/openui/',
+  'src/web-ui/src/tools/generative-ui/components/vendor/',
+];
+
 const TYPOGRAPHY_PROPERTIES = new Set([
   'font',
   'fontFamily',
@@ -250,26 +259,6 @@ const FILE_CONTRACTS = Object.freeze([
       },
     ],
   },
-  {
-    path: 'src/crates/assembly/core/builtin_skills/create-openbitfun-skin/references/appearance-registry.json',
-    forbidden: [
-      {
-        code: 'appearance-registry-flowchat-font-contract-reintroduced',
-        pattern: /"flowChatControls"|--openbitfun-appearance-token-flowchat-font/,
-        message: 'The distributed Appearance registry must not advertise retired FlowChat typography controls or variables.',
-      },
-    ],
-  },
-  {
-    path: 'src/crates/assembly/core/builtin_skills/create-openbitfun-skin/scripts/openbitfun_appearance.py',
-    forbidden: [
-      {
-        code: 'standalone-appearance-typography-reintroduced',
-        pattern: /\b(?:fontFamilies|validate_font_family)\b|"(?:fontFamily|fontSize|fontWeight|fontWeightBold|fontVariantNumeric|lineHeight|letterSpacing)"|(?:STYLE_PROPERTIES|PAINT_PROPERTIES)\s*=\s*\{[^}]*"fontStyle"|^\s*"fontStyle"\s*:/m,
-        message: 'The standalone Appearance validator must not accept typography globals, Style IR, or renderer settings.',
-      },
-    ],
-  },
 ]);
 
 function normalizePath(value) {
@@ -413,6 +402,10 @@ function isBuildOwnedWebFontDeclaration(relativePath, source, offset, property, 
   return cssAtRuleRanges(source, '@font-face').some(([start, end]) => (
     offset >= start && offset <= end
   ));
+}
+
+function hasVendoredTypographyOwner(relativePath) {
+  return VENDORED_TYPOGRAPHY_OWNER_ROOTS.some(root => relativePath.startsWith(root));
 }
 
 function isStructuralZero(property, value) {
@@ -729,6 +722,7 @@ export function auditTypographyText(text, relativePath, options = {}) {
   const issues = auditRetiredReferences(text, normalizedPath);
 
   if (options.retiredOnly) return issues;
+  if (hasVendoredTypographyOwner(normalizedPath)) return issues;
   if (STYLE_EXTENSIONS.has(extension) && productionSource) {
     issues.push(...auditCssDeclarations(text, normalizedPath));
     issues.push(...auditSemanticRoleConsumption(text, normalizedPath));

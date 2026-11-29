@@ -553,6 +553,11 @@ pub struct DialogTurnData {
     #[serde(alias = "user_message")]
     pub user_message: UserMessageData,
 
+    /// Immutable sources published in the final reply, keyed by canonical session URI.
+    /// A null entry records that its file was unavailable at completion.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub published_figures: std::collections::BTreeMap<String, Option<PublishedFigure>>,
+
     /// Model interaction rounds
     #[serde(alias = "model_rounds")]
     pub model_rounds: Vec<ModelRoundData>,
@@ -623,6 +628,17 @@ pub struct DialogTurnData {
     pub status: TurnStatus,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishedFigure {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inspection_deferred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bindings: Option<serde_json::Map<String, serde_json::Value>>,
+    pub source: String,
+    pub content_bytes: usize,
+}
+
 /// Provider-reported token usage attached to a dialog turn.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -638,6 +654,17 @@ pub struct DialogTurnTokenUsageData {
         alias = "output_tokens"
     )]
     pub output_tokens: Option<u64>,
+
+    /// Provider-reported cache-hit input tokens, when available.
+    ///
+    /// This is optional because providers may omit cache telemetry and older
+    /// persisted turns predate this field.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "cached_tokens"
+    )]
+    pub cached_tokens: Option<u64>,
 
     /// Total tokens reported by the provider for this request.
     #[serde(alias = "total_tokens")]
@@ -766,6 +793,8 @@ pub struct ModelRoundData {
     pub model_config_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_model_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<openbitfun_events::agentic::ModelRoutingDecision>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1301,14 +1330,22 @@ impl SessionMetadata {
     }
 
     pub fn is_legacy_leaked_subagent_candidate(&self) -> bool {
-        let Some(created_by) = self.created_by.as_deref() else {
+        Self::is_legacy_leaked_subagent_identity(self.created_by.as_deref(), &self.session_name)
+    }
+
+    /// Apply the metadata visibility rule to a live or persisted Session header.
+    pub fn is_legacy_leaked_subagent_identity(
+        created_by: Option<&str>,
+        session_name: &str,
+    ) -> bool {
+        let Some(created_by) = created_by else {
             return false;
         };
         if !created_by.starts_with("session-") {
             return false;
         }
 
-        self.session_name.starts_with("Subagent: ")
+        session_name.starts_with("Subagent: ")
     }
 
     pub fn should_hide_from_user_lists(&self) -> bool {
@@ -1356,6 +1393,7 @@ impl DialogTurnData {
             kind,
             agent_type,
             user_message,
+            published_figures: Default::default(),
             model_rounds: Vec::new(),
             start_time: now,
             end_time: None,
@@ -1401,6 +1439,20 @@ mod tests {
         ToolItemData, UserMessageData,
     };
     use openbitfun_core_types::{SessionContinuationPolicy, SessionKind};
+
+    #[test]
+    fn published_figure_preserves_legacy_and_deferred_snapshots() {
+        let old = serde_json::json!({"source": "<p>map</p>", "contentBytes": 10});
+        let figure: super::PublishedFigure = serde_json::from_value(old.clone()).unwrap();
+        assert!(!figure.inspection_deferred);
+        assert_eq!(serde_json::to_value(figure).unwrap(), old);
+
+        let mut deferred = old;
+        deferred["inspectionDeferred"] = true.into();
+        let figure: super::PublishedFigure = serde_json::from_value(deferred.clone()).unwrap();
+        assert!(figure.inspection_deferred);
+        assert_eq!(serde_json::to_value(figure).unwrap(), deferred);
+    }
 
     #[test]
     fn dialog_turn_kind_defaults_to_user_dialog_for_legacy_payloads() {
@@ -1526,6 +1578,7 @@ mod tests {
             "tokenUsage": {
                 "inputTokens": 1200,
                 "outputTokens": 320,
+                "cachedTokens": 900,
                 "totalTokens": 1520,
                 "timestamp": 2
             },
@@ -1541,10 +1594,45 @@ mod tests {
             .expect("token usage should be preserved");
         assert_eq!(token_usage.input_tokens, 1200);
         assert_eq!(token_usage.output_tokens, Some(320));
+        assert_eq!(token_usage.cached_tokens, Some(900));
         assert_eq!(token_usage.total_tokens, 1520);
 
         let serialized = serde_json::to_value(&turn).expect("turn should serialize");
+        assert_eq!(serialized["tokenUsage"]["cachedTokens"], 900);
         assert_eq!(serialized["tokenUsage"]["totalTokens"], 1520);
+    }
+
+    #[test]
+    fn dialog_turn_token_usage_defaults_missing_cache_tokens_for_legacy_payloads() {
+        let payload = serde_json::json!({
+            "inputTokens": 1200,
+            "outputTokens": 320,
+            "totalTokens": 1520,
+            "timestamp": 2
+        });
+
+        let usage: super::DialogTurnTokenUsageData =
+            serde_json::from_value(payload).expect("legacy token usage should deserialize");
+
+        assert_eq!(usage.cached_tokens, None);
+        let serialized = serde_json::to_value(&usage).expect("legacy usage should serialize");
+        assert!(!serialized.as_object().unwrap().contains_key("cachedTokens"));
+    }
+
+    #[test]
+    fn dialog_turn_token_usage_accepts_legacy_snake_case_cache_tokens() {
+        let payload = serde_json::json!({
+            "input_tokens": 1200,
+            "output_tokens": 320,
+            "cached_tokens": 900,
+            "total_tokens": 1520,
+            "timestamp": 2
+        });
+
+        let usage: super::DialogTurnTokenUsageData =
+            serde_json::from_value(payload).expect("legacy cache telemetry should deserialize");
+
+        assert_eq!(usage.cached_tokens, Some(900));
     }
 
     #[test]

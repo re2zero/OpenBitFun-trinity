@@ -8,11 +8,18 @@ export interface GlobalConfig {
   terminal: TerminalConfig;
   workspace: WorkspaceConfig;
   ai: AIConfig;
+  /** Image/media services. Deliberately a sibling of `ai`, never a chapter of it. */
+  media: MediaConfig;
   tool_permissions: ToolPermissionConfig;
   memories: MemoriesConfig;
   schema_version: 1;
   version: string;
   last_modified: number;
+}
+
+export interface DecisionModelConfig {
+  endpoint: string;
+  model_name: string;
 }
 
 export type PermissionEffect = 'allow' | 'ask' | 'deny';
@@ -32,9 +39,25 @@ export interface PermissionInteractionConfig {
   auto_approve_ask: boolean;
 }
 
+export type PermissionApprovalStrategy = 'interactive' | 'immediate_allow' | 'model';
+export type PermissionApprovalModelKind = 'chat' | 'decision';
+export type PermissionApprovalOnAsk = 'user' | 'reject';
+export type PermissionApprovalOnError = 'ask' | 'reject';
+
+export interface PermissionApprovalConfig {
+  strategy: PermissionApprovalStrategy;
+  model_kind: PermissionApprovalModelKind;
+  chat_model_id: string;
+  timeout_ms: number;
+  on_ask: PermissionApprovalOnAsk;
+  on_error: PermissionApprovalOnError;
+}
+
 export interface ToolPermissionConfig {
   policy: PermissionPolicyConfig;
   interaction: PermissionInteractionConfig;
+  /** Existing installations may not have automatic-approval settings yet. */
+  approval?: PermissionApprovalConfig;
 }
 
 export type MemoryExternalContextPolicy = 'clear_tool_results' | 'allow' | 'skip_session';
@@ -79,7 +102,16 @@ export interface AppConfig {
   user_tool_groups?: UserToolGroupsConfig;
   /** Absent on hosts that predate assistant entry-session preferences. */
   assistant_default_sessions?: Record<string, string>;
+  /** Absent on hosts that predate project defaults. */
+  project_defaults?: Record<string, ProjectDefaultsConfig>;
   user_skill_groups?: UserSkillGroupsConfig;
+}
+
+export interface ProjectDefaultsConfig {
+  primary_model?: string | null;
+  fast_model?: string | null;
+  mode?: string | null;
+  [key: string]: unknown;
 }
 
 export interface UserToolGroupsConfig {
@@ -275,6 +307,8 @@ export type CustomHeadersMode = 'replace' | 'merge';
 export type CustomRequestBodyMode = 'merge' | 'trim';
 
 export interface AIModelConfig {
+  responses?: ResponsesRequestSettings;
+  responses_defaults?: ResponsesRequestSettings;
   id?: string;
   name: string;
   provider: string;
@@ -285,6 +319,8 @@ export interface AIModelConfig {
   model_name: string;
   context_window?: number;
   max_tokens?: number;
+  /** Optional image input ceiling across history, attachments, and tool results. */
+  max_images_per_request?: number;
   temperature?: number;
   top_p?: number;
   enabled: boolean;
@@ -307,6 +343,11 @@ export interface AIModelConfig {
   auth?: AuthConfig;
   /** Ordered backup channels (other model configs). Absent keeps one channel. */
   channel_routing?: ModelChannelRouting;
+}
+
+export interface ResponsesRequestSettings {
+  transport: 'http' | 'websocket';
+  context: 'full' | 'incremental';
 }
 
 /** Explicit failover route; members are other model configuration IDs. */
@@ -359,8 +400,64 @@ export interface ProxyConfig {
 export interface DefaultModelsConfig {
   primary?: string | null;
   fast?: string | null;
+  economy?: string | null;
   image_understanding?: string | null;
   speech_recognition?: string | null;
+}
+
+/**
+ * Wire request dialect of an image service.
+ *
+ * The dialect decides the endpoint path, body shape and result shape, so it is
+ * chosen explicitly instead of being inferred from the model name.
+ */
+/**
+ * Image request protocol.
+ *
+ * `chatgpt_codex` sends standalone Images JSON requests using the subscription
+ * login over the provider's own backend and never touches the
+ * API-key image endpoint.
+ */
+export type ImageDialect = 'openai_images' | 'dashscope_native' | 'chatgpt_codex';
+
+/** Default generation parameters persisted per service. */
+export interface ImageGenerationParams {
+  /** Dialect-native size expression (`1024x1024` for OpenAI, `2048*2048` for DashScope). */
+  size?: string;
+  n?: number;
+  negative_prompt?: string;
+  quality?: string;
+  background?: string;
+  output_format?: string;
+  watermark?: boolean;
+  prompt_extend?: boolean;
+  seed?: number;
+}
+
+/** One independently configured image generation service. */
+export interface ImageServiceConfig {
+  id: string;
+  name: string;
+  dialect: ImageDialect;
+  /** Service root without the dialect endpoint path. */
+  base_url: string;
+  /** Full request URL override; replaces `base_url` + dialect path when set. */
+  request_url?: string;
+  model_name: string;
+  api_key: string;
+  auth?: AuthConfig;
+  enabled: boolean;
+  params: ImageGenerationParams;
+  custom_headers?: Record<string, string>;
+  custom_headers_mode?: CustomHeadersMode;
+  skip_ssl_verify?: boolean;
+}
+
+/** Media service configuration stored beside `ai`, not inside it. */
+export interface MediaConfig {
+  image_services: ImageServiceConfig[];
+  /** Service id used by `generate_image` when a call names no service. */
+  default_image_service?: string | null;
 }
 
 export type SubagentModelSelection =
@@ -396,13 +493,34 @@ export interface AgentModelDefaultsConfig {
   };
 }
 
+export type ModelRoutingMode = 'manual' | 'smart';
+export interface ModelRoutingConfig {
+  default_mode?: ModelRoutingMode | null;
+  /** Smart subagent default role; keep unknown future values intact. */
+  /** Retained legacy data; subagent selection uses its existing configuration. */
+  subagent_model?: string;
+  router_model_id?: string | null;
+  /** Unknown future protocols remain readable; the execution host validates support. */
+  protocol?: string;
+  /** Legacy optional override; the GUI preserves it without exposing an input. */
+  tokenizer_path?: string;
+  simple_threshold: number;
+  timeout_ms: number;
+  summary_enabled: boolean;
+}
+
 export interface AIConfig {
+  decision_model: DecisionModelConfig;
+  generative_ui_library?: string;
   models: AIModelConfig[];
-  tool_presentation_mode?: 'native' | 'ptc';
+  tool_presentation_mode?: 'native' | 'ptc' | 'ptc_python';
   default_models: DefaultModelsConfig;
+  model_routing?: ModelRoutingConfig;
+  allow_subagent_model_override: boolean;
   agent_model_defaults: AgentModelDefaultsConfig;
   agent_model_selections?: AgentModelSelections;
   task_models: TaskModelsConfig;
+  btw?: { model_selection: AgentModelTargetSelection; [key: string]: unknown };
   agent_profiles: Record<string, StoredAgentProfileConfigItem>;
   proxy: ProxyConfig;
   request_timeout: number;
@@ -519,6 +637,9 @@ export interface SkillScanDiagnostic {
 }
 
 export interface SkillScanReport<T = SkillInfo> {
+  /** Optional projection; absent on hosts that only support individual reads. */
+  skillCountsVersion?: number;
+  enabledSkillCounts?: Record<string, number>;
   /** Negotiated host support for durable external copies and identity-checked undo. */
   importOperationsVersion?: number;
   skills: T[];

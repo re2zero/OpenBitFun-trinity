@@ -16,6 +16,7 @@ impl DeepResearchMode {
         Self {
             default_tools: vec![
                 "AgentSpawn".to_string(),
+                "AgentFork".to_string(),
                 "AgentSendInput".to_string(),
                 "AgentControl".to_string(),
                 "AgentList".to_string(),
@@ -29,6 +30,7 @@ impl DeepResearchMode {
                 "Read".to_string(),
                 "view_image".to_string(),
                 "analyze_image".to_string(),
+                "generate_image".to_string(),
                 "Grep".to_string(),
                 "Glob".to_string(),
                 "Write".to_string(),
@@ -98,6 +100,7 @@ mod tests {
         let tools = agent.default_tools();
         for tool in [
             "AgentSpawn",
+            "AgentFork",
             "AgentSendInput",
             "AgentControl",
             "AgentList",

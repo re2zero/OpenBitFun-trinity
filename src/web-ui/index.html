@@ -181,8 +181,23 @@
 
       /* Keep the mounting shell from showing through or doubling the tint.
          Preserve layout so startup readiness and measurements still complete. */
-      #root:has(+ #openbitfun-startup-overlay:not(.openbitfun-startup-overlay--exiting)) {
+      #root[data-startup-stage="loading"] {
         visibility: hidden;
+      }
+
+      /* The startup mark owns the visible pixels until the handoff completes. */
+      #root[data-startup-stage] [data-startup-logo-target],
+      #root[data-startup-stage] [data-startup-reveal] {
+        opacity: 0;
+      }
+
+      #root:is([data-startup-stage="exiting"], [data-startup-stage="handoff"]) [data-startup-reveal] {
+        animation: openbitfun-startup-content-enter 0.2s ease-out both;
+      }
+
+      #root[data-startup-stage="handoff"] [data-startup-reveal] {
+        animation-duration: 0.24s;
+        animation-delay: 0.18s;
       }
 
       .openbitfun-sr-only {
@@ -221,7 +236,23 @@
       }
 
       #openbitfun-startup-overlay.openbitfun-startup-overlay--exiting {
-        animation: openbitfun-startup-overlay-exit 0.24s ease-in-out both;
+        animation: openbitfun-startup-overlay-exit 0.2s ease-in-out both;
+      }
+
+      #openbitfun-startup-overlay.openbitfun-startup-overlay--handoff {
+        animation: none;
+      }
+
+      #openbitfun-startup-overlay.openbitfun-startup-overlay--interrupted {
+        animation: openbitfun-startup-overlay-exit 0.12s ease-out both;
+      }
+
+      .openbitfun-startup-overlay--handoff .splash-screen {
+        animation: openbitfun-startup-overlay-exit 0.32s ease-in-out both;
+      }
+
+      .openbitfun-startup-overlay--handoff .splash-screen__message {
+        animation: openbitfun-startup-overlay-exit 0.08s ease-out both;
       }
 
       .window-controls.openbitfun-startup-window-controls {
@@ -333,7 +364,18 @@
         }
       }
 
+      @keyframes openbitfun-startup-content-enter {
+        from { opacity: 0; }
+        to { opacity: 1; }
+      }
+
       @media (prefers-reduced-motion: reduce) {
+        #openbitfun-startup-overlay.openbitfun-startup-overlay--exiting,
+        #root:is([data-startup-stage="exiting"], [data-startup-stage="handoff"]) [data-startup-reveal] {
+          animation-duration: 0.12s;
+          animation-delay: 0s;
+        }
+
         .splash-screen__logo-wrap {
           animation: none;
         }
@@ -393,7 +435,7 @@
 
   <body>
     <script type="module" src="/src/main.tsx"></script>
-    <div id="root"></div>
+    <div id="root" data-startup-stage="loading"></div>
     <div id="openbitfun-startup-overlay">
       <div class="splash-screen">
         <div
@@ -434,11 +476,13 @@
         var messages = window.__OPENBITFUN_RESOLVE_BOOTSTRAP_MESSAGES__();
         var locale = window.__OPENBITFUN_RESOLVE_BOOTSTRAP_LOCALE__();
         var startupOverlay = document.getElementById('openbitfun-startup-overlay');
+        var startupRoot = document.getElementById('root');
         document.documentElement.setAttribute('lang', locale);
 
         if (isPetWindow) {
           document.body.classList.add('openbitfun-pet-preload-body');
           if (startupOverlay) startupOverlay.remove();
+          if (startupRoot) startupRoot.removeAttribute('data-startup-stage');
           var root = document.getElementById('root');
           if (root) {
             root.innerHTML = '<div class="openbitfun-pet-preload"><div class="openbitfun-pet-preload__sprite" aria-hidden="true"></div><span class="openbitfun-sr-only"></span></div>';
@@ -451,6 +495,7 @@
         if (isDesktopCardWindow) {
           document.body.classList.add('openbitfun-desktop-card-preload-body');
           if (startupOverlay) startupOverlay.remove();
+          if (startupRoot) startupRoot.removeAttribute('data-startup-stage');
           return;
         }
 
@@ -492,11 +537,11 @@
           }, 1200);
         }
 
+        var isWindows = (
+          (typeof navigator.userAgent === 'string' && navigator.userAgent.toUpperCase().includes('WINDOWS'))
+          || (typeof navigator.platform === 'string' && navigator.platform.toUpperCase().includes('WIN'))
+        );
         if (controls && window.__OPENBITFUN_SHOW_STARTUP_WINDOW_CONTROLS__) {
-          var isWindows = (
-            (typeof navigator.userAgent === 'string' && navigator.userAgent.toUpperCase().includes('WINDOWS'))
-            || (typeof navigator.platform === 'string' && navigator.platform.toUpperCase().includes('WIN'))
-          );
           controls.classList.toggle('window-controls--windows', isWindows);
           controls.querySelectorAll('[data-startup-window-control-platform]').forEach(function (glyph) {
             if (glyph.getAttribute('data-startup-window-control-platform') !== (isWindows ? 'windows' : 'generic')) {
@@ -525,12 +570,17 @@
             });
           }
         }
+        function isStartupOverlayInteractive() {
+          return startupOverlay && startupOverlay.isConnected && !startupOverlay.hasAttribute('inert');
+        }
         function invokeWindowControl(action) {
           if (!tauri || typeof tauri.invoke !== 'function') return;
           var requestVersion = ++stateRequestVersion;
           tauri.invoke('startup_window_control', { request: { action: action } })
             .then(function (response) {
-              if (requestVersion === stateRequestVersion) applyWindowState(response);
+              if (requestVersion === stateRequestVersion && isStartupOverlayInteractive()) {
+                applyWindowState(response);
+              }
             })
             .catch(function () {});
         }
@@ -543,8 +593,7 @@
           var windowLabel = currentWindow.label;
           function canUseStartupWindowGesture(event) {
             return !event.defaultPrevented && event.button === 0
-              && event.target === startupOverlay && startupOverlay.isConnected
-              && !startupOverlay.hasAttribute('inert');
+              && event.target === startupOverlay && isStartupOverlayInteractive();
           }
           startupOverlay.addEventListener('mousedown', function (event) {
             if (!canUseStartupWindowGesture(event) || event.detail > 1) return;
@@ -552,8 +601,8 @@
               tauri.invoke('plugin:window|is_maximized', { label: windowLabel }),
               tauri.invoke('plugin:window|is_fullscreen', { label: windowLabel })
             ]).then(function (states) {
-              if (states[0] !== false || states[1] !== false
-                || !startupOverlay.isConnected || startupOverlay.hasAttribute('inert')) return;
+              if (typeof states[0] !== 'boolean' || (states[0] && !isWindows) || states[1] !== false
+                || !isStartupOverlayInteractive()) return;
               return tauri.invoke('plugin:window|start_dragging', { label: windowLabel });
             }).catch(function () {});
           });
@@ -572,10 +621,26 @@
               invokeWindowControl(action);
             });
           });
-          invokeWindowControl('get_state');
-          window.setTimeout(function () {
-            if (controls.isConnected) invokeWindowControl('get_state');
-          }, 120);
+          function refreshWindowState() {
+            if (isStartupOverlayInteractive()) invokeWindowControl('get_state');
+          }
+          // The native caption drag can restore or snap the window after IPC returns.
+          var resizeFrame = null;
+          function scheduleWindowStateRefresh() {
+            if (resizeFrame !== null || !isStartupOverlayInteractive()) return;
+            resizeFrame = window.requestAnimationFrame(function () {
+              resizeFrame = null;
+              refreshWindowState();
+            });
+          }
+          refreshWindowState();
+          var initialStateTimer = window.setTimeout(refreshWindowState, 120);
+          window.addEventListener('resize', scheduleWindowStateRefresh);
+          window.addEventListener('openbitfun:startup-overlay-hidden', function () {
+            window.removeEventListener('resize', scheduleWindowStateRefresh);
+            window.clearTimeout(initialStateTimer);
+            if (resizeFrame !== null) window.cancelAnimationFrame(resizeFrame);
+          }, { once: true });
         }
       })();
     </script>

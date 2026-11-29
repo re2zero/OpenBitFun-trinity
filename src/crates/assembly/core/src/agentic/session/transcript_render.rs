@@ -617,6 +617,7 @@ mod search_projection_tests {
             provider_id: None,
             model_config_id: None,
             effective_model_name: None,
+            routing: None,
             first_chunk_ms: None,
             first_visible_output_ms: None,
             stream_duration_ms: None,
@@ -628,6 +629,7 @@ mod search_projection_tests {
             status: "completed".to_string(),
         };
         let turn = DialogTurnData {
+            published_figures: Default::default(),
             turn_id: "turn_1".to_string(),
             turn_index: 0,
             session_id: "session_1".to_string(),

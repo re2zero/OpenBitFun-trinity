@@ -1140,7 +1140,7 @@ export const forbiddenContentRules = [
     ],
   },
   {
-    path: 'src/crates/assembly/core/src/agentic/tools/implementations/task/execution.rs',
+    path: 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/execution.rs',
     patterns: [
       {
         regex: /\bDeepReviewIncrementalCache\b/,
@@ -4005,14 +4005,6 @@ export const rustWebUiSourceBoundaryRule = {
         {
           path: 'src/crates/execution/agent-runtime/src/deep_review/manifest.rs',
           text: '"src/web-ui/src/locales/en-US/flow-chat.json"',
-        },
-        {
-          path: 'src/crates/services/services-integrations/src/canvas/compiler/tests.rs',
-          text: "nodes: [{ id: 'web-ui' }, { id: 'core' }],",
-        },
-        {
-          path: 'src/crates/services/services-integrations/src/canvas/compiler/tests.rs',
-          text: "edges: [{ from: 'web-ui', to: 'core' }],",
         },
       ],
       message:

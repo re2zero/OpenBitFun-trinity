@@ -25,6 +25,7 @@ impl CoworkMode {
                 "create_goal".to_string(),
                 "update_goal".to_string(),
                 "AgentSpawn".to_string(),
+                "AgentFork".to_string(),
                 "AgentSendInput".to_string(),
                 "AgentControl".to_string(),
                 "AgentList".to_string(),
@@ -36,6 +37,7 @@ impl CoworkMode {
                 "Read".to_string(),
                 "view_image".to_string(),
                 "analyze_image".to_string(),
+                "generate_image".to_string(),
                 "Grep".to_string(),
                 "Glob".to_string(),
                 "Write".to_string(),
@@ -59,7 +61,6 @@ impl CoworkMode {
                 // `wait` sends schedules here rather than pinning a turn open
                 // for the interval.
                 "Cron".to_string(),
-                "PublishAppearance".to_string(),
             ],
         }
     }

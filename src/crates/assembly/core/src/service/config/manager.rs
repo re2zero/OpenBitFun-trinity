@@ -215,6 +215,17 @@ pub struct ConfigManager {
     backup_count: usize,
     load_diagnostics: Vec<ConfigDiagnostic>,
     account_guard_sources: HashMap<String, Value>,
+    /// Fingerprint of the file content this manager last loaded or wrote, so
+    /// an on-disk change by another writer can be told apart from its own.
+    disk_fingerprint: std::sync::Mutex<Option<u64>>,
+}
+
+/// Content fingerprint used to detect config files replaced by another writer.
+pub(crate) fn config_content_fingerprint(content: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut hasher);
+    hasher.finish()
 }
 
 struct ConfigCandidate {
@@ -266,6 +277,7 @@ impl ConfigManager {
             backup_count,
             load_diagnostics: Vec::new(),
             account_guard_sources: HashMap::new(),
+            disk_fingerprint: std::sync::Mutex::new(None),
         };
 
         manager.load_or_create_config().await?;
@@ -283,6 +295,27 @@ impl ConfigManager {
     /// Returns the path manager.
     pub fn path_manager(&self) -> &Arc<PathManager> {
         &self.path_manager
+    }
+
+    /// Persisted config file owned by this manager.
+    pub(crate) fn config_file(&self) -> &std::path::Path {
+        &self.config_file
+    }
+
+    /// Fingerprint of the content this manager last loaded or wrote.
+    pub(crate) fn disk_fingerprint(&self) -> Option<u64> {
+        *self
+            .disk_fingerprint
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn remember_disk_content(&self, content: &str) {
+        *self
+            .disk_fingerprint
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(config_content_fingerprint(content.as_bytes()));
     }
 
     /// Reloads from the same storage root while the service holds its write
@@ -459,6 +492,9 @@ impl ConfigManager {
                         "Failed to persist model selection migration: {error}"
                     ))
                 })?;
+            self.remember_disk_content(&content);
+        } else {
+            self.remember_disk_content(&content);
         }
         self.config = config;
         self.load_diagnostics = diagnostics;
@@ -612,6 +648,7 @@ impl ConfigManager {
                     self.config_file, e
                 ))
             })?;
+        self.remember_disk_content(&content);
         Ok(account_guard_sources(&value))
     }
 
@@ -773,6 +810,10 @@ impl ConfigManager {
         }
         let mut candidate = self.config_with_value(path, json_value)?;
         let config = &mut candidate.config;
+        if path == "ai.btw" || path.starts_with("ai.btw.") {
+            openbitfun_config_contracts::btw::validate_model_selection(&config.ai)
+                .map_err(OpenBitFunError::validation)?;
+        }
         // Whole-document/AI replacements are ingestion boundaries, like import.
         // Ordinary field updates must not perform legacy migration.
         if path.is_empty() || path == "ai" {
@@ -1689,6 +1730,51 @@ mod tests {
                 .unwrap();
         assert!(disk.ai.agent_model_selections.is_none());
         assert!(disk.ai.effective_model_selections().is_err());
+    }
+
+    #[tokio::test]
+    async fn btw_defaults_preserve_unavailable_choices_and_allow_explicit_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Arc::new(PathManager::with_user_root_for_tests(
+            temp.path().join("btw-defaults"),
+        ));
+        paths.initialize_user_directories().await.unwrap();
+        let mut document = serde_json::to_value(GlobalConfig::default()).unwrap();
+        let saved = serde_json::json!({"model_selection":{"kind":"future","target":"new"},"extension":true});
+        document["ai"]["btw"] = saved.clone();
+        tokio::fs::write(
+            paths.app_config_file(),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut manager = ConfigManager::new(manager_settings(paths.clone()))
+            .await
+            .unwrap();
+        manager.set("app.language", "en-US").await.unwrap();
+        let exported: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(paths.app_config_file()).await.unwrap())
+                .unwrap();
+        assert_eq!(exported["ai"]["btw"], saved);
+        let missing = serde_json::json!({"kind":"model","model_ref":"missing"});
+        assert!(manager
+            .set("ai.btw.model_selection", missing)
+            .await
+            .is_err());
+        assert_eq!(manager.get::<serde_json::Value>("ai.btw").unwrap(), saved);
+        manager
+            .set(
+                "ai.btw.model_selection",
+                serde_json::json!({"kind":"inherit"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .get::<serde_json::Value>("ai.btw.extension")
+                .unwrap(),
+            true
+        );
     }
 
     #[tokio::test]

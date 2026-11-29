@@ -690,7 +690,12 @@ impl SessionManager {
         });
 
         // Generate name
-        let name = name.unwrap_or_else(|| format!("Terminal {}", &session_id[..8]));
+        let name = name.unwrap_or_else(|| {
+            format!(
+                "Terminal {}",
+                session_id.chars().take(8).collect::<String>()
+            )
+        });
 
         // Generate nonce for shell integration
         let nonce = uuid::Uuid::new_v4().to_string();
@@ -1441,6 +1446,15 @@ impl SessionManager {
             .await
             .get(session_id)
             .map(|session| session.replay_history.cursor())
+    }
+
+    /// Lifecycle polling must not clone the retained PTY history either.
+    pub async fn session_status(&self, session_id: &str) -> Option<SessionStatus> {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .map(|session| session.status.clone())
     }
 
     pub async fn replay_page(

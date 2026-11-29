@@ -12,6 +12,7 @@ import { createOverlayPortal, useDismissibleLayer, Button, IconButton, Input, Lo
 import React, { useState, useEffect, useId, useRef, useCallback, useLayoutEffect, useMemo, useSyncExternalStore } from 'react';
 import { getAppearanceOverlayHost } from '@/infrastructure/appearance/runtime/AppearanceOverlayHost';
 import { getActiveSurfaceScope, onSurfaceActivated } from '@/infrastructure/peer-device/deviceSurface';
+import { createAcpStartupRequestId, emitAcpSessionStartup } from '../services/acpSessionStartup';
 import { Gem, LayoutGrid, Rocket, Zap } from 'lucide-react';
 import { useI18n } from '@/infrastructure/i18n';
 import { configManager } from '@/infrastructure/config/services/ConfigManager';
@@ -19,6 +20,7 @@ import { modelSelectionsConfigPath, effectiveModelSelections, rememberModeSelect
 import { getRecentModelPool, setRecentModelPool, isSelectablePool, poolForModeSwitch } from '../utils/recentModelPool';
 import { modelPoolAPI, readableModelPools, supportsModelPools, supportsBtwModelPools, type ModelPoolDefinition, type ModelPoolMemberStatus } from '@/infrastructure/api/service-api/ModelPoolAPI';
 import { getModelPoolContextBudget } from '../utils/modelPoolContextBudget';
+import { modelSelectionImageLimit } from '../utils/modelImageBudget';
 import { agentAPI } from '@/infrastructure/api/service-api/AgentAPI';
 import {
   type AIModelCatalog,
@@ -74,10 +76,12 @@ import {
   type ModelAvailabilityStatus,
 } from '../utils/modelResolution';
 import { getRecentManualModel, setRecentManualModel } from '../utils/manualModelSelection';
+import { useModelRouting } from '../hooks/useModelRouting';
+import { ModelRouterSettings } from '@/infrastructure/config/components/ModelRouterSettings';
+import { NativeModelSelectionPanel, type ModelRole } from './NativeModelSelectionPanel';
 import './ModelSelector.scss';
 
 const log = createLogger('ModelSelector');
-const ACP_SESSION_OPTIONS_TIMEOUT_MS = 65_000;
 const MODEL_SELECTOR_EXIT_DURATION_MS = 100;
 const EMPTY_MODELS: AIModelConfig[] = [];
 const EMPTY_DEFAULT_MODELS: DefaultModelsConfig = {};
@@ -107,6 +111,7 @@ export interface ExternalModelSelection {
 export interface ModelSelectorAvailability {
   status: ModelAvailabilityStatus;
   canSend: boolean;
+  maxImagesPerRequest?: number;
 }
 
 interface ModelSelectorProps {
@@ -118,6 +123,8 @@ interface ModelSelectorProps {
   dropdownPlacement?: 'top' | 'bottom';
   /** Current session ID (used to update the selected session model). */
   sessionId?: string;
+  /** Only the visible composer initializes missing ACP session options. */
+  isSceneActive?: boolean;
   /** Whether the active input target is a Task subagent session. */
   isSubagentSession?: boolean;
   /** Current token count. */
@@ -142,6 +149,17 @@ interface ModelSelectorProps {
   disabledReason?: string;
   /** Compact trigger treatment supplied by the owning composer. */
   reasoningTriggerPresentation?: 'meter' | 'label';
+  /**
+   * Increments each time the owning composer asks the selector to open, e.g.
+   * from the `/model` slash command. The selector owns its menu state, so this
+   * is a request signal rather than a controlled `open` prop.
+   */
+  openRequest?: number;
+  /**
+   * Called after a menu opened by `openRequest` closes without navigating away,
+   * so the composer can take focus back for the next message.
+   */
+  onRequestMenuClosed?: () => void;
 }
 
 interface ModelInfo {
@@ -166,7 +184,6 @@ interface ProviderGroupInfo {
 }
 
 type ModelSelectorPanel = 'modes' | 'models' | 'providers' | 'pool' | 'pools';
-type UpcomingModelMode = 'smart';
 type ModelSelectorLevelDirection = 'none' | 'forward' | 'back';
 
 const ModelSelectorQuickAction = React.forwardRef<HTMLButtonElement, React.ButtonHTMLAttributes<HTMLButtonElement> & {
@@ -328,22 +345,6 @@ const getAvailabilityLabel = (
   }
 };
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timeoutId = window.setTimeout(() => reject(new Error(message)), timeoutMs);
-    promise.then(
-      value => {
-        window.clearTimeout(timeoutId);
-        resolve(value);
-      },
-      error => {
-        window.clearTimeout(timeoutId);
-        reject(error);
-      },
-    );
-  });
-}
-
 const syncAcpContextUsageToStore = (
   sessionId: string | undefined,
   options: AcpSessionOptions,
@@ -360,6 +361,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   className = '',
   dropdownPlacement = 'top',
   sessionId,
+  isSceneActive = true,
   isSubagentSession = false,
   currentTokens = 0,
   maxTokens = 0,
@@ -371,10 +373,15 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   persistSharedModeDefault = true,
   disabled = false,
   disabledReason,
+  openRequest = 0,
+  onRequestMenuClosed,
 }) => {
   const { t, formatNumber } = useI18n('flow-chat');
   const deviceSurfaceScope = useSyncExternalStore(onSurfaceActivated, getActiveSurfaceScope, getActiveSurfaceScope);
   const modelSelectionScopeKey = deviceSurfaceScope.key('model-selector', currentMode, sessionId);
+  const routingIdentity = `${deviceSurfaceScope.epoch}:${modelSelectionScopeKey}`;
+  const roleSaveRef = useRef<symbol | null>(null);
+  const [routerSettingsScope, setRouterSettingsScope] = useState<string | null>(null);
   const modelSelectionScopeRef = useRef(modelSelectionScopeKey);
   modelSelectionScopeRef.current = modelSelectionScopeKey;
   const manualModelRef = useRef<{ scopeKey: string; modelId: string } | null>(null);
@@ -392,6 +399,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   const configLoadState = configEpoch === deviceSurfaceScope.epoch ? configState : 'loading';
   const [acpOptions, setAcpOptions] = useState<AcpSessionOptions | null>(null);
   const [acpOptionsLoadState, setAcpOptionsLoadState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const acpStartupDismissRef = useRef<(() => void) | null>(null);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const [keyboardNavigationOpen, setKeyboardNavigationOpen] = useState(false);
   /** Provider whose models the menu is currently showing; null is the provider level. */
@@ -405,11 +413,8 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   const [modeSelectionPending, setModeSelectionPending] = useState(false);
   const [modeFocusRevision, setModeFocusRevision] = useState(0);
   const [modelsFromSummary, setModelsFromSummary] = useState(false);
-  // Upcoming modes execute through primary until the runtime supports routing.
-  const [upcomingMode, setUpcomingMode] = useState<{
-    id: UpcomingModelMode;
-    scopeKey: string;
-  } | null>(null);
+  // Preview is UI state; only the host can activate smart routing.
+  const [smartPreviewScope, setSmartPreviewScope] = useState<string | null>(null);
   /** Direction of navigation within the card. */
   const [levelDirection, setLevelDirection] = useState<ModelSelectorLevelDirection>('none');
   const [loading, setLoading] = useState(false);
@@ -448,12 +453,21 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   const focusPanelOnOpenRef = useRef(false);
   const focusSummaryOnReturnRef = useRef<ModelSelectorPanel | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  /** Last composer `openRequest` value this selector already answered. */
+  const handledOpenRequestRef = useRef(0);
+  /** Whether the open menu belongs to a composer request rather than the trigger. */
+  const requestOwnsMenuRef = useRef(false);
+  /** Last rendered menu state, so the handoff only fires on an open-to-closed transition. */
+  const menuWasOpenRef = useRef(false);
+  const onRequestMenuClosedRef = useRef(onRequestMenuClosed);
+  onRequestMenuClosedRef.current = onRequestMenuClosed;
   const menuId = useId();
 
   useEffect(() => {
+    roleSaveRef.current = null;
     setLoading(false);
     setReasoningLoading(false);
-    setUpcomingMode(null);
+    setSmartPreviewScope(null);
     setPreSessionReasoningSelection(null);
     setDropdownOpen(false);
     setActivePanel(null);
@@ -473,6 +487,11 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   });
   const [resolvedDropdownPlacement, setResolvedDropdownPlacement] = useState(dropdownPlacement);
   const activeSession = sessionId ? FlowChatStore.getInstance().getState().sessions.get(sessionId) : undefined;
+  const sessionDraft = useSyncExternalStore(
+    useCallback(callback => FlowChatStore.getInstance().subscribe(callback), []),
+    () => sessionId ? FlowChatStore.getInstance().getState().sessions.get(sessionId)?.draft : undefined,
+    () => undefined,
+  );
   const sessionReasoningPreset = useSyncExternalStore(
     useCallback(
       (callback) => FlowChatStore.getInstance().subscribe(() => callback()),
@@ -507,6 +526,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     acpClientIdFromAgentType(activeSession?.config.agentType) ??
     acpClientIdFromAgentType(activeSession?.mode);
   const isAcpSession = Boolean(acpClientId && sessionId);
+  const persistModeDefault = persistSharedModeDefault && activeSession?.sessionKind !== 'btw';
   const targetIsSubagent = isSubagentSession || activeSession?.sessionKind === 'subagent';
 
   const sessionPoolId = useSyncExternalStore(
@@ -656,7 +676,9 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     return () => { configLoadRequestRef.current += 1; unsubscribe(); };
   }, [loadConfigData, deviceSurfaceScope.epoch]);
 
-  const loadAcpOptions = useCallback(async () => {
+  const loadAcpOptions = useCallback(async (reason: 'open' | 'observe' | 'connect'): Promise<void> => {
+    const scope = deviceSurfaceScope;
+    if (!scope.isCurrent()) return;
     const requestId = ++acpOptionsLoadRequestRef.current;
     if (!isAcpSession || !acpClientId || !sessionId) {
       setAcpOptions(null);
@@ -665,53 +687,60 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     }
 
     setAcpOptionsLoadState('loading');
-    const shouldShowRestoreToast = !acpOptionsRef.current && acpRestoreToastShownRef.current !== sessionId;
-    const restoreRequestId = `acp-options:${sessionId}:${acpClientId}`;
+    const shouldShowRestoreToast = reason === 'connect' && (!acpOptionsRef.current || acpOptionsRef.current.agentDisconnected) && acpRestoreToastShownRef.current !== sessionId;
+    const startup = {
+      requestId: createAcpStartupRequestId(), clientId: acpClientId, action: 'restore' as const, scope,
+      retry: async () => {
+        if (!scope.isCurrent() || modelSelectionScopeRef.current !== modelSelectionScopeKey
+          || requestId !== acpOptionsLoadRequestRef.current) return;
+        acpRestoreToastShownRef.current = null;
+        await loadAcpOptions(reason);
+      },
+    };
+    const dismissStartup = () => emitAcpSessionStartup({ ...startup, phase: 'finish', cancelled: true });
     if (shouldShowRestoreToast) {
       acpRestoreToastShownRef.current = sessionId;
-      window.dispatchEvent(new CustomEvent('openbitfun:acp-session-creation', {
-        detail: { phase: 'start', clientId: acpClientId, action: 'restore', requestId: restoreRequestId },
-      }));
+      emitAcpSessionStartup({ ...startup, phase: 'start' });
+      acpStartupDismissRef.current = dismissStartup;
     }
 
     let succeeded = false;
+    let failure: string | undefined;
     try {
-      const options = await withTimeout(
-        ACPClientAPI.getSessionOptions({
-          sessionId,
-          clientId: acpClientId,
-          workspaceId: activeSession?.workspaceId || activeSession?.config.workspaceId,
-          workspacePath: activeSession?.workspacePath || activeSession?.config.workspacePath,
-          remoteConnectionId: activeSession?.remoteConnectionId,
-          remoteSshHost: activeSession?.remoteSshHost,
-        }),
-        ACP_SESSION_OPTIONS_TIMEOUT_MS,
-        `Timed out restoring ACP session options for ${acpClientId}`,
-      );
+      const options = await ACPClientAPI.getSessionOptions({
+        observeOnly: reason !== 'connect',
+        sessionId,
+        clientId: acpClientId,
+        workspaceId: activeSession?.workspaceId || activeSession?.config.workspaceId,
+        workspacePath: activeSession?.workspacePath || activeSession?.config.workspacePath,
+        remoteConnectionId: activeSession?.remoteConnectionId ?? activeSession?.config.remoteConnectionId,
+        remoteSshHost: activeSession?.remoteSshHost,
+      });
       succeeded = true;
-      if (requestId !== acpOptionsLoadRequestRef.current) return;
+      if (requestId !== acpOptionsLoadRequestRef.current || !scope.isCurrent()
+        || modelSelectionScopeRef.current !== modelSelectionScopeKey) return;
       setAcpOptions(options);
-      setAcpOptionsLoadState('ready');
       syncAcpContextUsageToStore(sessionId, options);
+      if (reason === 'open' && options.needsInitialOptions) {
+        await loadAcpOptions('connect');
+      } else {
+        setAcpOptionsLoadState('ready');
+      }
     } catch (error) {
-      if (requestId !== acpOptionsLoadRequestRef.current) return;
+      failure = error instanceof Error ? error.message : String(error);
+      if (requestId !== acpOptionsLoadRequestRef.current || !scope.isCurrent()) return;
       log.warn('Failed to load ACP session model options', { sessionId, acpClientId, error });
       setAcpOptionsLoadState('error');
     } finally {
       if (shouldShowRestoreToast) {
-        window.dispatchEvent(new CustomEvent('openbitfun:acp-session-creation', {
-          detail: {
-            phase: 'finish',
-            clientId: acpClientId,
-            action: 'restore',
-            requestId: restoreRequestId,
-            succeeded,
-          },
-        }));
+        emitAcpSessionStartup({ ...startup, phase: 'finish',
+          succeeded: succeeded || requestId !== acpOptionsLoadRequestRef.current, error: failure });
+        if (acpStartupDismissRef.current === dismissStartup) acpStartupDismissRef.current = null;
       }
     }
   }, [
     activeSession?.config.workspacePath,
+    activeSession?.config.remoteConnectionId,
     activeSession?.remoteConnectionId,
     activeSession?.remoteSshHost,
     activeSession?.workspacePath,
@@ -720,6 +749,8 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     sessionId,
     activeSession?.config.workspaceId,
     activeSession?.workspaceId,
+    modelSelectionScopeKey,
+    deviceSurfaceScope,
   ]);
 
   useEffect(() => {
@@ -728,22 +759,28 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     acpRestoreToastShownRef.current = null;
     setAcpOptions(null);
     setAcpOptionsLoadState('loading');
-  }, [acpClientId, sessionId]);
+  }, [acpClientId, sessionId, deviceSurfaceScope.epoch]);
 
   useEffect(() => {
     acpOptionsRef.current = acpOptions;
   }, [acpOptions]);
 
+  const initializeAcpOnOpen = isAcpSession && !externalSelection && isSceneActive;
   useEffect(() => {
-    loadAcpOptions();
-  }, [loadAcpOptions]);
+    void loadAcpOptions(initializeAcpOnOpen ? 'open' : 'observe');
+    return () => {
+      acpOptionsLoadRequestRef.current += 1;
+      acpStartupDismissRef.current?.();
+      acpStartupDismissRef.current = null;
+    };
+  }, [initializeAcpOnOpen, loadAcpOptions]);
 
   useEffect(() => {
     if (!isAcpSession || !sessionId || !acpClientId) return;
 
     return ACPClientAPI.onSessionOptionsChanged((event) => {
       if (event.sessionId === sessionId && event.clientId === acpClientId) {
-        loadAcpOptions();
+        void loadAcpOptions('observe');
       }
     });
   }, [acpClientId, isAcpSession, loadAcpOptions, sessionId]);
@@ -999,9 +1036,11 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   const availablePoolModelIds = useMemo(() => new Set(availableModels.map(model => model.id)), [availableModels]);
   const canSelectPool = (pool: ModelPoolDefinition) => isSelectablePool(pool, availablePoolModelIds);
   const nativeAvailability = useMemo((): ModelSelectorAvailability => {
+    const imageLimit = modelSelectionImageLimit(allModels, nativeModelResolution.model, poolId ? selectedPool?.member_model_ids ?? [] : undefined);
+    const imageBudget = imageLimit === undefined ? {} : { maxImagesPerRequest: imageLimit };
     if (poolId) {
       const ready = poolSupported && !poolError && Boolean(selectedPool && isSelectablePool(selectedPool, availablePoolModelIds));
-      return { status: poolsLoading ? 'loading' : ready ? 'ready' : 'target-model-unavailable', canSend: ready };
+      return { status: poolsLoading ? 'loading' : ready ? 'ready' : 'target-model-unavailable', canSend: ready, ...imageBudget };
     }
     let status: ModelAvailabilityStatus;
     if (configLoadState === 'loading') {
@@ -1025,9 +1064,10 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     return {
       status,
       canSend: configLoadState === 'ready' && nativeModelResolution.model !== null,
+      ...imageBudget,
     };
   }, [
-    allModels.length,
+    allModels,
     availableModels.length,
     catalogLoadState,
     configLoadState,
@@ -1081,6 +1121,11 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
       return { status: acpOptionsLoadState === 'error' ? 'load-error' : 'loading', canSend: false };
     }
 
+    if (acpOptions.needsInitialOptions && !acpOptions.currentModelId) {
+      return { status: acpOptionsLoadState === 'error' ? 'load-error' : 'loading', canSend: true };
+    }
+    if (acpOptions.agentDisconnected) return { status: 'ready', canSend: true };
+
     const hasAcpExecutionTarget = Boolean(
       acpAvailableModels.length > 0 || acpMode || acpFastMode,
     );
@@ -1103,6 +1148,8 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   }, [availability, onAvailabilityChange]);
 
   const handleOpenModelSettings = useCallback(() => {
+    // Navigation replaces the composer's focus intent; do not pull focus back.
+    requestOwnsMenuRef.current = false;
     setDropdownOpen(false);
     setKeyboardNavigationOpen(false);
     quickActions.openSettings({ pageId: 'ai.models' });
@@ -1173,6 +1220,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     setActiveProviderKey(null);
     setModelsFromSummary(false);
     setActivePanel(null);
+    setSmartPreviewScope(null);
     setModelSearchQuery('');
     setModelSearchExpanded(false);
     focusModelSearchRef.current = false;
@@ -1295,14 +1343,41 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   const modelInformationLoading = availability.status === 'loading'
     || (isNativeModelSelection && configLoadState === 'ready' && catalogLoadState === 'loading')
     || (isAcpSession && !externalSelection && acpOptionsLoadState === 'loading');
-  const currentModelMode = isNativeModelSelection && poolId ? 'pool' : isNativeModelSelection
-    && currentNativeModelId === 'primary'
-    && upcomingMode?.scopeKey === modelSelectionScopeKey
-    ? upcomingMode?.id ?? null : null;
+  const canConfigureNativeDefaults = isNativeModelSelection && persistModeDefault && !targetIsSubagent;
+  const routing = useModelRouting({
+    identity: routingIdentity, epoch: deviceSurfaceScope.epoch,
+    request: { sessionId, workspaceId: activeSession?.workspaceId || activeSession?.config.workspaceId,
+      workspacePath: activeSession ? sessionProjectWorkspacePath(activeSession) : undefined,
+      remoteConnectionId: activeSession?.remoteConnectionId, remoteSshHost: activeSession?.remoteSshHost,
+      includeInternal: shouldIncludeInternalModelSession(activeSession) },
+    allowed: canConfigureNativeDefaults, open: dropdownOpen,
+    draft: sessionDraft ? { mode: sessionDraft.modelRouting, onChange: mode => {
+      if (!sessionId) return;
+      FlowChatStore.getInstance().setState(state => {
+        const session = state.sessions.get(sessionId);
+        return session?.draft ? { ...state, sessions: new Map(state.sessions).set(sessionId, {
+          ...session, draft: { ...session.draft, modelRouting: mode },
+        }) } : state;
+      });
+    } } : undefined,
+    modelName: currentNativeModelId, reasoningPreset: activeSession?.config.reasoningPreset,
+    onModelChange: model => {
+      if (sessionId) {
+        FlowChatStore.getInstance().updateSessionModelPool(sessionId, undefined);
+        FlowChatStore.getInstance().updateSessionModelName(sessionId, model);
+      }
+    },
+  });
+  const smartView = isNativeModelSelection && routing.available && (smartPreviewScope === modelSelectionScopeKey || (!poolId && routing.mode === 'smart'));
+  const smartModeDescription = !routing.available ? t('modelSelector.routing.notOpen') : routing.status?.issue
+    ? t('modelSelector.routing.configurationIssue') : t('modelSelector.modes.smartSummary');
+  const currentModelMode = isNativeModelSelection && poolId ? 'pool' : isNativeModelSelection && routing.mode === 'smart' ? 'smart' : null;
+  const settingsModelMode = smartView ? 'smart' : currentModelMode;
+  // Configuration previews do not change the host's active selection.
+  const selectedQuickAction = currentModelMode
+    ?? (isNativeModelSelection && isSpecialModel(currentModelId) ? currentModelId : null);
   const hasReasoningSettings = orderedReasoningPresets.length > 0 && !currentModelMode;
-  const primaryModelAvailable = allModels.some(model => (
-    model.id === defaultModels.primary && isSelectableTextChatModel(model)
-  ));
+  const showPanelReasoningSettings = hasReasoningSettings && !smartView;
   const hasSettingsPanel = hasReasoningSettings || isNativeModelSelection;
   useEffect(() => {
     if (!dropdownOpen) return;
@@ -1387,15 +1462,13 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
       : undefined;
   }, [allModels, defaultModels, modelCatalog]);
 
-  const handleSelectModel = useCallback(async (modelId: string, mode: UpcomingModelMode | null = null) => {
-    if (disabled || externalSelection?.disabled || loading || reasoningLoading) return false;
-    if (mode && (!isNativeModelSelection || !primaryModelAvailable)) return false;
+  const handleSelectModel = useCallback(async (modelId: string) => {
+    if (disabled || externalSelection?.disabled || loading || reasoningLoading || routing.pending) return false;
 
     setLoading(true);
     const selectionScope = getActiveSurfaceScope();
     const rememberManualModel = () => {
-      // Switching between automatic modes must never overwrite the manual choice with primary.
-      const manualModelId = mode ? currentModelMode ? undefined : currentNativeModelId : modelId;
+      const manualModelId = modelId;
       if (manualModelId) {
         manualModelRef.current = { scopeKey: modelSelectionScopeKey, modelId: manualModelId };
         setRecentManualModel(modelSelectionScopeKey, manualModelId);
@@ -1413,7 +1486,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
       ? store.getState().sessions.get(sessionId)?.config.reasoningPreset
       : undefined;
     const previousMaxContextTokens = sessionId ? store.getState().sessions.get(sessionId)?.maxContextTokens : undefined;
-    const nextReasoningPreset = mode ? undefined : recentPresetForModel(modelId);
+    const nextReasoningPreset = recentPresetForModel(modelId);
     let sessionModelWrittenOptimistically = false;
 
     try {
@@ -1484,13 +1557,14 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
       if (targetIsSubagent) {
         await updateTargetSessionModel();
         rememberManualModel();
-        setUpcomingMode(mode ? { id: mode, scopeKey: modelSelectionScopeKey } : null);
+        setSmartPreviewScope(null);
         log.info('Subagent session model updated', { sessionId, modelId });
         return true;
       }
 
       await updateTargetSessionModel();
-      if (persistSharedModeDefault) {
+      if (sessionId && activeSession?.sessionKind === 'btw') store.markBtwModelSelectionExplicit(sessionId);
+      if (persistModeDefault) {
         const saveDefault = rememberModeSelection({ kind: 'model', model_ref: modelId });
         if (!sessionId) {
           // A selector without a draft/session has no other owner for the next
@@ -1511,12 +1585,12 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
         setDefaultPoolId(undefined);
       }
       rememberManualModel();
-      setUpcomingMode(mode ? { id: mode, scopeKey: modelSelectionScopeKey } : null);
+      setSmartPreviewScope(null);
       setPreSessionReasoningSelection({
         modelId: resolveConcreteModelId(modelId, defaultModels, allModels) ?? modelId,
         presetId: nextReasoningPreset,
       });
-      if (sessionId && !mode) {
+      if (sessionId) {
         setRecentReasoningPreset(resolveConcreteModelId(modelId, defaultModels, allModels) ?? modelId, nextReasoningPreset);
       }
 
@@ -1540,24 +1614,22 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   }, [
     allModels,
     loadConfigData,
+    activeSession?.sessionKind,
     activeSession?.config.workspacePath,
     activeSession?.remoteConnectionId,
     activeSession?.remoteSshHost,
     activeSession?.workspacePath,
     acpClientId,
     currentMode,
-    currentModelMode,
     poolId,
-    currentNativeModelId,
     defaultModels,
     disabled,
     externalSelection,
     isAcpSession,
     loading,
     modelSelectionScopeKey,
-    persistSharedModeDefault,
-    isNativeModelSelection,
-    primaryModelAvailable,
+    persistModeDefault,
+    routing.pending,
     reasoningLoading,
     recentPresetForModel,
     sessionId,
@@ -1567,12 +1639,82 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     activeSession?.workspaceId,
   ]);
 
-  const handleSelectModelFromMenu = useCallback(async (modelId: string, mode: UpcomingModelMode | null = null) => {
-    const selected = await handleSelectModel(modelId, mode);
+  const handleRoutingMode = useCallback(async (mode: 'manual' | 'smart', keepSmartView = false) => {
+    try {
+      if (mode === 'smart' && !routing.available) return false;
+      // Inspect unavailable smart mode without changing the host's active strategy.
+      if (mode === 'smart' && (!routing.status || !routing.status.ready)) {
+        setSmartPreviewScope(modelSelectionScopeKey);
+        closePanel(true);
+        return false;
+      }
+      if (mode === 'smart' && poolId && !await handleSelectModel('primary')) return false;
+      if (mode === 'smart' && !currentModelMode) {
+        manualModelRef.current = { scopeKey: modelSelectionScopeKey, modelId: currentNativeModelId };
+        setRecentManualModel(modelSelectionScopeKey, currentNativeModelId);
+      }
+      const selected = routing.status ? await routing.select(mode) : mode === 'manual';
+      if (selected && deviceSurfaceScope.isCurrent() && modelSelectionScopeRef.current === modelSelectionScopeKey) {
+        setSmartPreviewScope(keepSmartView ? modelSelectionScopeKey : null);
+        closePanel(true);
+      }
+      return selected;
+    }
+    catch (error) {
+      if (deviceSurfaceScope.isCurrent()) {
+        notificationService.error(t('modelSelector.routing.saveFailed'));
+        log.warn('Failed to update model routing strategy', { error });
+        void routing.refresh();
+      }
+      return false;
+    }
+  }, [closePanel, currentModelMode, currentNativeModelId, deviceSurfaceScope, handleSelectModel, modelSelectionScopeKey, poolId, routing, t]);
+
+  const handleSelectModelFromMenu = useCallback(async (modelId: string) => {
+    if (isNativeModelSelection && routing.mode === 'smart' && !await handleRoutingMode('manual')) return false;
+    const selected = await handleSelectModel(modelId);
     if (modelSelectionScopeRef.current !== modelSelectionScopeKey) return false;
-    if (selected && hasSettingsPanel) closePanel(true);
+    if (selected && hasSettingsPanel) { setSmartPreviewScope(null); closePanel(true); }
     return selected;
-  }, [closePanel, handleSelectModel, hasSettingsPanel, modelSelectionScopeKey]);
+  }, [closePanel, handleRoutingMode, handleSelectModel, hasSettingsPanel, isNativeModelSelection,
+    modelSelectionScopeKey, routing.mode]);
+
+  const handleConfigureRoleModel = useCallback(async (role: ModelRole, modelId: string) => {
+    if (!canConfigureNativeDefaults || disabled || loading || reasoningLoading
+      || configLoadState !== 'ready' || roleSaveRef.current) return false;
+    if (!allModels.some(model => model.id === modelId && isSelectableTextChatModel(model))) return false;
+    const scope = getActiveSurfaceScope();
+    const selectionKey = modelSelectionScopeKey;
+    const operation = Symbol('configure-role-model');
+    roleSaveRef.current = operation;
+    setLoading(true);
+    try {
+      if (role === 'economy') {
+        const support = await agentAPI.getModelRoutingStatus();
+        if (!scope.isCurrent()) return false;
+        if (support.apiVersion !== 1 || support.available !== true) throw new Error('Smart mode is not available on this host');
+      }
+      // Update the shared role binding only. Session selections and per-agent
+      // overrides have separate owners and must not be rewritten with it.
+      const defaults = await configManager.updateConfig<DefaultModelsConfig>('ai.default_models', current => ({
+        ...current, [role]: modelId,
+      }));
+      if (!scope.isCurrent()) return false;
+      setDefaultModels(defaults);
+      return modelSelectionScopeRef.current === selectionKey;
+    } catch (error) {
+      if (scope.isCurrent()) {
+        log.error('Failed to update model role configuration', { role, error });
+        notificationService.error(t('modelSelector.roles.saveFailed'));
+      }
+      return false;
+    } finally {
+      if (roleSaveRef.current === operation) {
+        roleSaveRef.current = null;
+        if (scope.isCurrent()) setLoading(false);
+      }
+    }
+  }, [allModels, canConfigureNativeDefaults, configLoadState, disabled, loading, modelSelectionScopeKey, reasoningLoading, t]);
 
   const handleSelectReasoningPreset = useCallback(async (presetId: string | null) => {
     if (
@@ -1609,7 +1751,10 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     const session = store.getState().sessions.get(sessionId);
     if (!session) return false;
     const previousPreset = session.config.reasoningPreset;
-    if (previousPreset === normalizedPreset) return true;
+    if (previousPreset === normalizedPreset) {
+      if (session.sessionKind === 'btw') store.markBtwModelSelectionExplicit(sessionId);
+      return true;
+    }
 
     const selectionScope = getActiveSurfaceScope();
     setReasoningLoading(true);
@@ -1628,6 +1773,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
         });
       }
       selectionScope.assertCurrent('select reasoning preset');
+      if (session.sessionKind === 'btw') store.markBtwModelSelectionExplicit(sessionId);
       if (!targetIsSubagent) {
         setRecentReasoningPreset(concreteModelId, normalizedPreset);
         setPreSessionReasoningSelection({
@@ -1767,14 +1913,6 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   }, [disabled, externalSelection, handleSelectAcpReasoning, handleSelectReasoningPreset,
     isAcpSession, loading, reasoningLoading, t]);
 
-  const handleSelectUpcomingMode = useCallback(async (mode: UpcomingModelMode) => {
-    const selected = await handleSelectModelFromMenu('primary', mode);
-    if (!selected) return;
-    notificationService.info(t('modelSelector.modes.developmentNotice'), {
-      title: t('modelSelector.modes.smart'),
-    });
-  }, [handleSelectModelFromMenu, t]);
-
   const handleSelectManualMode = useCallback(async () => {
     if (disabled || loading || reasoningLoading) return;
     const rememberedModelId = manualModelRef.current?.scopeKey === modelSelectionScopeKey
@@ -1786,6 +1924,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
       return;
     }
     if (!poolId && !currentModelMode && modelId === currentNativeModelId) {
+      setSmartPreviewScope(null);
       closePanel(true);
       return;
     }
@@ -1814,7 +1953,8 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
           store.updateSessionModelPool(sessionId, pool.id, undefined, true);
         }
       }
-      if (!targetIsSubagent && persistSharedModeDefault) {
+      if (sessionId && activeSession?.sessionKind === 'btw') store.markBtwModelSelectionExplicit(sessionId);
+      if (!targetIsSubagent && persistModeDefault) {
         const saved = rememberModeSelection({ kind: 'pool', pool_id: pool.id });
         if (!sessionId) await saved;
         else void saved.catch(error => {
@@ -1829,9 +1969,16 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
         manualModelRef.current = { scopeKey: selectionKey, modelId: currentNativeModelId };
         setRecentManualModel(selectionKey, currentNativeModelId);
       }
+      if (session?.draft && sessionId) store.setState(state => {
+        const current = state.sessions.get(sessionId);
+        return current?.draft ? { ...state, sessions: new Map(state.sessions).set(sessionId, {
+          ...current, draft: { ...current.draft, modelRouting: 'manual' },
+        }) } : state;
+      });
+      void routing.refresh();
       rememberedPools.current.set(selectionKey, pool.id);
       setRecentModelPool(selectionKey, pool.id);
-      setUpcomingMode(null);
+      setSmartPreviewScope(null);
       closePanel(true);
     } catch (error) {
       if (isCurrent()) notificationService.error(String(error));
@@ -1843,9 +1990,15 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   const handleSelectMode = async (mode: string) => {
     if (mode !== 'manual' && mode !== 'smart' && mode !== 'pool') return;
     if (disabled || loading || reasoningLoading || modeSelectionPendingRef.current || !isNativeModelSelection) return;
-    if (mode === 'smart' && !primaryModelAvailable) return;
     if (mode === 'pool' && !poolSupported) return;
+    if (mode === 'smart') {
+      if (!routing.available) return;
+      setSmartPreviewScope(modelSelectionScopeKey);
+      closePanel(true);
+      return;
+    }
     if (mode === currentModelMode) {
+      setSmartPreviewScope(null);
       closePanel(true);
       return;
     }
@@ -1860,7 +2013,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
         if (!poolError && !poolsLoading && choice) {
           await selectPool(choice);
         } else openPanel('pools', true);
-      } else await handleSelectUpcomingMode(mode);
+      }
     } finally {
       modeSelectionPendingRef.current = false;
       setModeSelectionPending(false);
@@ -1938,7 +2091,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
       setKeyboardNavigationOpen(true);
       setDropdownOpen(true);
       if (isAcpSession && !externalSelection && !modelInformationLoading) {
-        void loadAcpOptions();
+        void loadAcpOptions('connect');
       }
       if (!hasSettingsPanel) {
         openPanel('models', true);
@@ -2129,7 +2282,8 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   const displayedAvailability = externalSelection ? externalAvailability
     : isAcpSession ? acpAvailability : nativeAvailability;
   const showModelLoadingState = modelInformationLoading && (
-    isNativeModelSelection ? configLoadState === 'loading' || !modelCatalog : isAcpSelection ? !acpOptions : !displayedModel
+    isNativeModelSelection ? configLoadState === 'loading' || !modelCatalog
+      : isAcpSelection ? !acpOptions || (acpOptions.needsInitialOptions && !displayedModel) : !displayedModel
   );
   useEffect(() => {
     // An ACP response may hand model ownership entirely to its separate mode control.
@@ -2139,14 +2293,16 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   // Keep internal IDs out of the visible label during loading and failure states.
   const poolLabel = selectedPool?.name || (!poolSupported ? t('modelSelector.pools.surfaceUnsupported')
     : poolError ? t('modelSelector.pools.loadError')
-      : poolsLoading ? t('modelSelector.status.loading') : t('modelSelector.pools.missing'));
-  const modelLabel = poolId ? poolLabel : isAcpSelection && !showModelChoices
+      : poolsLoading ? t('modelSelector.status.loading') : t('modelSelector.pools.pendingSelection'));
+  const showModelConfiguration = isNativeModelSelection && nativeAvailability.status === 'unconfigured';
+  const modelLabel = showModelConfiguration ? t('modelSelector.noModelSelected') : poolId ? poolLabel
+    : isAcpSelection && (!showModelChoices || (!displayedModel && displayedAvailability.status === 'ready'))
     ? t('modelSelector.modelSettings')
     : currentModelMode === 'smart' ? t('modelSelector.modes.smart')
       : currentModelMode === 'pool' ? t('modelSelector.modes.pool')
         : getModelDisplayLabel(displayedModel, getAvailabilityLabel(displayedAvailability.status, t));
-  const settingsModelLabel = currentModelMode === 'pool' ? t('modelSelector.modes.pool') : currentModelMode ? modelLabel : displayedModel?.modelName || modelLabel;
-  const settingsModelRowLabel = currentModelMode
+  const settingsModelLabel = smartView ? t('modelSelector.modes.smart') : currentModelMode === 'pool' ? t('modelSelector.modes.pool') : currentModelMode ? modelLabel : displayedModel?.modelName || modelLabel;
+  const settingsModelRowLabel = smartView || currentModelMode
     ? t('modelSelector.home.mode')
     : isNativeModelSelection && !currentModelMode && (currentModelId === 'primary' || currentModelId === 'fast')
       ? t(currentModelId === 'primary' ? 'modelSelector.primaryModel' : 'modelSelector.fastModel')
@@ -2163,10 +2319,61 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     if (disabled || loading || externalSelection?.disabled) return;
     openPanel('models', true);
   };
+  /**
+   * Open the menu the way the trigger does. Trigger activation and composer
+   * requests (`/model`) share this so both land on the same view and focus.
+   */
+  const openMenu = useCallback((): boolean => {
+    if (disabled || loading || reasoningLoading || externalSelection?.disabled || !showModelTrigger) {
+      return false;
+    }
+    if (dropdownOpen) return true;
+    resetDropdownNavigation();
+    // A command request is a keyboard interaction: focus the current choice
+    // instead of leaving focus in the composer.
+    setKeyboardNavigationOpen(true);
+    if (isAcpSelection && !modelInformationLoading) void loadAcpOptions('connect');
+    if (!hasSettingsPanel) {
+      openPanel('models', true);
+    }
+    setDropdownOpen(true);
+    return true;
+  }, [
+    disabled,
+    dropdownOpen,
+    externalSelection?.disabled,
+    hasSettingsPanel,
+    isAcpSelection,
+    loadAcpOptions,
+    loading,
+    modelInformationLoading,
+    openPanel,
+    reasoningLoading,
+    resetDropdownNavigation,
+    showModelTrigger,
+  ]);
+  useEffect(() => {
+    if (openRequest <= 0 || openRequest === handledOpenRequestRef.current) return;
+    handledOpenRequestRef.current = openRequest;
+    // Only a request that actually opened the menu owns the close handoff.
+    requestOwnsMenuRef.current = openMenu();
+  }, [openMenu, openRequest]);
+  useEffect(() => {
+    const wasOpen = menuWasOpenRef.current;
+    menuWasOpenRef.current = dropdownOpen;
+    if (!wasOpen || dropdownOpen || !requestOwnsMenuRef.current) return;
+    requestOwnsMenuRef.current = false;
+    onRequestMenuClosedRef.current?.();
+  }, [dropdownOpen]);
   const isSelectionPanel = activePanel === 'models' || activePanel === 'providers' || activePanel === 'pool' || activePanel === 'pools';
   const isModelPicker = activePanel === 'models' && !activeProviderGroup;
+  const showEmptyModeCard = !showModelLoadingState && !activeProviderGroup && (
+    showModelConfiguration || (activePanel === 'pools' && poolsEmpty)
+    || (!isSelectionPanel && activePanel !== 'modes' && smartView
+      && (!routing.status?.ready || currentModelMode !== 'smart'))
+  );
   const selectedProviderFilter = providerGroups.find(group => group.key === modelProviderFilter);
-  const pickerDisabled = disabled || loading || reasoningLoading || modeSelectionPending || Boolean(externalSelection?.disabled);
+  const pickerDisabled = disabled || loading || reasoningLoading || modeSelectionPending || routing.pending || Boolean(externalSelection?.disabled);
   const contextCapacity = displayedModel?.contextWindow || (isAcpSelection ? acpOptions?.contextUsage?.size : undefined) || maxTokens;
   const contextCapacityLabel = contextCapacity > 0
     ? formatCompactTokenCount(contextCapacity) : t('modelSelector.home.unknownContext');
@@ -2255,7 +2462,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     ? allModels.find(model => model.id === poolBinding?.modelId) : undefined;
   const poolProblem = !poolSupported ? t('modelSelector.pools.surfaceUnsupported')
     : poolError ? t('modelSelector.pools.loadError')
-      : !poolsLoading && !selectedPool ? t('modelSelector.pools.missing')
+      : !poolsLoading && !selectedPool ? t('modelSelector.pools.pendingSelection')
         : selectedPool && (!canSelectPool(selectedPool) || poolUnavailable) ? t('modelSelector.pools.unavailable') : undefined;
   const boundModelLabel = boundModel
     ? allModels.filter(model => model.model_name === boundModel.model_name).length > 1
@@ -2308,7 +2515,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
     },
     t,
   });
-  const tooltipContent = poolId ? (
+  const tooltipContent = showModelConfiguration ? t('modelSelector.configure') : poolId ? (
     <ModelSelectorTooltipContent details={tooltipDetails} pool={{
       label: t('modelSelector.pools.title'),
       name: poolLabel,
@@ -2352,7 +2559,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
             if (nextOpen) {
               resetDropdownNavigation();
               setKeyboardNavigationOpen(event.detail === 0);
-              if (isAcpSelection && !modelInformationLoading) void loadAcpOptions();
+              if (isAcpSelection && !modelInformationLoading) void loadAcpOptions('connect');
               if (!hasSettingsPanel) {
                 openPanel('models', true);
               }
@@ -2442,8 +2649,9 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
             data-placement={resolvedDropdownPlacement}
             data-open={dropdownOpen ? 'true' : 'false'}
             data-menu-level={activeProviderGroup ? 'provider' : isSelectionPanel ? activePanel : 'settings'}
-            data-model-mode={currentModelMode ?? 'manual'}
+            data-model-mode={settingsModelMode ?? 'manual'}
             data-model-picker={isModelPicker || undefined}
+            data-mode-empty={showEmptyModeCard || undefined}
             aria-busy={modelInformationLoading || undefined}
             aria-hidden={!dropdownOpen}
             {...(!dropdownOpen ? { inert: '' } : {})}
@@ -2465,6 +2673,24 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
               >
                 <LoadingState size="sm">{t('modelSelector.status.loading')}</LoadingState>
               </div>
+            ) : showModelConfiguration || (activePanel === 'pools' && poolsEmpty) ? (
+              <MenuList
+                className="openbitfun-model-selector__mode-empty"
+                data-testid="chat-model-selector-options"
+                data-panel-kind={showModelConfiguration ? 'models' : 'pools'}
+              >
+                <Button
+                  variant="quiet"
+                  size="sm"
+                  role="menuitem"
+                  tabIndex={-1}
+                  data-openbitfun-menu-item=""
+                  data-testid="chat-model-selector-open-settings"
+                  onClick={handleOpenModelSettings}
+                >
+                  {showModelConfiguration ? t('modelSelector.configure') : poolSelectionLabel}
+                </Button>
+              </MenuList>
             ) : activePanel === 'pool' ? (
               <div className="openbitfun-model-selector__picker" data-testid="chat-model-selector-pool-connections" data-panel-kind="pool">
                 <ScrollArea className="openbitfun-model-selector__pool-connections" role="region" aria-label={t(currentModelMode === 'smart' ? 'modelSelector.home.modelList' : 'modelSelector.home.poolConnections')}>
@@ -2520,7 +2746,6 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                         </MenuItem>
                       ) : searchedModels.map(model => {
                         const isSelected = !currentModelMode && (isNativeModelSelection ? concreteModelId : currentModelId) === model.id;
-                        const providerMatched = modelSearchTerms.some(term => model.providerName.toLowerCase().includes(term));
                         return (
                           <Tooltip key={model.id} content={buildModelMetaText(model)} placement="right">
                             <MenuItem
@@ -2538,7 +2763,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                               disabled={disabled || loading || reasoningLoading || externalSelection?.disabled}
                               onClick={() => handleSelectModelFromMenu(model.id)}
                             >
-                              {model.modelName}{providerMatched && <span className="openbitfun-model-selector__option-provider"> {model.providerName}</span>}
+                              {model.modelName}<span className="openbitfun-model-selector__option-provider"> {model.providerName}</span>
                             </MenuItem>
                           </Tooltip>
                         );
@@ -2566,7 +2791,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                             {(['primary', 'fast'] as const).map(modelId => {
                               const model = resolveModelReference(allModels, modelId, defaultModels);
                               const label = t(modelId === 'primary' ? 'modelSelector.primaryModel' : 'modelSelector.fastModel');
-                              const isSelected = currentModelId === modelId && !currentModelMode;
+                              const isSelected = selectedQuickAction === modelId;
                               const tooltip = model
                                 ? [label, model.model_name, formatContextWindow(model.context_window)].filter(Boolean).join(' · ')
                                 : `${label} · ${t('modelSelector.modelNotConfigured')}`;
@@ -2590,16 +2815,16 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                               const label = t(mode === 'smart' ? 'modelSelector.modes.smart' : 'modelSelector.modes.pool');
                               const tooltip = `${label} · ${mode === 'pool'
                                 ? poolModeDescription
-                                : t(primaryModelAvailable ? 'modelSelector.modes.comingSoon' : 'modelSelector.modes.primaryRequired')}`;
+                                : smartModeDescription}`;
                               return (
                                 <Tooltip key={mode} content={tooltip}>
                                   <ModelSelectorQuickAction
                                     data-testid={`chat-model-selector-${mode}-action`}
                                     data-model-mode={mode}
-                                    label={label}
-                                    selected={currentModelMode === mode}
+                                    label={mode === 'smart' && !routing.available ? `${label} · ${t('modelSelector.routing.notOpen')}` : label}
+                                    selected={selectedQuickAction === mode}
                                     icon={<Icon name={mode === 'smart' ? 'galaxy' : 'battery-full'} size="sm" aria-hidden />}
-                                    disabled={(mode === 'pool' ? !poolSupported : !primaryModelAvailable) || pickerDisabled}
+                                    disabled={(mode === 'pool' && !poolSupported) || (mode === 'smart' && !routing.available) || pickerDisabled}
                                     onClick={() => { void handleSelectMode(mode); }}
                                   />
                                 </Tooltip>
@@ -2721,24 +2946,6 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                   {acpFastModeItem}
                 </div>
               </div>
-            ) : activePanel === 'pools' && poolsEmpty ? (
-              <MenuList
-                className="openbitfun-model-selector__pool-empty"
-                data-testid="chat-model-selector-options"
-                data-panel-kind="pools"
-              >
-                <Button
-                  variant="quiet"
-                  size="sm"
-                  role="menuitem"
-                  tabIndex={-1}
-                  data-openbitfun-menu-item=""
-                  data-testid="chat-model-selector-open-settings"
-                  onClick={handleOpenModelSettings}
-                >
-                  {poolSelectionLabel}
-                </Button>
-              </MenuList>
             ) : isSelectionPanel ? (
               <div data-testid="chat-model-selector-options" data-panel-kind={activePanel}>
                 <ModelSelectorMenuLevel
@@ -2819,7 +3026,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                               metadata={isSelected ? <Icon name="check-line" size="sm" aria-hidden className="openbitfun-model-selector__option-selected-check" /> : null}
                               onClick={() => handleSelectModelFromMenu(model.id)}
                             >
-                              {model.modelName}
+                              {model.modelName}<span className="openbitfun-model-selector__option-provider"> {model.providerName}</span>
                             </MenuItem>
                           </Tooltip>
                         );
@@ -2873,9 +3080,9 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
               >
                 <MenuList
                   className="openbitfun-model-selector__settings-card"
-                  data-model-mode={currentModelMode ?? undefined}
+                  data-model-mode={settingsModelMode ?? undefined}
                   data-has-model={showModelChoices}
-                  data-has-reasoning={hasReasoningSettings}
+                  data-has-reasoning={showPanelReasoningSettings}
                   data-selecting-mode={activePanel === 'modes' ? 'true' : undefined}
                 >
                   {activePanel === 'modes' && (
@@ -2903,12 +3110,13 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                           { value: 'pool', label: t('modelSelector.modes.pool') },
                         ] as const).map(mode => ({
                           value: mode.value,
-                          disabled: mode.value === 'pool' ? !poolSupported : mode.value === 'smart' && !primaryModelAvailable,
+                          disabled: (mode.value === 'pool' && !poolSupported) || (mode.value === 'smart' && !routing.available),
                           label: (
                             <Tooltip content={mode.value === 'manual' ? manualModelLabel
                               : mode.value === 'pool' ? poolModeDescription
-                              : t(primaryModelAvailable ? 'modelSelector.modes.comingSoon' : 'modelSelector.modes.primaryRequired')}>
-                              <OverflowText>{mode.label}</OverflowText>
+                              : smartModeDescription}>
+                              <OverflowText>{mode.value === 'smart' && !routing.available
+                                ? `${mode.label} · ${t('modelSelector.routing.notOpen')}` : mode.label}</OverflowText>
                             </Tooltip>
                           ),
                         }))}
@@ -2921,7 +3129,18 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                     aria-hidden={activePanel === 'modes' || undefined}
                     {...(activePanel === 'modes' ? { inert: '' } : {})}
                   >
-                    {currentModelMode ? (
+                    {smartView ? <NativeModelSelectionPanel
+                      key={routingIdentity} models={allModels}
+                      primary={resolveModelReference(allModels, 'primary', defaultModels) ?? undefined}
+                      economy={allModels.find(model => model.id === defaultModels.economy && isSelectableTextChatModel(model))}
+                      routing={{ mode: currentModelMode === 'smart' ? 'smart' : 'manual', available: routing.available, supported: Boolean(routing.status), ready: routing.status?.ready ?? false,
+                        issue: routing.status?.issue }}
+                      disabled={pickerDisabled || configLoadState !== 'ready'}
+                      onModeChange={mode => handleRoutingMode(mode, true)}
+                      onRoutingSettings={() => { if (routing.available) setRouterSettingsScope(routingIdentity); }}
+                      onConfigureModel={handleConfigureRoleModel}
+                      onSettings={handleOpenModelSettings}
+                    /> : currentModelMode ? (
                       <>
                         {currentModelMode === 'pool' && (
                           <dl className="openbitfun-model-selector__settings-row openbitfun-model-selector__settings-info-row" data-testid="chat-model-selector-settings-current-model">
@@ -3008,7 +3227,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                         </MenuItem>
                       </Tooltip>
                     )}
-                    {hasReasoningSettings && (
+                    {showPanelReasoningSettings && (
                       <ReasoningIntensityControl
                         key={`${sessionId ?? ''}:${currentModelId}`}
                         presets={catalogReasoningPresets}
@@ -3023,7 +3242,6 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                   </MenuList>
                   {showModelChoices && (
                     <>
-                      <MenuSeparator />
                       <MenuList
                         className="openbitfun-model-selector__settings-model-section"
                         data-openbitfun-component="model-selector"
@@ -3061,6 +3279,9 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
           { open: dropdownOpen, ownerRef: dropdownRef },
         )}
       </RetainedMountBoundary>
+      {routing.available && routerSettingsScope === routingIdentity && <ModelRouterSettings models={allModels} initialStatus={routing.status ?? undefined}
+        onClose={() => setRouterSettingsScope(null)} onSaved={() => { void loadConfigData(); void routing.refresh(); }}
+        onManageModels={() => { setRouterSettingsScope(null); handleOpenModelSettings(); }} />}
     </div>
   );
 };

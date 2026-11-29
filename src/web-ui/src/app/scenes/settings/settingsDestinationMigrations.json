@@ -1,5 +1,11 @@
 {
   "pages": {
+    "external-sources": {
+      "pageId": "tools.external-import"
+    },
+    "tools.integrations": {
+      "pageId": "tools.external-import"
+    },
     "basics": {
       "pageId": "application.general"
     },
@@ -168,6 +174,10 @@
         "auto-show-selection-toolbar": {
           "pageId": "application.input",
           "sectionId": "text-selection"
+        },
+        "btw-close-confirmation": {
+          "pageId": "ai.session-memory",
+          "sectionId": "btw"
         }
       }
     },
@@ -213,6 +223,20 @@
         "browser-setup": {
           "pageId": "tools.desktop-control"
         }
+      }
+    }
+  },
+  "sections": {
+    "application.input": {
+      "btw-close-confirmation": {
+        "pageId": "ai.session-memory",
+        "sectionId": "btw"
+      }
+    },
+    "application.voice": {
+      "btw-close-confirmation": {
+        "pageId": "ai.session-memory",
+        "sectionId": "btw"
       }
     }
   }

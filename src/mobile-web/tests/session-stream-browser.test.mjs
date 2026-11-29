@@ -13,6 +13,10 @@ test('session content is read on demand from the online host, hints wake the rea
  try {
   const context=await browser.createIncognitoBrowserContext();
   const relay=new RelayFixture();
+  // This case models an upgraded host; the other fixture paths still omit the
+  // acknowledgement and exercise the legacy lease-expiry behavior.
+  const readStream=relay.readStream.bind(relay);
+  relay.readStream=request=>({...readStream(request),subscription_id:request.subscription_id});
   // More than one host page (200 events) so history must be walked backwards.
   for(let seq=1;seq<=205;seq++)relay.appendStreamEvent('browser-session','session-record',record(seq));
   const page=await relay.page(context,source.origin);
@@ -37,9 +41,13 @@ test('session content is read on demand from the online host, hints wake the rea
   });
   let state=await page.evaluate(()=>window.streamState);
   assert.equal(state.events.length,200);assert.equal(state.events[0],'turn/6');assert.equal(state.events.at(-1),'turn/205');
-  assert.equal(state.caughtUp,1);assert.deepEqual(state.history.at(-1),{hasMore:true,oldestSeq:6,cursor:205,truncated:false});
+  assert.ok(state.caughtUp>=1);assert.deepEqual(state.history.at(-1),{hasMore:true,oldestSeq:6,cursor:205,truncated:false});
   const opening=relay.streamReads.filter(read=>read.stream_id==='browser-session');
-  assert.equal(opening.length,1);assert.equal(opening[0].subscribe,true);assert.equal(opening[0].after,undefined);
+  assert.ok(opening.length>=1&&opening.length<=2);assert.equal(opening[0].subscribe,true);assert.equal(opening[0].after,undefined);
+  // The socket may connect during the initial read. Its buffered invalidation
+  // must resume by cursor, never reread or duplicate the opening content.
+  for(const read of opening.slice(1)){assert.equal(read.after,205);assert.equal(read.epoch,relay.stream('browser-session').epoch);}
+  assert.ok(opening[0].subscription_id);
 
   // Older history is one explicit backwards page from the host.
   await page.evaluate(()=>window.stream.loadOlder());
@@ -110,4 +118,37 @@ test('an older host without host streams is reported as unsupported instead of r
   assert.ok(relay.streamReads.filter(read=>read.stream_id==='@host/catalog').length<=2,'unsupported hosts are not retried in a loop');
   assert.deepEqual(relay.errors,[]);
  }finally{await browser.close();await source.close();}
+});
+
+test('the browser decodes the native Zstd frame after AES-GCM and sends legacy JSON to old peers', { timeout: 60_000 }, async () => {
+  const { readFile } = await import('node:fs/promises');
+  const fixture = JSON.parse(await readFile(new URL('../../shared/relay-protocol-contract-fixtures/relay-message-encoding.json', import.meta.url)));
+  const source = await startSourceServer();
+  const browser = await launchBrowser();
+  try {
+    const page = await browser.newPage();
+    await page.goto(source.origin);
+    const facts = await page.evaluate(async ({ wire, expected }) => {
+      const { encrypt, decrypt, decryptBytes, fromB64, toB64 } = await import('/src/services/E2EEncryption.ts');
+      const { decodeRelayMessage } = await import('/src/services/relayMessageEncoding.ts');
+      const key = new Uint8Array(32).fill(41);
+      const frame = Uint8Array.from(wire.hex.match(/../g), byte => parseInt(byte, 16));
+      const reference = new TextDecoder().decode(await decodeRelayMessage(frame));
+      const encoded = await encrypt(key, expected.text, true);
+      const opened = decryptBytes(key, fromB64(encoded.data), fromB64(encoded.nonce));
+      const decoded = await decrypt(key, encoded.data, encoded.nonce);
+      const legacy = await encrypt(key, expected.text, false);
+      const plain = decryptBytes(key, fromB64(legacy.data), fromB64(legacy.nonce));
+      const corrupted = fromB64(encoded.data);
+      corrupted[0] ^= 1;
+      let rejected = false;
+      try { await decrypt(key, toB64(corrupted), encoded.nonce); } catch { rejected = true; }
+      return { same: decoded === expected.text && reference === expected.text, compressed: opened[0] === 255,
+        legacy: new TextDecoder().decode(plain) === expected.text, rejected };
+    }, fixture.cases[0]);
+    assert.deepEqual(facts, { same: true, compressed: true, legacy: true, rejected: true });
+  } finally {
+    await browser.close();
+    await source.close();
+  }
 });

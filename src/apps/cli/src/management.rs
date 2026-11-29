@@ -570,6 +570,9 @@ pub(crate) async fn print_usage_report(session_id: Option<&str>) -> Result<()> {
             workspace_path: Some(workspace_path.to_string_lossy().to_string()),
             remote_connection_id: None,
             remote_ssh_host: None,
+            include_system_prompt_preview: false,
+            context_preview_category: None,
+            context_estimate: None,
             include_hidden_subagents: true,
         })
         .await

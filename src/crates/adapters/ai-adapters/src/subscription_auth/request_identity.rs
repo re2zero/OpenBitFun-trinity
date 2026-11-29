@@ -224,6 +224,7 @@ mod tests {
                 format: "responses".into(),
                 context_window: 128_000,
                 max_tokens: None,
+                max_images_per_request: None,
                 temperature: None,
                 top_p: None,
                 inline_think_in_text: false,
@@ -235,6 +236,7 @@ mod tests {
                 skip_ssl_verify: false,
                 custom_request_body: None,
                 custom_request_body_mode: None,
+                responses: None,
             },
             None,
             StreamOptions {

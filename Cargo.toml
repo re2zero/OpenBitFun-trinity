@@ -13,7 +13,6 @@ members = [
     "src/apps/server",
     "src/apps/relay-server",
     "src/apps/miniapp-market-server",
-    "src/apps/skin-market-server",
     "src/crates/interfaces/acp",
     "src/crates/interfaces/app-server",
     "src/crates/interfaces/app-server-client",
@@ -37,11 +36,11 @@ members = [
     "src/crates/adapters/webdriver",
     "src/crates/adapters/transport",
     "src/crates/services/services-core",
+    "src/crates/services/computer-use",
     "src/crates/services/services-integrations",
     "src/crates/services/legacy-migration",
     "src/crates/services/legacy-migration-adapters",
     "src/crates/services/miniapp-market-service",
-    "src/crates/services/skin-market-service",
     "src/crates/services/relay-service",
     "src/crates/services/page-function-runtime",
     "src/crates/services/terminal",
@@ -55,6 +54,7 @@ members = [
     "src/crates/execution/runtime-services",
     "src/crates/execution/tool-provider-groups",
     "src/crates/execution/tool-execution",
+    "src/crates/execution/office-documents",
     "src/crates/contracts/core-types",
     "src/crates/contracts/config-contracts",
     "src/crates/contracts/events",
@@ -72,7 +72,7 @@ resolver = "2"
 
 # Shared package metadata — single source of truth for version
 [workspace.package]
-version = "1.0.7" # x-release-please-version
+version = "1.0.12" # x-release-please-version
 authors = ["OpenBitFun Team"]
 edition = "2021"
 
@@ -95,6 +95,8 @@ undocumented_unsafe_blocks = "warn"
 
 # Shared dependency versions to keep all crates aligned
 [workspace.dependencies]
+pkg-config = "0.3"
+x11rb = { version = "0.13", default-features = false }
 # Async runtime
 tokio = { version = "1.52", default-features = false }
 tokio-stream = { version = "0.1.18", default-features = false }
@@ -138,6 +140,7 @@ brotli-decompressor = "=5.0.0"
 alloc-no-stdlib = "=2.0.4"
 alloc-stdlib = "=0.2.2"
 regex = "1"
+tokenizers = { version = "0.22.2", default-features = false }
 base64 = "0.22"
 # Keep macOS Tauri's dispatch2/bitflags expansion on the known-good bitflags release.
 bitflags = "=2.11.1"
@@ -169,6 +172,7 @@ mime_guess = "2.0"
 notify = "8.2"
 dirs = "6.0"
 keyring-core = "1.0.0"
+apple-native-keyring-store = { version = "1.0.1", features = ["keychain"] }
 windows-native-keyring-store = "1.1.0"
 zbus-secret-service-keyring-store = { version = "1.0.0", features = ["crypto-rust"] }
 dark-light = "1.1"
@@ -197,6 +201,7 @@ crossterm = "0.28"
 ratatui = "0.29"
 unicode-width = "0.2"
 pulldown-cmark = { version = "0.11", default-features = false }
+math-core = { version = "0.6", default-features = false }
 syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-onig"] }
 once_cell = "1"
 libc = "0.2"
@@ -224,6 +229,7 @@ rusqlite = { version = "0.32", default-features = false }
 
 # Tauri (desktop only)
 tauri = { version = "2.11" }
+wry = { version = "0.56.0", default-features = false }
 tauri-plugin-opener = "2.5"
 tauri-plugin-dialog = "2.7"
 
@@ -252,13 +258,10 @@ keepawake = "0.6.0"
 
 # Desktop support
 screenshots = "0.8"
-enigo = "0.2"
+enigo = { version = "0.2", default-features = false }
 resvg = { version = "0.47", default-features = false }
 atspi = "0.29"
-gstreamer = { version = "0.24", default-features = false }
-gstreamer-app = { version = "0.24", default-features = false }
 cc = { version = "1", default-features = false }
-leptess = "0.14"
 core-foundation = "0.9"
 core-graphics = { version = "0.23", features = ["elcapitan", "highsierra"] }
 foreign-types = "0.5"
@@ -273,6 +276,7 @@ tempfile = "3"
 webview2-com = "0.38"
 windows = "0.61"
 windows-core = "0.61"
+windows-version = "0.1"
 glib = "0.18"
 gtk = "0.18"
 webkit2gtk = "2.0"
@@ -303,7 +307,7 @@ hostname = "0.4"
 qrcode = { version = "0.14", default-features = false }
 
 # WebSocket client
-tokio-tungstenite = "0.29"
+tokio-tungstenite = { version = "0.29", default-features = false }
 sioc = { version = "0.5.0", default-features = false }
 
 # Local speech recognition
@@ -326,7 +330,6 @@ russh = "0.45"
 russh-sftp = "2.1"
 russh-keys = "0.45"
 shellexpand = "3"
-ssh_config = "0.1"
 rustls = { version = "0.23", default-features = false }
 
 # GPUI desktop shell (experimental native frontend in src/apps/gpui).
@@ -347,6 +350,8 @@ gpui-kit = "=0.9.0"
 ely-core = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components.git", branch = "main" }
 
 [patch.crates-io]
+# Restore compatibility with Rust's never-type fallback in the Linux D-Bus calls.
+screenshots = { path = "third_party/screenshots" }
 # Keep Socket.IO on the product-owned ring provider; see the patch note.
 eioc = { path = "third_party/eioc" }
 # Restore macOS traffic-light geometry after the queued native style reset.
@@ -377,11 +382,9 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
-# NOTE: do not set `panic = "abort"` here. Several production paths rely on
-# `catch_unwind` to contain third-party panics instead of taking down the app:
-# `browser_api::browser_get_url` (known wry bug where WKWebView URL is nil) and
-# the relay client's TLS connector construction. Aborting would turn those
-# recoverable failures into process crashes.
+# Keep unwinding enabled for scoped `catch_unwind` recovery, such as the relay
+# client's TLS connector construction. Aborting would turn those recoverable
+# failures into process crashes.
 
 [profile.release-fast]
 inherits = "release"

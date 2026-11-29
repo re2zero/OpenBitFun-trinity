@@ -1,25 +1,21 @@
 //! Tauri commands for Remote Connect.
 
 use crate::embedded_relay_host::DesktopEmbeddedRelayHost;
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use openbitfun_core::agentic::tools::account_login_capability::set_account_login_available;
 use openbitfun_core::agentic::tools::page_deploy_host::set_page_deploy_handler;
+use openbitfun_core::agentic::tools::page_manage_host::set_page_manage_handler;
 use openbitfun_core::agentic::tools::page_publish_host::set_page_publish_handler;
-use openbitfun_core::service::dispatch::{
-    DispatchAccountDaemonIdentity, DispatchAccountDaemonProvisionRequest,
-    DISPATCH_ACCOUNT_DAEMON_PROVISIONING_SCHEMA_VERSION,
-};
 use openbitfun_core::service::remote_connect::session_store::{
     clear_credential_hint, load_credential_hint, save_credential_hint, AccountHint,
 };
 use openbitfun_core::service::remote_connect::{
     bot::{self, weixin, BotConfig},
-    lan, session_store, AccountClient, AccountSession, ConnectionMethod, ConnectionResult,
+    device, lan, session_store, AccountClient, AccountSession, ConnectionMethod, ConnectionResult,
     DeviceIdentity, RemoteConnectConfig, RemoteConnectService,
 };
 use openbitfun_events::AI_MODEL_CATALOG_UPDATED_EVENT;
 use openbitfun_services_integrations::remote_connect::account::{
-    error_indicates_expired_token, validate_relay_base_url, DEVICE_KIND_DESKTOP,
+    error_indicates_expired_token, validate_relay_base_url, RoutingIntent, DEVICE_KIND_DESKTOP,
 };
 use openbitfun_services_integrations::remote_connect::{
     deploy_page_version_on_relay, join_relay_url, list_pages_from_relay,
@@ -27,13 +23,15 @@ use openbitfun_services_integrations::remote_connect::{
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::RwLock;
 
+#[cfg(test)]
+mod page_tool_tests;
 mod relay_routes;
 #[cfg(test)]
 mod relay_routes_tests;
@@ -265,21 +263,27 @@ fn tag_peer_event_source(payload: serde_json::Value, source_device_id: &str) -> 
     }
 }
 
-fn emit_device_presence(devices: &[OnlineDeviceInfo]) {
-    let payload = serde_json::json!({ "devices": devices });
+fn emit_device_presence(devices: &[OnlineDeviceInfo], controller_only: bool) {
+    let payload = serde_json::json!({ "devices": devices, "controllerOnly": controller_only });
     emit_account_event("account://device-presence", payload);
 }
 
+/// Drop the route's controller delivery targets. Pending permission requests
+/// are kept: a relay blip or routing restart is presence loss, and a
+/// re-attaching controller restores them from the interaction mailbox.
 async fn disconnect_route_controllers(route: RelayRoute, reason: &'static str) {
-    let request_ids = crate::api::peer_host_invoke::disconnect_route_controllers(route);
-    if let Err(error) =
-        crate::api::peer_host_invoke::fail_closed_permission_requests(request_ids, reason).await
-    {
-        log::warn!("Peer permission requests were not fully cancelled: {error}");
-    }
+    clear_route_delivery_targets(route, reason);
     if route == RelayRoute::Official {
-        emit_device_presence(&[]);
+        emit_device_presence(&[], false);
     }
+}
+
+/// Clear delivery targets without publishing an empty roster. A routing
+/// reconnect reports the new connection's presence moments later; an empty
+/// roster in between would drop and re-add every sidebar device section.
+fn clear_route_delivery_targets(route: RelayRoute, reason: &'static str) {
+    crate::api::peer_host_invoke::disconnect_route_controllers(route);
+    log::debug!("Peer controller delivery targets cleared: route={route:?}, reason={reason}");
 }
 
 /// Retire the active routing owner before touching the shared service. The
@@ -290,6 +294,9 @@ async fn stop_and_clear_device_routing(reason: &'static str) {
 }
 
 async fn stop_route_device_routing(route: RelayRoute, reason: &'static str) {
+    if route == RelayRoute::Official {
+        ROUTING_INTENT.cancel();
+    }
     route.cancel();
     let _lifecycle = route.lifecycle().write().await;
     clear_device_routing_state_on_route(route);
@@ -491,8 +498,9 @@ async fn fanout_peer_device_event_current(item: PeerEventFanoutItem) {
         }
     };
     for target in targets {
-        let (encrypted_data, nonce) = match session
-            .encrypt_for_peer(&relay_url, &target, &envelope)
+        let before_send = session.peer_message_guard();
+        let (encrypted_data, nonce, uses_zstd) = match session
+            .encrypt_for_peer_with_encoding(&relay_url, &target, &envelope)
             .await
         {
             Ok(value) => value,
@@ -508,6 +516,7 @@ async fn fanout_peer_device_event_current(item: PeerEventFanoutItem) {
             &correlation_id,
             &encrypted_data,
             &nonce,
+            || before_send(uses_zstd),
         )
         .await
         {
@@ -593,6 +602,7 @@ async fn send_device_message_with_routing_lease(
     correlation_id: &str,
     encrypted_data: &str,
     nonce: &str,
+    before_send: impl Fn() -> anyhow::Result<()>,
 ) -> Result<(), String> {
     if !device_routing_owner_is_current(owner).await {
         return Err("device routing changed".to_string());
@@ -605,12 +615,13 @@ async fn send_device_message_with_routing_lease(
         .as_ref()
         .ok_or_else(|| "remote connect service not initialized".to_string())?;
     let sent = service
-        .send_device_message_if_connection(
+        .send_device_message_if_connection_guarded(
             owner.service_connection_id,
             target_device_id,
             correlation_id,
             encrypted_data,
             nonce,
+            before_send,
         )
         .await
         .map_err(|error| error.to_string())?;
@@ -626,6 +637,7 @@ async fn send_rpc_envelope(
     session: &AccountSession,
     source_device_id: &str,
     correlation_id: &str,
+    accepts_zstd: bool,
     resp_value: serde_json::Value,
 ) -> bool {
     if !device_routing_owner_is_current(owner).await {
@@ -646,7 +658,7 @@ async fn send_rpc_envelope(
         return false;
     };
     match session
-        .encrypt_for_peer(&relay_url, source_device_id, &resp_json)
+        .encrypt_reply(&relay_url, source_device_id, &resp_json, accepts_zstd)
         .await
     {
         Ok((enc_resp, resp_nonce)) => {
@@ -656,6 +668,7 @@ async fn send_rpc_envelope(
                 correlation_id,
                 &enc_resp,
                 &resp_nonce,
+                || Ok(()),
             )
             .await
             {
@@ -678,6 +691,7 @@ async fn send_rpc_error(
     session: &AccountSession,
     source_device_id: &str,
     correlation_id: &str,
+    accepts_zstd: bool,
     message: impl Into<String>,
 ) {
     send_rpc_envelope(
@@ -685,6 +699,7 @@ async fn send_rpc_error(
         session,
         source_device_id,
         correlation_id,
+        accepts_zstd,
         serde_json::json!({
             "resp": "error",
             "message": message.into(),
@@ -692,6 +707,10 @@ async fn send_rpc_error(
     )
     .await;
 }
+
+static ROUTING_INTENT: RoutingIntent = RoutingIntent::new();
+static RENEWAL_WAKE: std::sync::LazyLock<Arc<tokio::sync::Notify>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Notify::new()));
 
 /// Global flag set when the relay returns HTTP 401 (token expired). The
 /// frontend checks this via `account_token_expired` and prompts re-login.
@@ -720,6 +739,12 @@ async fn invalidate_local_account_session_if_current(
         log::info!("Ignored auth failure from a stale account generation");
         return false;
     }
+    if let Ok((session, relay)) = read_account_context_for_generation(expected_generation).await {
+        if session_store::has_saved_replacement(&session, &relay) {
+            RENEWAL_WAKE.notify_one();
+            return false;
+        }
+    }
     let Some(_transition_guard) = begin_account_transition_if_current(expected_generation).await
     else {
         log::info!("Ignored auth failure from a stale account generation");
@@ -741,7 +766,9 @@ async fn invalidate_local_account_session_if_current(
         service.clear_bot_delegated_identities().await;
     }
     *get_account_context().write().await = None;
-    session_store::clear_session();
+    if let Err(error) = session_store::clear_rejected_session(expected_token) {
+        log::warn!("Failed to clear rejected session: {error}");
+    }
     emit_account_event(
         "account://login-state",
         serde_json::json!({ "logged_in": false, "reason": "session_expired" }),
@@ -752,6 +779,25 @@ async fn invalidate_local_account_session_if_current(
 
 fn sync_account_login_capability(logged_in: bool) {
     set_account_login_available(logged_in);
+}
+
+fn register_page_manage_host() {
+    set_page_manage_handler(Arc::new(|request| {
+        Box::pin(async move {
+            if TOKEN_EXPIRED.load(Ordering::Relaxed) {
+                return Err("Pages account session expired; sign in again".into());
+            }
+            let generation = account_context_generation();
+            let (session, relay_url) = read_account_context_for_generation(generation).await?;
+            openbitfun_core::product_runtime::account_pages::manage_with_account_context(
+                &relay_url,
+                &session.token,
+                request,
+                || account_context_is_current(generation),
+            )
+            .await
+        })
+    }));
 }
 
 fn register_page_deploy_host() {
@@ -864,116 +910,6 @@ pub(crate) async fn read_account_context_for_generation(
         return Err("account context changed".to_string());
     }
     Ok(context)
-}
-
-/// Secret-bearing, Rust-only handoff for one SSH target bootstrap. It is never
-/// serialized through Tauri; only its redacted outcome reaches the Web UI.
-pub(crate) struct DispatchAccountDeviceProvisioning {
-    pub(crate) request: DispatchAccountDaemonProvisionRequest,
-    target_session: AccountSession,
-    relay_url: String,
-}
-
-impl DispatchAccountDeviceProvisioning {
-    pub(crate) fn device_id(&self) -> &str {
-        &self.request.device_id
-    }
-
-    pub(crate) fn user_id(&self) -> &str {
-        &self.request.user_id
-    }
-}
-
-/// Mint a distinct full device credential for an SSH host. Callers receive
-/// `None` and skip account/daemon setup when this Desktop is logged out.
-pub(crate) async fn provision_dispatch_account_device(
-    identity: &DispatchAccountDaemonIdentity,
-) -> Result<Option<DispatchAccountDeviceProvisioning>, String> {
-    let generation = account_context_generation();
-    let Ok(_account_guard) = lock_account_operation(generation).await else {
-        return Ok(None);
-    };
-    let (session, relay_url) = match read_account_context_for_generation(generation).await {
-        Ok(context) => context,
-        Err(error) if error == "not logged in" => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let request_id = uuid::Uuid::new_v4();
-    let target_secret =
-        openbitfun_services_integrations::remote_connect::device_crypto::provisioning_secret(
-            &session.master_key,
-            &identity.device_id,
-            &request_id.to_string(),
-        );
-    let issued = AccountClient::new()
-        .provision_device_token(
-            &relay_url,
-            &session,
-            &identity.device_id,
-            &identity.device_name,
-            "desktop",
-            request_id,
-            &target_secret,
-        )
-        .await
-        .map_err(|error| format!("provision remote account device: {error}"))?;
-    let target_session =
-        AccountSession::new(issued.token.clone(), issued.user_id.clone(), target_secret);
-    let provisioning = DispatchAccountDeviceProvisioning {
-        request: DispatchAccountDaemonProvisionRequest {
-            schema_version: DISPATCH_ACCOUNT_DAEMON_PROVISIONING_SCHEMA_VERSION,
-            token: issued.token,
-            user_id: issued.user_id,
-            master_key_base64: BASE64.encode(target_secret),
-            relay_url: relay_url.clone(),
-            device_id: issued.device_id,
-        },
-        target_session,
-        relay_url,
-    };
-    if !account_context_matches(generation, &session.token).await {
-        let _ = remove_dispatch_account_device(&provisioning).await;
-        return Err("account context changed while provisioning the SSH target".to_string());
-    }
-    Ok(Some(provisioning))
-}
-
-pub(crate) async fn wait_for_dispatch_account_device_online(
-    provisioning: &DispatchAccountDeviceProvisioning,
-) -> Result<(), String> {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        let devices = AccountClient::new()
-            .list_devices(&provisioning.relay_url, &provisioning.target_session)
-            .await
-            .map_err(|error| format!("verify remote daemon connection: {error}"))?;
-        if devices
-            .iter()
-            .any(|device| device.device_id == provisioning.request.device_id && device.online)
-        {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(
-                "remote OpenBitFun daemon did not connect to the relay within 30 seconds"
-                    .to_string(),
-            );
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-}
-
-pub(crate) async fn remove_dispatch_account_device(
-    provisioning: &DispatchAccountDeviceProvisioning,
-) -> Result<(), String> {
-    AccountClient::new()
-        .delete_device(
-            &provisioning.relay_url,
-            &provisioning.target_session,
-            &provisioning.request.device_id,
-        )
-        .await
-        .map_err(|error| format!("remove provisioned account device: {error}"))
 }
 
 async fn account_context_matches(generation: u64, token: &str) -> bool {
@@ -1329,6 +1265,96 @@ fn get_service_holder() -> &'static Arc<RwLock<Option<RemoteConnectService>>> {
     RelayRoute::Official.service()
 }
 
+fn bot_control() -> &'static openbitfun_core::service::remote_connect::control::RemoteBotControl {
+    static CONTROL: OnceLock<openbitfun_core::service::remote_connect::control::RemoteBotControl> =
+        OnceLock::new();
+    CONTROL.get_or_init(|| {
+        openbitfun_core::service::remote_connect::control::RemoteBotControl::new(
+            get_service_holder().clone(),
+        )
+    })
+}
+
+/// ProductControl adapter: all mutations execute on this host without requiring
+/// a visible window. Account login remains a separate user-owned flow.
+pub(crate) async fn execute_remote_control(
+    request: openbitfun_product_domains::remote_control::RemoteControlRequest,
+) -> Result<serde_json::Value, String> {
+    use openbitfun_product_domains::remote_control::{
+        RemoteControlMethod as Method, RemoteControlRequest as Request,
+    };
+    use serde_json::json;
+    ensure_service().await?;
+    if matches!(request, Request::Status) {
+        let mut status = bot_control()
+            .status()
+            .await
+            .map_err(|error| error.to_string())?;
+        status["host"] = json!({"kind":"desktop"});
+        status["connections"] = serde_json::to_value(remote_connect_status().await?)
+            .map_err(|error| error.to_string())?;
+        return Ok(status);
+    }
+    // Do not open an unanswerable host-only login dialog from a remote Agent.
+    read_account_context().await.map_err(|_| {
+        "account_required: Sign in to OpenBitFun on the executing Desktop host first".to_string()
+    })?;
+    match request {
+        Request::Start {
+            method: Method::MobileWeb,
+            ..
+        } => {
+            let result = remote_connect_start(StartRemoteConnectRequest {
+                method: "openbitfun_server".into(),
+                lan_ip: None,
+            })
+            .await?;
+            serde_json::to_value(result).map_err(|error| error.to_string())
+        }
+        Request::Start {
+            method: Method::Lan,
+            lan_ip,
+        } => {
+            let result = remote_connect_start(StartRemoteConnectRequest {
+                method: "lan".into(),
+                lan_ip,
+            })
+            .await?;
+            serde_json::to_value(result).map_err(|error| error.to_string())
+        }
+        Request::Stop {
+            method: Method::MobileWeb,
+        } => {
+            remote_connect_stop(Some(StopRemoteConnectRequest {
+                method: "openbitfun_server".into(),
+            }))
+            .await?;
+            Ok(json!({"stopped":true,"method":"mobile_web"}))
+        }
+        Request::Stop {
+            method: Method::Lan,
+        } => {
+            remote_connect_stop(Some(StopRemoteConnectRequest {
+                method: "lan".into(),
+            }))
+            .await?;
+            Ok(json!({"stopped":true,"method":"lan"}))
+        }
+        other => {
+            let generation = account_context_generation();
+            let _account_guard = lock_account_operation(generation).await?;
+            let (session, _) = read_account_context_for_generation(generation).await?;
+            if let Some(service) = get_service_holder().read().await.as_ref() {
+                service.set_bot_account(Some(session.user_id)).await;
+            }
+            bot_control()
+                .execute(other)
+                .await
+                .map_err(|error| error.to_string())
+        }
+    }
+}
+
 /// Called from Tauri setup to register the resolved resource directory path
 /// for the bundled mobile-web files.
 pub fn set_mobile_web_resource_path(path: PathBuf) {
@@ -1362,8 +1388,11 @@ async fn register_delegated_identity_providers() {
             {
                 Ok(delegated) if account_context_is_current(generation) => Some((
                     context.relay_url,
-                    delegated.token,
-                    delegated.device_secret.to_vec(),
+                    openbitfun_core::service::remote_connect::AccountSession::new(
+                        delegated.token,
+                        delegated.user_id,
+                        delegated.device_secret,
+                    ),
                 )),
                 Ok(_) => None,
                 Err(e) => {
@@ -1375,11 +1404,83 @@ async fn register_delegated_identity_providers() {
     });
 }
 
-pub fn init_on_startup() {
+fn register_page_tool_hosts() {
+    register_page_manage_host();
     register_page_deploy_host();
     register_page_publish_host();
+}
+
+async fn maintain_device_session() -> anyhow::Result<bool> {
+    let generation = account_context_generation();
+    let Ok((old, relay_url)) = read_account_context_for_generation(generation).await else {
+        return Ok(true);
+    };
+    let Some(saved) = session_store::renew_session_if_due(false).await? else {
+        return Ok(true);
+    };
+    let generation = if saved.replaces(&old, &relay_url) {
+        let Some(mut transition) = begin_account_transition_if_current(generation).await else {
+            return Ok(true);
+        };
+        *get_account_context().write().await = Some(AccountContextState {
+            session: AccountSession::new(saved.token, saved.user_id, saved.master_key),
+            relay_url,
+        });
+        transition.make_context_observable();
+        let next = account_context_generation();
+        ROUTING_INTENT.rotated(generation, next);
+        next
+    } else if saved.token == old.token
+        && device_routing_owner_for_account(generation, &old.token).is_none()
+    {
+        generation
+    } else {
+        return Ok(true);
+    };
+    if ROUTING_INTENT.requested(generation) {
+        reconnect_requested_devices(generation)
+            .await
+            .map_err(anyhow::Error::msg)?;
+    }
+    Ok(true)
+}
+
+fn monitor_remote_control_permission() {
+    let mut allowed = device::remote_control_allowed().unwrap_or(false);
+    tokio::spawn(async move {
+        loop {
+            allowed = device::wait_for_remote_control_change(allowed).await;
+            if allowed {
+                restore_saved_bots().await;
+            } else {
+                if let Err(error) = remote_connect_stop(None).await {
+                    log::warn!("Failed to stop remote control: {error}");
+                }
+                bot_control().suspend().await;
+            }
+            if read_account_context().await.is_ok() {
+                if let Err(error) = account_connect_devices_with_retry().await {
+                    log::warn!("Failed to update account connection after remote control setting changed: {error}");
+                }
+            }
+        }
+    });
+}
+
+pub fn init_on_startup() {
+    register_page_tool_hosts();
+    monitor_remote_control_permission();
     tokio::spawn(async {
         let startup_generation = account_context_generation();
+        let error = session_store::renew_session_if_due(false).await.err();
+        if let Some(error) = &error {
+            log::warn!("Startup device credential maintenance failed: {error}");
+        }
+        session_store::schedule_renewal_checks(
+            RENEWAL_WAKE.clone(),
+            error.is_some(),
+            maintain_device_session,
+        );
         // Restore persisted account session (if any) before anything else
         // so that device routing and bot delegation work on restart.
         match session_store::load_session_detailed() {
@@ -1523,8 +1624,6 @@ fn new_remote_connect_service(config: RemoteConnectConfig) -> anyhow::Result<Rem
 
 /// Restore any bot connections that were previously saved to disk.
 async fn restore_saved_bots() {
-    use openbitfun_core::service::remote_connect::bot;
-
     let generation = account_context_generation();
     let Ok(_account_guard) = lock_account_operation(generation).await else {
         return;
@@ -1532,31 +1631,8 @@ async fn restore_saved_bots() {
     let Ok((session, _)) = read_account_context_for_generation(generation).await else {
         return;
     };
-    let data = bot::load_bot_persistence();
-    if data.connections.is_empty() {
-        return;
-    }
-
-    let holder = get_service_holder();
-    let guard = holder.read().await;
-    let Some(service) = guard.as_ref() else {
-        return;
-    };
-
-    service.set_bot_account(Some(session.user_id.clone())).await;
-    for conn in &data.connections {
-        if !conn.chat_state.paired || conn.account_user_id != session.user_id {
-            continue;
-        }
-        log::info!(
-            "Restoring {} bot connection for chat_id={}",
-            conn.bot_type,
-            conn.chat_id
-        );
-        let result = service.restore_bot(conn).await;
-        if let Err(e) = result {
-            log::warn!("Failed to restore {} bot: {e}", conn.bot_type);
-        }
+    if let Err(error) = bot_control().restore(&session.user_id).await {
+        log::warn!("Failed to restore saved bot state: {error}");
     }
 }
 
@@ -1679,6 +1755,8 @@ pub struct RemoteConnectStatusResponse {
     pub clients: Vec<openbitfun_services_integrations::remote_connect::RemoteControlClient>,
     pub bot_connected: Option<String>,
     pub bot_verbose_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_control_allowed: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1976,6 +2054,46 @@ fn parse_connection_method(
     }
 }
 
+/// Whether the official route already serves the signed-in account on the
+/// endpoint of [`prepared_relay_url`]: its device routing is owned by the
+/// current account generation and token and its transport is up (connected,
+/// or reconnecting by itself).
+///
+/// Showing the invitation of such a route needs no sign-in and no connection.
+/// Presence is deliberately not consulted: it arrives after the connection
+/// and is empty while the transport reconnects, and neither is a reason to
+/// replace a route that controllers may be attached to.
+async fn official_route_is_serving(prepared_relay_url: &str) -> bool {
+    let generation = account_context_generation();
+    let Ok((session, relay_url)) = read_account_context_for_generation(generation).await else {
+        return false;
+    };
+    if relay_requires_account_login(Some(&relay_url), prepared_relay_url) {
+        return false;
+    }
+    let Some(owner) = device_routing_owner_for_account(generation, &session.token) else {
+        return false;
+    };
+    if !device_routing_owner_is_current(&owner).await {
+        return false;
+    }
+    match get_service_holder().read().await.as_ref() {
+        Some(service) => service.is_device_connected().await,
+        None => false,
+    }
+}
+
+/// Start a connection method and return its invitation.
+///
+/// For a Relay route that is already connected this only returns the
+/// invitation again: the route is not signed in again, not reconnected and
+/// not restarted, its routing owner and attached controllers stay as they
+/// are, and a failure to build the invitation leaves it running. The dialog
+/// relies on that and calls this whenever it needs the link.
+///
+/// A LAN route is one endpoint per interface. It is reused when the request
+/// names no interface or the one it uses (also when that one was chosen
+/// automatically at start); a request for another interface restarts it there.
 #[tauri::command]
 pub async fn remote_connect_start(
     request: StartRemoteConnectRequest,
@@ -1983,6 +2101,7 @@ pub async fn remote_connect_start(
     ensure_service().await?;
     let method = parse_connection_method(&request.method, request.lan_ip)?;
     let _start_stop = RELAY_START_STOP_LOCK.lock().await;
+    device::require_remote_control().map_err(|e| e.to_string())?;
     if matches!(
         method,
         ConnectionMethod::BotFeishu | ConnectionMethod::BotTelegram | ConnectionMethod::BotWeixin
@@ -1994,13 +2113,18 @@ pub async fn remote_connect_start(
         let generation = account_context_generation();
         let _account_guard = lock_account_operation(generation).await?;
         let (session, _) = read_account_context_for_generation(generation).await?;
-        let holder = get_service_holder().read().await;
-        let service = holder.as_ref().ok_or("service not initialized")?;
-        service.set_bot_account(Some(session.user_id)).await;
-        return service
-            .start(method)
+        if let Some(service) = get_service_holder().read().await.as_ref() {
+            service.set_bot_account(Some(session.user_id)).await;
+        }
+        let bot_type = match method {
+            ConnectionMethod::BotFeishu => "feishu",
+            ConnectionMethod::BotTelegram => "telegram",
+            _ => "weixin",
+        };
+        return bot_control()
+            .start_connection(bot_type)
             .await
-            .map_err(|e| format!("start remote connect: {e}"));
+            .map_err(|error| error.to_string());
     }
     if matches!(method, ConnectionMethod::Lan { .. }) {
         return relay_routes::start_lan(method).await;
@@ -2014,9 +2138,19 @@ pub async fn remote_connect_start(
             .await
             .map_err(|e| e.to_string())?
     };
+    if official_route_is_serving(&relay_url).await {
+        // Already connected: hand out the invitation and touch nothing else.
+        let holder = get_service_holder().read().await;
+        return holder
+            .as_ref()
+            .ok_or("service not initialized")?
+            .start(method)
+            .await
+            .map_err(|e| format!("start remote connect: {e}"));
+    }
     let result = async {
         let current_url = read_account_context().await.ok().map(|(_, url)| url);
-        if current_url.as_deref() != Some(relay_url.as_str()) {
+        if relay_requires_account_login(current_url.as_deref(), &relay_url) {
             login_account_on_relay(relay_url).await?;
         }
         account_connect_devices().await?;
@@ -2069,13 +2203,12 @@ pub async fn remote_connect_stop(request: Option<StopRemoteConnectRequest>) -> R
 
 #[tauri::command]
 pub async fn remote_connect_stop_bot() -> Result<(), String> {
-    let holder = get_service_holder();
-    let guard = holder.read().await;
-    if let Some(service) = guard.as_ref() {
-        service.stop_bots().await;
+    for method in ["weixin", "telegram", "feishu"] {
+        bot_control()
+            .stop(method)
+            .await
+            .map_err(|error| error.to_string())?;
     }
-    // Remove persistence so the bot is not auto-restored
-    bot::update_bot_persistence(|data| data.connections.clear());
     Ok(())
 }
 
@@ -2129,7 +2262,18 @@ pub async fn remote_connect_status() -> Result<RemoteConnectStatusResponse, Stri
         clients,
         bot_connected: service.bot_connected_info().await,
         bot_verbose_mode: bot::load_bot_persistence().verbose_mode,
+        remote_control_allowed: Some(device::remote_control_allowed().map_err(|e| e.to_string())?),
     })
+}
+
+#[derive(Deserialize)]
+pub struct SetRemoteControlRequest {
+    allowed: bool,
+}
+
+#[tauri::command]
+pub async fn remote_connect_set_allowed(request: SetRemoteControlRequest) -> Result<(), String> {
+    device::set_remote_control_allowed(request.allowed).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2172,9 +2316,7 @@ pub struct WeixinQrPollRequest {
 
 #[tauri::command]
 pub async fn remote_connect_configure_bot(request: ConfigureBotRequest) -> Result<(), String> {
-    let holder = get_service_holder();
-    let mut guard = holder.write().await;
-
+    ensure_service().await?;
     let bot_config = match request.bot_type.as_str() {
         "feishu" => BotConfig::Feishu {
             app_id: request.app_id.unwrap_or_default(),
@@ -2191,31 +2333,10 @@ pub async fn remote_connect_configure_bot(request: ConfigureBotRequest) -> Resul
         _ => return Err(format!("unknown bot type: {}", request.bot_type)),
     };
 
-    if guard.is_none() {
-        let config = match bot_config {
-            BotConfig::Feishu { .. } => RemoteConnectConfig {
-                mobile_web_dir: detect_mobile_web_dir(),
-                bot_feishu: Some(bot_config),
-                ..RemoteConnectConfig::default()
-            },
-            BotConfig::Telegram { .. } => RemoteConnectConfig {
-                mobile_web_dir: detect_mobile_web_dir(),
-                bot_telegram: Some(bot_config),
-                ..RemoteConnectConfig::default()
-            },
-            BotConfig::Weixin { .. } => RemoteConnectConfig {
-                mobile_web_dir: detect_mobile_web_dir(),
-                bot_weixin: Some(bot_config),
-                ..RemoteConnectConfig::default()
-            },
-        };
-        let service = new_remote_connect_service(config).map_err(|e| format!("init: {e}"))?;
-        *guard = Some(service);
-    } else if let Some(service) = guard.as_mut() {
-        service.update_bot_config(bot_config);
-    }
-
-    Ok(())
+    bot_control()
+        .configure(bot_config)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -2283,23 +2404,33 @@ fn current_device_identity() -> Result<DeviceIdentity, String> {
 }
 
 /// Persist the in-memory account session so restart restores login.
-async fn persist_account_session(device_id: Option<&str>) -> Result<(), String> {
+async fn persist_account_session(
+    device_id: Option<&str>,
+    previous_host_token: Option<&str>,
+) -> Result<(), String> {
     // Login installs the context while its transition permit is still held;
     // this internal persistence step intentionally reads that staged value.
     let (session, relay_url) = read_account_context_raw().await?;
-    session_store::save_session_with_device(
-        &session.token,
-        &session.user_id,
-        &session.master_key,
-        &relay_url,
-        device_id,
-    )
-    .map_err(|e| format!("persist session: {e}"))
+    session_store::save_issued_session(&session, &relay_url, device_id, previous_host_token)
+        .await
+        .map_err(|e| format!("persist session: {e}"))
 }
 
 #[tauri::command]
 pub async fn account_login(_request: AccountAuthRequest) -> Result<AccountLoginResult, String> {
     login_account_on_relay(openbitfun_product_domains::account::DEFAULT_RELAY_URL.to_string()).await
+}
+
+/// Whether showing an invitation must sign in again on `target`.
+///
+/// A restored session keeps the endpoint base while the prepared official
+/// endpoint also announces `?v=`. The version is not part of the endpoint
+/// identity, and an unneeded login rotates the token and drops device routing.
+fn relay_requires_account_login(current: Option<&str>, target: &str) -> bool {
+    current.map(openbitfun_product_domains::account::relay_endpoint_base)
+        != Some(openbitfun_product_domains::account::relay_endpoint_base(
+            target,
+        ))
 }
 
 async fn login_account_on_relay(relay_url: String) -> Result<AccountLoginResult, String> {
@@ -2387,7 +2518,14 @@ async fn login_account_on_relay_for_generation(
     // Reset the token-expired flag on fresh login
     TOKEN_EXPIRED.store(false, std::sync::atomic::Ordering::Relaxed);
 
-    if let Err(e) = persist_account_session(Some(device.device_id.as_str())).await {
+    if let Err(e) = persist_account_session(
+        Some(device.device_id.as_str()),
+        replaced_account
+            .as_ref()
+            .map(|context| context.session.token.as_str()),
+    )
+    .await
+    {
         log::warn!("Failed to persist session: {e}");
     }
     register_delegated_identity_providers().await;
@@ -2480,17 +2618,10 @@ async fn clear_account_login_state(revoke_relay_token: bool) {
     if let Some(service) = get_service_holder().read().await.as_ref() {
         service.clear_bot_delegated_identities().await;
     }
-    if revoke_relay_token {
-        // Best-effort relay revocation must not prevent local logout.
-        if let Ok((session, relay_url)) = read_account_context_raw().await {
-            let _ = AccountClient::new()
-                .revoke_token(&relay_url, &session)
-                .await;
-        }
-    }
+    let active = read_account_context_raw().await.ok();
     *get_account_context().write().await = None;
     clear_credential_hint();
-    session_store::clear_session();
+    session_store::logout_session(active, revoke_relay_token).await;
     TOKEN_EXPIRED.store(false, std::sync::atomic::Ordering::Relaxed);
     emit_account_event(
         "account://login-state",
@@ -2516,12 +2647,22 @@ pub use openbitfun_core::service::remote_connect::relay_client::DevicePresenceEn
 const STARTUP_DEVICE_CONNECT_MAX_ATTEMPTS: usize = 5;
 
 async fn account_connect_devices_with_retry() -> Result<Vec<OnlineDeviceInfo>, String> {
-    let expected_generation = account_context_generation();
+    let generation = account_context_generation();
+    ROUTING_INTENT.request(generation);
+    reconnect_requested_devices(generation).await
+}
+
+async fn reconnect_requested_devices(
+    expected_generation: u64,
+) -> Result<Vec<OnlineDeviceInfo>, String> {
     for attempt in 1..=STARTUP_DEVICE_CONNECT_MAX_ATTEMPTS {
-        if !account_context_is_current(expected_generation) {
+        if !account_context_is_current(expected_generation)
+            || !ROUTING_INTENT.requested(expected_generation)
+        {
             return Err("account context changed".to_string());
         }
-        match account_connect_devices().await {
+        match connect_route_devices_for_generation(RelayRoute::Official, expected_generation).await
+        {
             Ok(devices) => return Ok(devices),
             Err(error) => {
                 if error_indicates_expired_token(&error)
@@ -2551,8 +2692,25 @@ pub async fn account_connect_devices() -> Result<Vec<OnlineDeviceInfo>, String> 
 }
 
 async fn connect_route_devices(route: RelayRoute) -> Result<Vec<OnlineDeviceInfo>, String> {
-    let account_generation = route.generation();
+    let generation = route.generation();
+    if route == RelayRoute::Official {
+        ROUTING_INTENT.request(generation);
+    }
+    connect_route_devices_for_generation(route, generation).await
+}
+
+async fn connect_route_devices_for_generation(
+    route: RelayRoute,
+    account_generation: u64,
+) -> Result<Vec<OnlineDeviceInfo>, String> {
     let operation_guard = route.lock_operation(account_generation).await?;
+    let serves_device = device::remote_control_allowed().map_err(|e| e.to_string())?;
+    if !serves_device && route == RelayRoute::Lan {
+        return Err("Remote control is disabled on this device".into());
+    }
+    if route == RelayRoute::Official && !ROUTING_INTENT.requested(account_generation) {
+        return Err("device routing stopped".to_string());
+    }
     let (session, relay_url) = route.context(account_generation).await?;
     let identity = current_device_identity()?;
     let device_name = identity.device_name.clone();
@@ -2567,11 +2725,14 @@ async fn connect_route_devices(route: RelayRoute) -> Result<Vec<OnlineDeviceInfo
     if let Some(devices) =
         device_presence_for_account_on_route(route, account_generation, &session.token)
     {
-        let is_connected = service.is_device_connected().await;
+        let connected_role = service.account_socket_serves_device().await;
         if !route.matches(account_generation, &session.token).await {
             return Err("account context changed".to_string());
         }
-        if is_connected {
+        if connected_role == Some(serves_device) {
+            if !serves_device {
+                return Ok(devices);
+            }
             let local_id = DeviceIdentity::from_current_machine()
                 .ok()
                 .map(|d| d.device_id);
@@ -2594,13 +2755,15 @@ async fn connect_route_devices(route: RelayRoute) -> Result<Vec<OnlineDeviceInfo
     // service client. Its compare-and-clear exit path must not touch this new
     // connection's controllers or presence.
     clear_device_routing_state_on_route(route);
-    disconnect_route_controllers(route, "Device routing reconnecting").await;
+    clear_route_delivery_targets(route, "Device routing reconnecting");
 
     let (mut event_rx, auth_device_id, service_connection_id) = match service
         .start_device_connection(
             &relay_url,
-            &session.token,
+            &session,
             &device_name,
+            // Desktop serves the device ahead of a CLI/daemon on this machine.
+            serves_device.then_some(openbitfun_core::service::remote_connect::relay_client::DeviceRoutingPriority::Primary),
             Arc::new(DesktopHostStreamNotifier(route)),
         )
         .await
@@ -2609,6 +2772,11 @@ async fn connect_route_devices(route: RelayRoute) -> Result<Vec<OnlineDeviceInfo
         Err(e) => {
             let msg = format!("{e}");
             clear_device_routing_state_on_route(route);
+            // The reconnect kept the previous roster; without a connection it
+            // no longer describes reachable devices.
+            if route == RelayRoute::Official {
+                emit_device_presence(&[], false);
+            }
             // Token invalidation re-enters the account transition path, so the
             // current account-operation lease must be released first.
             drop(routing_lifecycle);
@@ -2637,14 +2805,10 @@ async fn connect_route_devices(route: RelayRoute) -> Result<Vec<OnlineDeviceInfo
     install_device_routing_owner(routing_owner.clone());
 
     if route == RelayRoute::Official {
-        if let Err(e) = session_store::save_session_with_device(
-            &session.token,
-            &session.user_id,
-            &session.master_key,
-            &relay_url,
-            Some(auth_device_id.as_str()),
-        ) {
-            log::warn!("Failed to persist AuthOk device_id into session: {e}");
+        match session_store::record_authenticated_device(&session.token, &auth_device_id) {
+            Ok(true) => RENEWAL_WAKE.notify_one(),
+            Ok(false) => {}
+            Err(error) => log::warn!("Failed to persist AuthOk device_id into session: {error}"),
         }
     }
 
@@ -2689,7 +2853,6 @@ async fn connect_route_devices(route: RelayRoute) -> Result<Vec<OnlineDeviceInfo
                     break;
                 }
                 RelayEvent::DevicePresence { devices } => {
-                    event_session.clear_peer_keys().await;
                     let Some(_routing_effect) = lock_current_device_routing(&event_owner).await
                     else {
                         break 'routing_events;
@@ -2705,27 +2868,36 @@ async fn connect_route_devices(route: RelayRoute) -> Result<Vec<OnlineDeviceInfo
                             devices.iter().map(|d| d.device_id.clone()).collect();
                         hub.retain_online(&online);
                     }
+                    // Peer controllers are presence-scoped as well. A controller
+                    // that dropped off must stop being a fanout target, otherwise
+                    // every peer event for it is rejected by the relay and the log
+                    // fills with failures that never resolve on their own.
+                    let online_ids: HashSet<String> =
+                        devices.iter().map(|d| d.device_id.clone()).collect();
+                    crate::api::peer_host_invoke::retain_online_controllers(route, &online_ids);
                     // Offline presence does not revoke an account device or its
                     // permission mailbox. Reconnect resumes the same ownership.
                     if !device_routing_owner_is_current(&event_owner).await {
                         break 'routing_events;
                     }
                     if route == RelayRoute::Official {
-                        emit_device_presence(&devices);
+                        emit_device_presence(&devices, !serves_device);
                     }
                 }
                 RelayEvent::DeviceMessageReceived {
                     source_device_id,
                     correlation_id,
+                    encoding_offer,
                     encrypted_data,
                     nonce,
                 } => {
                     match event_session
-                        .decrypt_from_peer(
+                        .decrypt_peer_message(
                             &event_relay_url,
                             &source_device_id,
                             &encrypted_data,
                             &nonce,
+                            encoding_offer,
                         )
                         .await
                     {
@@ -2753,10 +2925,22 @@ async fn connect_route_devices(route: RelayRoute) -> Result<Vec<OnlineDeviceInfo
                                         // webview only sees the records they read back.
                                         continue;
                                     }
-                                    emit_account_event(
-                                        &event,
-                                        tag_peer_event_source(payload, &source_device_id),
-                                    );
+                                    if should_fanout_peer_ui_event(&event)
+                                        || event == "account://settings-applied"
+                                        || (serves_device
+                                            && device::remote_control_allowed().unwrap_or(false))
+                                    {
+                                        emit_account_event(
+                                            &event,
+                                            tag_peer_event_source(payload, &source_device_id),
+                                        );
+                                    }
+                                }
+                                Ok(_)
+                                    if !serves_device
+                                        || device::require_remote_control().is_err() =>
+                                {
+                                    continue
                                 }
                                 Ok(RemoteCommand::ExecuteOnDevice {
                                     session_id,
@@ -2855,79 +3039,83 @@ async fn connect_route_devices(route: RelayRoute) -> Result<Vec<OnlineDeviceInfo
                                     let ping_generation = control_ping_generation(&rpc_owner);
                                     let ping_received_at = std::time::Instant::now();
                                     tokio::spawn(async move {
-                                        tokio::select! {
-                                            biased;
-                                            _ = cancelled.changed() => {},
-                                            _ = async move {
-                                        // A transition cancels this future before
-                                        // taking the write lease. Captured account
-                                        // ownership cannot cross into its replacement.
+                                        use openbitfun_core::service::remote_connect::rpc_execution::run_rpc_stage;
+
+                                        // Keep the routing lease until an accepted
+                                        // model write finishes, even after retirement.
                                         let _routing_effect = routing_effect;
-                                        // Host streams are answered from this host's
-                                        // memory for the requesting device; every
-                                        // other command goes to the local dispatcher.
-                                        let hub = route_host_stream_hub(route).await;
-                                        let execution = match openbitfun_core::service::remote_connect::handle_host_stream_command(
-                                            hub.as_ref(),
-                                            &source_device_id,
-                                            &cmd,
-                                        )
-                                        .await
-                                        {
-                                            Some(response) => serde_json::to_value(response)
-                                                .map_err(anyhow::Error::from),
-                                            None => execute_local_remote_command(&cmd, route, &source_device_id).await,
+                                        let model_write =
+                                            matches!(&cmd, RemoteCommand::SetSessionModel { .. });
+                                        let execute = async {
+                                            let hub = route_host_stream_hub(route).await;
+                                            match openbitfun_core::service::remote_connect::handle_host_stream_command(
+                                                hub.as_ref(),
+                                                &source_device_id,
+                                                &cmd,
+                                            )
+                                            .await
+                                            {
+                                                Some(response) => serde_json::to_value(response)
+                                                    .map_err(anyhow::Error::from),
+                                                None => execute_local_remote_command(&cmd, route, &source_device_id).await,
+                                            }
                                         };
-                                        // Returning drops this reply only. The loop
-                                        // re-checks ownership at the top of every
-                                        // iteration, so a stale connection is still
-                                        // retired there — just not from in here.
-                                        if !device_routing_owner_is_current(&rpc_owner).await {
+                                        let Some(execution) =
+                                            run_rpc_stage(&mut cancelled, model_write, execute)
+                                                .await
+                                        else {
                                             return;
-                                        }
-                                        match execution {
-                                            Ok(resp_value) => {
-                                                let control_ping =
-                                                    is_successful_control_ping(&cmd, &resp_value);
-                                                let sent = send_rpc_envelope(
-                                                    &rpc_owner,
-                                                    &rpc_session,
-                                                    &source_device_id,
-                                                    &correlation_id,
-                                                    resp_value,
-                                                )
-                                                .await;
-                                                if let Some(generation) =
-                                                    ping_generation.filter(|_| sent && control_ping)
-                                                {
-                                                    record_control_ping_if_owner(
-                                                        &rpc_owner,
-                                                        generation,
-                                                        ping_received_at,
-                                                        match &cmd {
-                                                            RemoteCommand::Ping { client } => {
-                                                                client.as_ref()
-                                                            }
-                                                            _ => None,
-                                                        },
+                                        };
+                                        let reply = async {
+                                            if !device_routing_owner_is_current(&rpc_owner).await {
+                                                return;
+                                            }
+                                            match execution {
+                                                Ok(resp_value) => {
+                                                    let control_ping = is_successful_control_ping(
+                                                        &cmd,
+                                                        &resp_value,
                                                     );
+                                                    let sent = send_rpc_envelope(
+                                                        &rpc_owner,
+                                                        &rpc_session,
+                                                        &source_device_id,
+                                                        &correlation_id,
+                                                        encoding_offer.accepts_zstd(),
+                                                        resp_value,
+                                                    )
+                                                    .await;
+                                                    if let Some(generation) = ping_generation
+                                                        .filter(|_| sent && control_ping)
+                                                    {
+                                                        record_control_ping_if_owner(
+                                                            &rpc_owner,
+                                                            generation,
+                                                            ping_received_at,
+                                                            match &cmd {
+                                                                RemoteCommand::Ping { client } => {
+                                                                    client.as_ref()
+                                                                }
+                                                                _ => None,
+                                                            },
+                                                        );
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    log::warn!("RPC: execute command failed: {e}");
+                                                    send_rpc_error(
+                                                        &rpc_owner,
+                                                        &rpc_session,
+                                                        &source_device_id,
+                                                        &correlation_id,
+                                                        encoding_offer.accepts_zstd(),
+                                                        format!("RPC execute failed: {e}"),
+                                                    )
+                                                    .await;
                                                 }
                                             }
-                                            Err(e) => {
-                                                log::warn!("RPC: execute command failed: {e}");
-                                                send_rpc_error(
-                                                    &rpc_owner,
-                                                    &rpc_session,
-                                                    &source_device_id,
-                                                    &correlation_id,
-                                                    format!("RPC execute failed: {e}"),
-                                                )
-                                                .await;
-                                            }
-                                        }
-
-                                            } => {}
-                                        }
+                                        };
+                                        let _ = run_rpc_stage(&mut cancelled, false, reply).await;
                                     });
                                 }
                                 Err(e) => {
@@ -2943,6 +3131,7 @@ async fn connect_route_devices(route: RelayRoute) -> Result<Vec<OnlineDeviceInfo
                                             &event_session,
                                             &source_device_id,
                                             &correlation_id,
+                                            encoding_offer.accepts_zstd(),
                                             format!("invalid RPC command: {e}"),
                                         )
                                         .await;
@@ -2966,6 +3155,7 @@ async fn connect_route_devices(route: RelayRoute) -> Result<Vec<OnlineDeviceInfo
                                     &event_session,
                                     &source_device_id,
                                     &correlation_id,
+                                    false, // The request could not be authenticated.
                                     format!("failed to decrypt RPC request: {e}"),
                                 )
                                 .await;
@@ -2992,7 +3182,7 @@ async fn connect_route_devices(route: RelayRoute) -> Result<Vec<OnlineDeviceInfo
                         break 'routing_events;
                     }
                     if route == RelayRoute::Official {
-                        emit_device_presence(&[]);
+                        emit_device_presence(&[], false);
                     }
                 }
                 RelayEvent::Reconnected => {
@@ -3060,6 +3250,40 @@ pub async fn account_execute_on_device(
     let (session, relay_url) = read_account_context_for_generation(account_generation).await?;
 
     use openbitfun_core::service::remote_connect::remote_server::RemoteCommand;
+    if !device::remote_control_allowed().map_err(|e| e.to_string())? {
+        // User-scoped sockets can call peer commands, but only a machine host
+        // can send the legacy one-way ExecuteOnDevice event.
+        use openbitfun_core::service::remote_connect::remote_server::RemoteResponse;
+        let request = RemoteCommand::HostInvoke {
+            command: "start_dialog_turn".into(),
+            args: serde_json::json!({ "request": {
+                "sessionId": session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                "turnId": uuid::Uuid::new_v4().to_string(),
+                "userInput": content,
+                "agentType": agent_type.unwrap_or_else(|| "Standard".into()),
+                "workspacePath": workspace_path,
+            }}),
+        };
+        let command_json = serde_json::to_string(&request).map_err(|e| e.to_string())?;
+        let response = AccountClient::new()
+            .device_rpc(&relay_url, &session, &target_device_id, &command_json)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !account_context_matches(account_generation, &session.token).await {
+            return Err("account context changed".into());
+        }
+        return match serde_json::from_str(&response)
+            .map_err(|e| format!("Invalid peer reply: {e}"))?
+        {
+            RemoteResponse::HostInvokeResult { ok: true, .. } => Ok(()),
+            RemoteResponse::HostInvokeResult {
+                error: Some(message),
+                ..
+            }
+            | RemoteResponse::Error { message } => Err(message),
+            _ => Err("The peer did not acknowledge the remote turn".into()),
+        };
+    }
     let envelope = serde_json::to_string(&RemoteCommand::ExecuteOnDevice {
         session_id,
         content,
@@ -3074,8 +3298,9 @@ pub async fn account_execute_on_device(
     if !device_routing_owner_is_current(&routing_owner).await {
         return Err("device routing changed".to_string());
     }
-    let (encrypted_data, nonce) = session
-        .encrypt_for_peer(&relay_url, &target_device_id, &envelope)
+    let before_send = session.peer_message_guard();
+    let (encrypted_data, nonce, uses_zstd) = session
+        .encrypt_for_peer_with_encoding(&relay_url, &target_device_id, &envelope)
         .await
         .map_err(|e| format!("{e}"))?;
 
@@ -3086,6 +3311,7 @@ pub async fn account_execute_on_device(
         &correlation_id,
         &encrypted_data,
         &nonce,
+        || before_send(uses_zstd),
     )
     .await
 }
@@ -3220,13 +3446,17 @@ pub async fn account_delete_device(targetDeviceId: String) -> Result<(), String>
 /// Returns the decrypted response JSON.
 const ACCOUNT_DEVICE_RPC_DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const ACCOUNT_DEVICE_RPC_MIN_TIMEOUT_MS: u64 = 1_000;
+/// Upper bound for a controller-requested deadline. Ordinary commands keep
+/// the 120 s default; Browser Control setup asks for 185 s because it waits
+/// on browser-owned consent (see `peer_host_invoke::invoke_timeout_for`).
+const ACCOUNT_DEVICE_RPC_MAX_TIMEOUT_MS: u64 = 190_000;
 
 fn account_device_rpc_timeout_ms(requested: Option<u64>) -> u64 {
     requested
         .unwrap_or(ACCOUNT_DEVICE_RPC_DEFAULT_TIMEOUT_MS)
         .clamp(
             ACCOUNT_DEVICE_RPC_MIN_TIMEOUT_MS,
-            ACCOUNT_DEVICE_RPC_DEFAULT_TIMEOUT_MS,
+            ACCOUNT_DEVICE_RPC_MAX_TIMEOUT_MS,
         )
 }
 
@@ -3240,9 +3470,18 @@ pub async fn account_device_rpc(
     let (session, relay_url) = read_account_context_for_generation(account_generation).await?;
     let client = AccountClient::new();
     let timeout_ms = account_device_rpc_timeout_ms(timeout_ms);
+    let timeout = std::time::Duration::from_millis(timeout_ms);
+    // The relay forwards this deadline to the target as `timeoutMs`; the local
+    // guard below only bounds the controller wait for the same budget.
     let response = tokio::time::timeout(
-        std::time::Duration::from_millis(timeout_ms),
-        client.device_rpc(&relay_url, &session, &target_device_id, &command_json),
+        timeout + std::time::Duration::from_secs(5),
+        client.device_rpc_with_timeout(
+            &relay_url,
+            &session,
+            &target_device_id,
+            &command_json,
+            timeout,
+        ),
     )
     .await
     .map_err(|_| format!("device RPC timed out after {timeout_ms}ms"))?
@@ -3329,9 +3568,10 @@ async fn execute_local_remote_command(
                 .map_err(|e| anyhow::anyhow!("serialize response: {e}"));
             }
             if command == "peer_mode_ping" {
-                let value = crate::api::peer_host_invoke::peer_mode_ping()
-                    .await
-                    .map_err(|e| anyhow::anyhow!(e))?;
+                let value = crate::api::peer_host_invoke::peer_mode_ping_for_caller(
+                    route,
+                    source_device_id,
+                );
                 return serde_json::to_value(RemoteResponse::HostInvokeResult {
                     ok: true,
                     value: Some(value),
@@ -3588,7 +3828,15 @@ mod sync_state_tests {
         );
         assert_eq!(
             account_device_rpc_timeout_ms(Some(u64::MAX)),
-            ACCOUNT_DEVICE_RPC_DEFAULT_TIMEOUT_MS
+            ACCOUNT_DEVICE_RPC_MAX_TIMEOUT_MS
+        );
+        // Browser Control setup's Peer budget must survive the clamp and
+        // still exceed the host invoke limit for those commands.
+        assert_eq!(account_device_rpc_timeout_ms(Some(185_000)), 185_000);
+        assert!(
+            account_device_rpc_timeout_ms(Some(185_000))
+                > crate::api::peer_host_invoke::BROWSER_CONTROL_SETUP_INVOKE_TIMEOUT.as_millis()
+                    as u64
         );
     }
 
@@ -3815,6 +4063,11 @@ pub async fn account_load_older_session(request: UnsubscribeSessionRequest) -> R
 pub async fn account_subscribe_session(request: SubscribeSessionRequest) -> Result<String, String> {
     let generation = account_context_generation();
     let (session, relay) = read_account_context_for_generation(generation).await?;
+    // Events can arrive before this command returns. Give every attempt an
+    // identity so a late error/page from a retired reader cannot poison its successor.
+    let id = uuid::Uuid::new_v4().to_string();
+    let event_subscription_id = id.clone();
+    let error_subscription_id = id.clone();
     let source = request.target_device_id.clone();
     let error_source = source.clone();
     let error_session_id = request.session_id.clone();
@@ -3828,21 +4081,23 @@ pub async fn account_subscribe_session(request: SubscribeSessionRequest) -> Resu
                 if !account_context_is_current(generation) {
                     anyhow::bail!("account subscription retired");
                 }
-                emit_account_event(&event.event, tag_peer_event_source(event.payload, &source));
+                let mut payload = tag_peer_event_source(event.payload, &source);
+                payload["subscriptionId"] = event_subscription_id.clone().into();
+                emit_account_event(&event.event, payload);
                 Ok(())
             }),
             Arc::new(move |error| {
                 if account_context_is_current(generation) {
                     emit_account_event(
                         "account://session-sync-error",
-                        serde_json::json!({"message":error,"sessionId":error_session_id,"targetDeviceId":error_source}),
+                        serde_json::json!({"message":error,"sessionId":error_session_id,"targetDeviceId":error_source,
+                            "subscriptionId":error_subscription_id,"retrying":true}),
                     );
                 }
             }),
         )
         .await
         .map_err(|e| e.to_string())?;
-    let id = uuid::Uuid::new_v4().to_string();
     let mut subscriptions = SESSION_SUBSCRIPTIONS
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
@@ -3863,4 +4118,40 @@ pub async fn account_unsubscribe_session(request: UnsubscribeSessionRequest) -> 
             .remove(&request.subscription_id);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod relay_account_login_tests {
+    use super::relay_requires_account_login;
+
+    #[test]
+    fn version_parameter_does_not_change_the_endpoint_identity() {
+        let official = "https://remote.openbitfun.com/relay?v=1.0.9";
+        for current in [
+            "https://remote.openbitfun.com/relay",
+            "https://remote.openbitfun.com/relay/",
+            "https://remote.openbitfun.com/relay?v=1.0.8",
+            official,
+        ] {
+            assert!(
+                !relay_requires_account_login(Some(current), official),
+                "{current}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_different_endpoint_requires_login() {
+        let official = "https://remote.openbitfun.com/relay?v=1.0.9";
+        assert!(relay_requires_account_login(None, official));
+        // The legacy alias migrates to the current endpoint through one login.
+        assert!(relay_requires_account_login(
+            Some("https://remote.openbitfun.com/v/1.0.2"),
+            official
+        ));
+        assert!(relay_requires_account_login(
+            Some("http://192.168.1.2:9700"),
+            official
+        ));
+    }
 }

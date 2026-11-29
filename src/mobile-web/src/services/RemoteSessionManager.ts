@@ -14,6 +14,7 @@ import { translateAgentIdentityFields } from '../../../shared/agent-harness/wire
 
 import {
   RelayHttpClient,
+  RemoteHostCommandError,
   type ControlTargetSnapshot,
 } from './RelayHttpClient';
 import { getControlClientIdentity } from './controlClientIdentity';
@@ -54,6 +55,7 @@ export function isWorkspaceIdReferencesUnsupportedError(
 }
 
 const RETRYABLE_REMOTE_READ_COMMANDS = new Set([
+  'get_workspace_icon',
   'get_workspace_info',
   'list_recent_workspaces',
   'list_assistants',
@@ -66,13 +68,27 @@ const RETRYABLE_REMOTE_READ_COMMANDS = new Set([
   'read_file_chunk',
 ]);
 
-// Session settings are small, idempotent writes. Keeping their deadline well
+/** RemoteCommand aliases are not runtime mode IDs. Queue RPCs bypass the
+ * host's create/send alias resolver; harness dialect translation follows below. */
+function remoteQueueAgentType(agentType: string): string {
+  switch (agentType) {
+    case 'code': return 'Standard';
+    case 'cowork': return 'Cowork';
+    case 'claw':
+    case 'assistant':
+    case 'chat': return 'Claw';
+    default: return agentType;
+  }
+}
+
+// Session settings are small writes. Keeping their deadline well
 // below turn execution prevents a lost relay response from making the selector
 // look frozen for the generic 65/130-second command timeout.
 const REMOTE_SETTING_WRITE_TIMEOUT_MS = 20_000;
 
 interface RemoteRequestOptions {
   timeoutMs?: number;
+  onHostSettled?: () => void;
 }
 
 /** A runtime workspace or device location that scopes a file command. */
@@ -82,6 +98,15 @@ export interface RuntimeFileWorkspace {
   /** Root or browsed directory used as the legacy projection / IO operand. */
   path: string;
   remoteConnectionId?: string;
+}
+
+export interface MobileWorkspaceIcon {
+  workspaceId: string;
+  icon: { version: number; revision: number; mode: string; color: string; glyph?: string };
+  imageData?: string;
+  imageUnavailable: boolean;
+  darkImageData?: string;
+  darkImageUnavailable?: boolean;
 }
 
 export interface WorkspaceInfo {
@@ -191,6 +216,8 @@ export interface RemoteModelCatalog {
   models: RemoteModelConfig[];
   default_models: RemoteDefaultModels;
   reasoning_preset_selection_supported?: boolean;
+  session_model_write_fence_supported?: boolean;
+  session_model_write_token?: string;
   session_model_id?: string | null;
   session_reasoning_preset?: string | null;
 }
@@ -340,10 +367,33 @@ interface HostCapabilitySnapshot {
   capabilities: Set<string>;
 }
 
+interface SessionModelWrite {
+  epoch: number;
+  promise: Promise<unknown>;
+  uncertain: boolean;
+  token?: string;
+}
+
+export class RemoteSessionModelWriteUnconfirmedError extends Error {
+  readonly messageKey = 'chat.modelWriteUnconfirmed';
+
+  constructor() {
+    super('The model update outcome is unknown; reconnect and reload the session model before continuing');
+    this.name = 'RemoteSessionModelWriteUnconfirmedError';
+  }
+}
+
+/** Why a stalled reader is asked to try again now. */
+export type RecoveryReason = 'relay-reconnect' | 'host-online' | 'visible' | 'online' | 'hint';
+
 export class RemoteSessionManager {
   private client: RelayHttpClient;
   private hostCapabilities: HostCapabilitySnapshot;
-  private hostCapabilityProbe: Promise<void> | null = null;
+  private hostCapabilityProbe: { epoch: number; promise: Promise<void> } | null = null;
+  private hostCapabilityListeners = new Set<() => void>();
+  private hostCapabilityRevisionValue = 0;
+  private sessionModelWrites = new Map<string, Set<SessionModelWrite>>();
+  private modelWriteFenceCapability: { epoch: number; supported: boolean } | null = null;
 
   constructor(client: RelayHttpClient, capabilities?: string[]) {
     this.client = client;
@@ -389,6 +439,28 @@ export class RemoteSessionManager {
     return this.currentHostCapabilities()?.known ?? false;
   }
 
+  /** A probe for the current control target is in flight. */
+  get hostCapabilityProbing(): boolean {
+    return this.hostCapabilityProbe?.epoch === this.client.controlTargetEpoch;
+  }
+
+  /** Changes whenever the capability snapshot or its probe state changes. */
+  get hostCapabilityRevision(): number {
+    return this.hostCapabilityRevisionValue;
+  }
+
+  onHostCapabilitiesChange(listener: () => void): () => void {
+    this.hostCapabilityListeners.add(listener);
+    return () => { this.hostCapabilityListeners.delete(listener); };
+  }
+
+  private notifyHostCapabilities(): void {
+    this.hostCapabilityRevisionValue += 1;
+    for (const listener of [...this.hostCapabilityListeners]) {
+      try { listener(); } catch (error) { console.error('[RemoteSessionManager] capability listener failed', error); }
+    }
+  }
+
   private replaceHostCapabilities(capabilities: string[] | undefined, epoch: number): void {
     if (epoch !== this.client.controlTargetEpoch) return;
     this.hostCapabilities = {
@@ -396,27 +468,72 @@ export class RemoteSessionManager {
       known: true,
       capabilities: RemoteSessionManager.capabilitySet(capabilities),
     };
+    this.notifyHostCapabilities();
+  }
+
+  /**
+   * The host may have restarted or been updated: keep the last capability set
+   * for presentation, but require a fresh answer before the next send or
+   * stream subscription chooses a path from it, and start that probe now.
+   */
+  forgetHostCapabilities(): void {
+    const current = this.currentHostCapabilities();
+    if (!current?.known) return;
+    this.hostCapabilities = { ...current, known: false };
+    this.notifyHostCapabilities();
+    void this.probeHostCapabilities();
+  }
+
+  /**
+   * Learn the current target's capabilities if they are unknown. Resolves
+   * false when the host could not be asked; callers keep their own fallback
+   * and the next ID-bearing or send command probes again.
+   */
+  async probeHostCapabilities(): Promise<boolean> {
+    try {
+      await this.ensureHostCapabilitiesKnown(this.client.getControlTargetSnapshot());
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
    * Learn the target's capabilities before the first ID-bearing command. The
    * host advertises them on `get_workspace_info`; hosts that predate the
    * capability list answer without one, which records an empty set.
+   * `revalidate` asks a host whose set is already known again; the known set
+   * keeps choosing paths until the answer replaces it.
    */
-  private async ensureHostCapabilitiesKnown(target: ControlTargetSnapshot): Promise<void> {
+  private async ensureHostCapabilitiesKnown(
+    target: ControlTargetSnapshot,
+    options: { revalidate?: boolean } = {},
+  ): Promise<void> {
     this.ensureControlTargetCurrent(target);
-    if (this.hostCapabilitiesKnown) return;
-    if (!this.hostCapabilityProbe) {
-      this.hostCapabilityProbe = this.request<{ capabilities?: string[] }>(
-        { cmd: 'get_workspace_info' },
-        target,
-      ).then((resp) => {
-        this.replaceHostCapabilities(resp.capabilities, target.epoch);
-      }).finally(() => {
-        this.hostCapabilityProbe = null;
-      });
+    if (this.hostCapabilitiesKnown && !options.revalidate) return;
+    // A probe belongs to one control target; a switched target probes again
+    // instead of waiting on the previous target's answer.
+    let probe = this.hostCapabilityProbe;
+    if (!probe || probe.epoch !== target.epoch) {
+      const created: { epoch: number; promise: Promise<void> } = {
+        epoch: target.epoch,
+        promise: this.request<{ capabilities?: string[] }>(
+          { cmd: 'get_workspace_info' },
+          target,
+        ).then((resp) => {
+          this.replaceHostCapabilities(resp.capabilities, target.epoch);
+        }).finally(() => {
+          if (this.hostCapabilityProbe === created) {
+            this.hostCapabilityProbe = null;
+            this.notifyHostCapabilities();
+          }
+        }),
+      };
+      probe = created;
+      this.hostCapabilityProbe = created;
+      this.notifyHostCapabilities();
     }
-    await this.hostCapabilityProbe;
+    await probe.promise;
     this.ensureControlTargetCurrent(target);
   }
 
@@ -461,6 +578,109 @@ export class RemoteSessionManager {
     return this.client.onControlTargetChange(listener);
   }
 
+  private recoveryListeners = new Set<(reason: RecoveryReason) => void>();
+  private stopRecoverySources: (() => void) | null = null;
+
+  /**
+   * Moments when a stalled reader should try again at once instead of waiting
+   * out its backoff: the Relay reconnected, the page became visible, the
+   * browser came back online, or the controlled host came back online (which
+   * may be a restarted or updated host, so its capabilities are forgotten).
+   */
+  onRecoverySignal(listener: (reason: RecoveryReason) => void): () => void {
+    this.recoveryListeners.add(listener);
+    if (!this.stopRecoverySources) this.stopRecoverySources = this.bindRecoverySources();
+    return () => {
+      this.recoveryListeners.delete(listener);
+      if (this.recoveryListeners.size === 0 && this.stopRecoverySources) {
+        this.stopRecoverySources();
+        this.stopRecoverySources = null;
+      }
+    };
+  }
+
+  /** Recovery signals plus hints naming `streamId` from the current target. */
+  onStreamRecoverySignal(streamId: string, listener: (reason: RecoveryReason) => void): () => void {
+    const stopRecovery = this.onRecoverySignal(listener);
+    const client = this.client as Partial<Pick<RelayHttpClient, 'onStreamHint'>>;
+    const stopHints = client.onStreamHint?.(hint => {
+      if (hint.stream_id === streamId && hint.sourceDeviceId === this.client.targetDeviceId) listener('hint');
+    }) ?? (() => {});
+    return () => { stopRecovery(); stopHints(); };
+  }
+
+  /** Bulk payloads (image attachments) uploading to the Relay before their RPC. */
+  get payloadUploadsInFlight(): number {
+    return (this.client as Partial<Pick<RelayHttpClient, 'payloadUploadsInFlight'>>).payloadUploadsInFlight ?? 0;
+  }
+
+  onPayloadUploadActivity(listener: () => void): () => void {
+    const client = this.client as Partial<Pick<RelayHttpClient, 'onPayloadUploadActivity'>>;
+    return client.onPayloadUploadActivity?.(listener) ?? (() => {});
+  }
+
+  /** Status of the account's Relay connection; `connected` when unknown. */
+  get relayStatus(): 'connecting' | 'connected' | 'disconnected' | 'closed' {
+    const client = this.client as Partial<Pick<RelayHttpClient, 'relayStatus'>>;
+    return client.relayStatus ?? 'connected';
+  }
+
+  onRelayStatus(listener: () => void): () => void {
+    const client = this.client as Partial<Pick<RelayHttpClient, 'onRelayStatus'>>;
+    return client.onRelayStatus?.(() => listener()) ?? (() => {});
+  }
+
+  /** Directory updates that may change `controlTargetPresence()`. */
+  onControlTargetPresenceChange(listener: () => void): () => void {
+    const client = this.client as Partial<Pick<RelayHttpClient, 'onDeviceDirectorySnapshot'>>;
+    return client.onDeviceDirectorySnapshot?.(() => listener()) ?? (() => {});
+  }
+
+  /** Last directory presence of the control target, when the directory lists it. */
+  controlTargetPresence(): { online: boolean; lastSeenAt: number | null } | null {
+    const deviceId = this.client.targetDeviceId;
+    const client = this.client as Partial<Pick<RelayHttpClient, 'devicePresence'>>;
+    const device = deviceId && client.devicePresence ? client.devicePresence(deviceId) : null;
+    return device ? { online: device.online, lastSeenAt: device.last_seen_at ?? null } : null;
+  }
+
+  private emitRecovery(reason: RecoveryReason): void {
+    for (const listener of [...this.recoveryListeners]) {
+      try { listener(reason); } catch (error) { console.error('[RemoteSessionManager] recovery listener failed', error); }
+    }
+  }
+
+  private bindRecoverySources(): () => void {
+    const stops: Array<() => void> = [];
+    const client = this.client as Partial<Pick<RelayHttpClient, 'onRelayReconnect' | 'onDeviceDirectorySnapshot'>>;
+    if (client.onRelayReconnect) stops.push(client.onRelayReconnect(() => this.emitRecovery('relay-reconnect')));
+    if (client.onDeviceDirectorySnapshot) {
+      let lastOnline = this.controlTargetPresence()?.online ?? null;
+      let lastTarget = this.client.targetDeviceId;
+      stops.push(client.onDeviceDirectorySnapshot(devices => {
+        const target = this.client.targetDeviceId;
+        const online = devices.find(device => device.device_id === target)?.online ?? null;
+        const cameBack = target === lastTarget && lastOnline === false && online === true;
+        lastOnline = online;
+        lastTarget = target;
+        if (!cameBack) return;
+        this.forgetHostCapabilities();
+        this.emitRecovery('host-online');
+      }));
+    }
+    if (typeof document !== 'undefined') {
+      const visible = () => { if (document.visibilityState === 'visible') this.emitRecovery('visible'); };
+      document.addEventListener('visibilitychange', visible);
+      stops.push(() => document.removeEventListener('visibilitychange', visible));
+    }
+    if (typeof window !== 'undefined') {
+      const online = () => this.emitRecovery('online');
+      window.addEventListener('online', online);
+      stops.push(() => window.removeEventListener('online', online));
+    }
+    return () => { for (const stop of stops) stop(); };
+  }
+
   private ensureControlTargetCurrent(snapshot: ControlTargetSnapshot): void {
     if (!this.client.isControlTargetCurrent(snapshot)) {
       throw new RemoteControlTargetChangedError();
@@ -481,9 +701,10 @@ export class RemoteSessionManager {
     const commandName = (cmd as { cmd?: unknown }).cmd;
     const retryable = typeof commandName === 'string'
       && RETRYABLE_REMOTE_READ_COMMANDS.has(commandName);
-    const relayOptions = options.timeoutMs === undefined
-      ? { retryable }
-      : { retryable, timeoutMs: options.timeoutMs };
+    const relayOptions = { retryable,
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.onHostSettled ? { onHostSettled: options.onHostSettled } : {}),
+    };
     const targetDeviceId = target.deviceId;
     if (!targetDeviceId) throw new Error('Select an account device to continue');
     try {
@@ -492,10 +713,11 @@ export class RemoteSessionManager {
         translateAgentIdentityFields(cmdWithId, 'legacy'),
         relayOptions,
       );
+      options.onHostSettled?.();
       this.ensureControlTargetCurrent(target);
       const respAny = resp as any;
       if (respAny.resp === 'error') {
-        throw new Error(respAny.message || 'Unknown error');
+        throw new RemoteHostCommandError(respAny.message || 'Unknown error');
       }
       return translateAgentIdentityFields(resp, 'canonical');
     } catch (error: unknown) {
@@ -505,6 +727,25 @@ export class RemoteSessionManager {
       this.ensureControlTargetCurrent(target);
       throw error;
     }
+  }
+
+  async getWorkspaceIcon(workspaceId: string): Promise<MobileWorkspaceIcon | null> {
+    const target = this.client.getControlTargetSnapshot();
+    await this.ensureHostCapabilitiesKnown(target);
+    if (!this.supportsHostCapability('workspace_icon_read_v1')) return null;
+    const response = await this.request<{ snapshot: MobileWorkspaceIcon }>({ cmd: 'get_workspace_icon', workspace_id: workspaceId }, target);
+    const snapshot = response.snapshot;
+    if (!snapshot || !snapshot.workspaceId || snapshot.icon?.version !== 1
+      || !Number.isSafeInteger(snapshot.icon.revision) || snapshot.icon.revision < 0
+      || !['default', 'image'].includes(snapshot.icon.mode)
+      || (snapshot.icon.glyph !== undefined && typeof snapshot.icon.glyph !== 'string')
+      || !/^(default|blue|cyan|green|yellow|orange|red|purple|pink|#[\da-f]{6})$/i.test(snapshot.icon.color)
+      || (snapshot.darkImageUnavailable !== undefined && typeof snapshot.darkImageUnavailable !== 'boolean')
+      || [snapshot.imageData, snapshot.darkImageData].some(image => image !== undefined
+        && (typeof image !== 'string' || !image.startsWith('data:image/png;base64,') || image.length > 720_000))) {
+      throw new Error('Unsupported workspace icon response');
+    }
+    return snapshot;
   }
 
   async getWorkspaceInfo(): Promise<WorkspaceInfo> {
@@ -599,8 +840,17 @@ export class RemoteSessionManager {
    * device over encrypted RPC and never cached by the Relay or this client. */
   async subscribeSessionStream(streamId: string, callbacks: SessionStreamCallbacks): Promise<SessionStreamHandle> {
     const target = this.client.getControlTargetSnapshot();
+    const learnedEarlier = this.hostCapabilitiesKnown;
     await this.ensureHostCapabilitiesKnown(target);
     this.ensureControlTargetCurrent(target);
+    if (!this.supportsHostStreams() && learnedEarlier) {
+      // "Unsupported" may describe a host that has since been updated. Ask
+      // again before repeating it; callers retry only on recovery signals.
+      // The known set stays in force while asking, so the send path (and the
+      // composer) does not wait on a check that only concerns streams.
+      await this.ensureHostCapabilitiesKnown(target, { revalidate: true });
+      this.ensureControlTargetCurrent(target);
+    }
     if (!this.supportsHostStreams()) throw new Error(UNSUPPORTED_HOST_MESSAGE);
     return this.client.subscribeHostStream(streamId, callbacks);
   }
@@ -736,28 +986,144 @@ export class RemoteSessionManager {
     };
   }
 
+  // Host writes outlive page mounts and target epochs. Returning to the same
+  // account/device/session must wait for them before trusting a catalog.
+  private async writeSessionModel<T>(
+    sessionId: string,
+    write: (target: ControlTargetSnapshot, pending: SessionModelWrite) => Promise<T>,
+  ): Promise<T> {
+    const target = this.client.getControlTargetSnapshot();
+    this.ensureControlTargetCurrent(target);
+    const key = JSON.stringify([this.client.accountUserId, target.deviceId, sessionId]);
+    const pending = this.sessionModelWrites.get(key) ?? new Set<SessionModelWrite>();
+    this.sessionModelWrites.set(key, pending);
+    const pendingWrite: SessionModelWrite = {
+      epoch: target.epoch, promise: Promise.resolve(), uncertain: false,
+    };
+    pending.add(pendingWrite);
+    const operation = (async () => {
+      await this.waitForSessionModelWrites(sessionId, target, true, pendingWrite);
+      return write(target, pendingWrite);
+    })();
+    pendingWrite.promise = operation;
+    try {
+      return await operation;
+    } finally {
+      // A transport failure settles the caller, not necessarily the host write.
+      // Only a fenced host read may retire an unknown delivery outcome.
+      if (!pendingWrite.uncertain) pending.delete(pendingWrite);
+      if (pending.size === 0) this.sessionModelWrites.delete(key);
+    }
+  }
+
+  private async waitForSessionModelWrites(
+    sessionId: string,
+    target: ControlTargetSnapshot,
+    requireSuccess = false,
+    beforeWrite?: SessionModelWrite,
+  ): Promise<boolean> {
+    this.ensureControlTargetCurrent(target);
+    const key = JSON.stringify([this.client.accountUserId, target.deviceId, sessionId]);
+    let needsReconciliation = false;
+    let pending = this.sessionModelWrites.get(key);
+    while (pending?.size) {
+      let writes = [...pending];
+      if (beforeWrite) {
+        const position = writes.indexOf(beforeWrite);
+        if (position < 0) break;
+        writes = writes.slice(0, position);
+      }
+      if (writes.length === 0) break;
+      const results = await Promise.allSettled(writes.map(write => write.promise));
+      this.ensureControlTargetCurrent(target);
+      if (writes.some(write => write.uncertain)) {
+        try {
+          for (const write of writes.filter(write => write.uncertain)) {
+            const catalog = await this.readModelCatalog(sessionId, target, { model_write_fence: write.token });
+            if (catalog.session_model_write_fence_supported !== true) throw new RemoteSessionModelWriteUnconfirmedError();
+          }
+        } catch (error) {
+          this.ensureControlTargetCurrent(target);
+          throw new RemoteSessionModelWriteUnconfirmedError();
+        }
+        for (const write of writes) {
+          if (write.uncertain) { write.uncertain = false; pending.delete(write); }
+        }
+        if (pending.size === 0) this.sessionModelWrites.delete(key);
+      }
+      if (requireSuccess) {
+        for (const [index, result] of results.entries()) {
+          if (writes[index].epoch !== target.epoch) needsReconciliation = true;
+          else if (result.status === 'rejected') throw result.reason;
+        }
+      }
+      pending = this.sessionModelWrites.get(key);
+    }
+    return needsReconciliation;
+  }
+
+  private async readModelCatalog(
+    sessionId: string | undefined,
+    target: ControlTargetSnapshot,
+    barrier: { prepare_model_write?: true; model_write_fence?: string } = {},
+  ): Promise<RemoteModelCatalog> {
+    const { catalog } = await this.request<{ catalog: RemoteModelCatalog }>({
+      cmd: 'get_model_catalog', session_id: sessionId, ...barrier,
+    }, target, { timeoutMs: REMOTE_SETTING_WRITE_TIMEOUT_MS });
+    this.modelWriteFenceCapability = { epoch: target.epoch,
+      supported: catalog.session_model_write_fence_supported === true };
+    return catalog;
+  }
+
   async getModelCatalog(sessionId?: string): Promise<RemoteModelCatalog> {
-    const resp = await this.request<{
-      resp: string;
-      catalog: RemoteModelCatalog;
-    }>({
-      cmd: 'get_model_catalog',
-      session_id: sessionId ?? undefined,
+    const target = this.client.getControlTargetSnapshot();
+    if (sessionId) await this.waitForSessionModelWrites(sessionId, target);
+    return this.readModelCatalog(sessionId, target);
+  }
+
+  private updateSessionModelSelection(
+    sessionId: string,
+    modelId: string,
+    reasoningPreset?: string | null,
+  ): Promise<RemoteSessionModelSelection> {
+    return this.writeSessionModel(sessionId, async (target, pending) => {
+      // Preparations are per explicit intent. Ordinary readers cannot revoke
+      // them; only a targeted barrier can settle an unknown delivery outcome.
+      let supportsFence = this.modelWriteFenceCapability?.epoch === target.epoch
+        ? this.modelWriteFenceCapability.supported : undefined;
+      if (supportsFence === undefined) {
+        supportsFence = (await this.readModelCatalog(sessionId, target)).session_model_write_fence_supported === true;
+      }
+      if (supportsFence) {
+        const catalog = await this.readModelCatalog(sessionId, target, { prepare_model_write: true });
+        if (catalog.session_model_write_fence_supported !== true
+          || typeof catalog.session_model_write_token !== 'string'
+          || !catalog.session_model_write_token) throw new RemoteSessionModelWriteUnconfirmedError();
+        pending.token = catalog.session_model_write_token;
+      }
+      let hostSettled = false;
+      try {
+        const response = await this.request<RemoteSessionModelSelection>({
+          cmd: 'set_session_model', session_id: sessionId, model_id: modelId,
+          ...(reasoningPreset !== undefined ? { reasoning_preset: reasoningPreset } : {}),
+          ...(pending.token ? { model_write_token: pending.token } : {}),
+        }, target, {
+          timeoutMs: REMOTE_SETTING_WRITE_TIMEOUT_MS,
+          onHostSettled: () => { hostSettled = true; },
+        });
+        return { model_id: response.model_id, reasoning_preset: response.reasoning_preset ?? null };
+      } catch (error) {
+        // A host without fencing cannot settle an unknown outcome, so holding the
+        // write would block this session until reload. It stays on the earlier
+        // last-write-wins path: report the failure and let the next read reconcile.
+        pending.uncertain = !!pending.token && !hostSettled && !(error instanceof RemoteHostCommandError);
+        throw error;
+      }
     });
-    return resp.catalog;
   }
 
   async setSessionModel(sessionId: string, modelId: string): Promise<string> {
-    const resp = await this.request<{
-      resp: string;
-      session_id: string;
-      model_id: string;
-    }>({
-      cmd: 'set_session_model',
-      session_id: sessionId,
-      model_id: modelId,
-    }, undefined, { timeoutMs: REMOTE_SETTING_WRITE_TIMEOUT_MS });
-    return resp.model_id;
+    return (await this.updateSessionModelSelection(sessionId, modelId)).model_id;
   }
 
   async setSessionModelSelection(
@@ -765,21 +1131,7 @@ export class RemoteSessionManager {
     modelId: string,
     reasoningPreset: string | null,
   ): Promise<RemoteSessionModelSelection> {
-    const resp = await this.request<{
-      resp: string;
-      session_id: string;
-      model_id: string;
-      reasoning_preset: string | null;
-    }>({
-      cmd: 'set_session_model',
-      session_id: sessionId,
-      model_id: modelId,
-      reasoning_preset: reasoningPreset,
-    }, undefined, { timeoutMs: REMOTE_SETTING_WRITE_TIMEOUT_MS });
-    return {
-      model_id: resp.model_id,
-      reasoning_preset: resp.reasoning_preset ?? null,
-    };
+    return this.updateSessionModelSelection(sessionId, modelId, reasoningPreset);
   }
 
   private queueClients = new Map<string, HostDialogQueue>();
@@ -795,7 +1147,13 @@ export class RemoteSessionManager {
       queue = new HostDialogQueue(scope, sessionId, async request => {
         if (this.client.accountUserId !== account || this.controlTargetEpoch !== epoch) throw new Error('Queue target changed');
         if (!this.supportsHostCapability('dialog_queue_v1')) throw new Error('Host message queue is unsupported');
-        const response = await this.request<{ snapshot: QueueSnapshot }>({ cmd: 'dialog_queue', request }, target);
+        // Translate at the transport boundary so pre-fix outbox retries are
+        // repaired too, without rewriting stored drafts or their stable IDs.
+        const wireRequest = request.action === 'submit' ? {
+          ...request,
+          message: { ...request.message, agentType: remoteQueueAgentType(request.message.agentType) },
+        } : request;
+        const response = await this.request<{ snapshot: QueueSnapshot }>({ cmd: 'dialog_queue', request: wireRequest }, target);
         if (this.client.accountUserId !== account || this.controlTargetEpoch !== epoch) throw new Error('Queue target changed');
         return response.snapshot;
       });
@@ -816,6 +1174,20 @@ export class RemoteSessionManager {
       metadata?: Record<string, unknown>;
     }>,
   ): Promise<string> {
+    const target = this.client.getControlTargetSnapshot();
+    const needsReconciliation = await this.waitForSessionModelWrites(sessionId, target, true);
+    this.ensureControlTargetCurrent(target);
+    if (needsReconciliation) {
+      // A retired caller's epoch error does not invalidate this send. Confirm
+      // the host's final selection before submitting from the current target.
+      await this.getModelCatalog(sessionId);
+      this.ensureControlTargetCurrent(target);
+    }
+    // The idempotent queue and the legacy `send_message` are chosen from the
+    // host's advertised capabilities. An unknown snapshot must not fall through
+    // to the non-idempotent legacy command, so learn it first; a failed probe
+    // fails the send before anything is submitted.
+    await this.ensureHostCapabilitiesKnown(target);
     if (this.supportsHostCapability('dialog_queue_v1')) {
       const result = await this.dialogQueue(sessionId).submit({ content, agentType: agentType || 'Standard',
         attachments: (imageContexts ?? []).map(image => ({ kind: 'remote_image', id: image.id,
@@ -831,7 +1203,7 @@ export class RemoteSessionManager {
       content,
       agent_type: agentType || undefined,
       image_contexts: imageContexts && imageContexts.length > 0 ? imageContexts : undefined,
-    });
+    }, target);
     return resp.turn_id;
   }
 
@@ -1088,4 +1460,4 @@ export class RemoteSessionManager {
 
 }
 
-export { SessionSynchronizer } from './SessionSynchronizer';
+export { SessionSynchronizer, type SessionSyncState } from './SessionSynchronizer';

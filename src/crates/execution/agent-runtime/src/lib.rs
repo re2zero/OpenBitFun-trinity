@@ -13,8 +13,6 @@ pub mod channel_routing;
 pub mod checkpoint;
 #[cfg(feature = "agent-runtime")]
 pub mod compression_prefetch;
-#[cfg(feature = "agent-runtime")]
-pub mod context_profile;
 #[cfg(any(feature = "agent-runtime", feature = "definition-contracts"))]
 pub mod custom_agent;
 #[cfg(feature = "agent-runtime")]
@@ -55,6 +53,10 @@ pub mod prompt_suggestion;
 pub mod remote_file_delivery;
 #[cfg(feature = "agent-runtime")]
 pub mod review_read_receipt;
+#[cfg(feature = "agent-runtime")]
+pub mod router_context;
+#[cfg(feature = "agent-runtime")]
+pub mod router_summary_queue;
 #[cfg(feature = "agent-runtime")]
 pub mod runtime;
 #[cfg(feature = "agent-runtime")]

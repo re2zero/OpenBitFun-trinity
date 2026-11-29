@@ -42,9 +42,14 @@ describe('AgentCompanionDesktopPet styles', () => {
     const output = extractBlock(stylesheet, '&__bubble-output');
     const composerInput = extractBlock(stylesheet, '&__bubble-composer-input');
 
-    expect(bubble).toContain('background-color: var(--openbitfun-color-surface-raised);');
+    expect(bubble).toContain('background-color: color-mix(in srgb, var(--openbitfun-color-surface-raised) 80%, transparent);');
     expect(bubble).toContain('color: var(--openbitfun-color-content-primary);');
-    expect(status).toContain('color: var(--openbitfun-color-content-secondary);');
+    // Status words are drawn as a glyph; the text stays for assistive tech only.
+    expect(status).toContain('clip-path: inset(50%);');
+    expect(extractBlock(stylesheet, '&__bubble-state')).toContain('color: var(--_bubble-light);');
+    for (const state of ['running', 'waiting', 'attention', 'completed', 'error', 'interrupted']) {
+      expect(readSource()).toMatch(new RegExp(`\\n  ${state}: Lucide\\w+,`));
+    }
     expect(output).toContain('color: var(--openbitfun-color-content-secondary);');
     expect(composerInput).toContain('background: var(--openbitfun-color-field-background);');
     expect(composerInput).toContain('color: var(--openbitfun-color-content-primary);');
@@ -57,20 +62,52 @@ describe('AgentCompanionDesktopPet styles', () => {
     );
   });
 
-  it('layers translucent task-state colors over the opaque themed bubble surface', () => {
+  it('keeps the themed bubble background 20% transparent without fading its content', () => {
     const stylesheet = readStylesheet();
+    const bubble = extractBlock(stylesheet, '&__bubble');
 
-    for (const [selector, surfaceToken] of [
-      ['&__bubble--attention', '--openbitfun-color-status-warning-surface'],
-      ['&__bubble--waiting', '--openbitfun-color-status-warning-surface'],
-      ['&__bubble--completed', '--openbitfun-color-status-success-surface'],
-      ['&__bubble--error,\n  &__bubble--interrupted', '--openbitfun-color-status-danger-surface'],
+    expect(bubble).toContain('background-color: color-mix(in srgb, var(--openbitfun-color-surface-raised) 80%, transparent);');
+    expect(bubble).not.toMatch(/^\s*opacity\s*:/m);
+    expect(bubble).not.toMatch(/gradient\(|background-image:|backdrop-filter:/);
+    expect(bubble).toContain('var(--openbitfun-color-border-subtle)');
+    expect(bubble).toContain('var(--openbitfun-shadow-raised)');
+    expect(stylesheet).not.toContain('--_bubble-glow');
+
+    for (const [selector, contentToken] of [
+      ['&__bubble--attention', '--openbitfun-color-status-warning-content'],
+      ['&__bubble--waiting', '--openbitfun-color-status-warning-content'],
+      ['&__bubble--completed', '--openbitfun-color-status-success-content'],
+      ['&__bubble--error,\n  &__bubble--interrupted', '--openbitfun-color-status-danger-content'],
     ] as const) {
       const state = extractBlock(stylesheet, selector);
-      expect(state).toContain('background-image: linear-gradient(');
-      expect(state).toContain(`var(${surfaceToken})`);
-      expect(state).not.toContain(`background: var(${surfaceToken});`);
+      expect(state).toContain(`--_bubble-light: var(${contentToken});`);
+      expect(state).not.toMatch(/background(?:-color|-image)?:|gradient\(/);
     }
+  });
+
+  it('scrolls overflowing bubbles without drawing a scrollbar beside them', () => {
+    const source = readSource();
+    const bubbles = source.slice(
+      source.indexOf('<ScrollArea'),
+      source.indexOf('openbitfun-agent-companion-window__bubbles'),
+    );
+
+    expect(bubbles).toContain('scrollbarVisibility="hidden"');
+  });
+
+  it('shortens context-menu rows with menu tokens in compact density only', () => {
+    const stylesheet = readStylesheet();
+    const menu = extractBlock(stylesheet, '&__context-menu');
+    const compactMenu = extractBlock(stylesheet, ":where([data-density='compact']) &__context-menu");
+
+    expect(menu).not.toMatch(/--openbitfun-(?:overlay-menu-item-height|control-height-sm)\s*:/);
+    expect(compactMenu).toContain(
+      '--openbitfun-overlay-menu-item-height: var(--openbitfun-overlay-menu-heading-height);',
+    );
+    expect(compactMenu).toContain(
+      '--openbitfun-control-height-sm: var(--openbitfun-overlay-menu-heading-height);',
+    );
+    expect(`${menu}\n${compactMenu}`).not.toMatch(/height[\w-]*\s*:\s*\d+px/);
   });
 
   it('delegates context-menu foregrounds and interaction states to the public menu item', () => {

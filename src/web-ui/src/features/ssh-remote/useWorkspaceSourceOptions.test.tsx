@@ -2,13 +2,17 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { useWorkspaceSourceOptions, type WorkspaceConnectionPreset } from './useWorkspaceSourceOptions';
+import { useWorkspaceSourceOptions, workspacePresetHost, type WorkspaceConnectionPreset } from './useWorkspaceSourceOptions';
 import type { WorkspaceSource } from './workspaceSource';
 import { activateSurface, resetDeviceSurfaceForTest, surfaceIdForDevice } from '@/infrastructure/peer-device/deviceSurface';
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const api = vi.hoisted(() => ({ listSavedConnections: vi.fn(), listSSHConfigHosts: vi.fn(), listWslDistributions: vi.fn(), listDockerContainers: vi.fn() }));
 vi.mock('./sshApi', () => ({ sshApi: api }));
+const workspaceRecords = vi.hoisted(() => ({ opened: vi.fn(), recent: vi.fn() }));
+vi.mock('@/infrastructure/api/service-api/GlobalAPI', () => ({
+  globalAPI: { getOpenedWorkspaces: workspaceRecords.opened, getRecentWorkspaces: workspaceRecords.recent },
+}));
 vi.mock('@/infrastructure/i18n', () => {
   const t = (key: string) => key;
   return { useI18n: () => ({ t }) };
@@ -25,6 +29,8 @@ beforeEach(() => {
   vi.resetAllMocks(); resetDeviceSurfaceForTest();
   api.listSavedConnections.mockResolvedValue([]);
   api.listSSHConfigHosts.mockResolvedValue([]);
+  workspaceRecords.opened.mockResolvedValue([]);
+  workspaceRecords.recent.mockResolvedValue([]);
   api.listWslDistributions.mockResolvedValue({ supported: true, distributions: ['Ubuntu'] });
   api.listDockerContainers.mockResolvedValue([{ id: 'dev-id', name: 'dev', image: 'ubuntu', state: 'running' }]);
   host = document.createElement('div'); document.body.append(host); root = createRoot(host);
@@ -71,6 +77,7 @@ it('projects a host from a legacy container-only profile without overwriting the
   await render('ssh');
   expect(result.options).toHaveLength(1);
   const host = result.options[0].preset;
+  expect(result.options[0].savedConnectionId).toBeUndefined();
   expect(host).toMatchObject({ kind: 'saved', credentialConnectionId: 'legacy-container', connection: { host: 'old.test', port: 2222, container: undefined } });
   if (host.kind !== 'saved') throw new Error('Expected a host projection');
   expect(host.connection.id).not.toBe(legacy.id);
@@ -114,4 +121,59 @@ it('discards late discovery after a device switch', async () => {
   expect(result.options.map(option => option.label)).toEqual(['Ubuntu']);
   await act(async () => resolveOld({ supported: true, distributions: ['Old machine'] }));
   expect(result.options.map(option => option.label)).toEqual(['Ubuntu']);
+});
+
+it('resolves ~/.ssh/config ids against saved profiles so another port is never overwritten', async () => {
+  // Saved profile on port 2201 under the port-less legacy id; config entry for port 22.
+  api.listSavedConnections.mockResolvedValue([{
+    id: 'ssh-root@cluster', name: 'Node 1', host: 'cluster', port: 2201, username: 'root', authType: { type: 'Agent' },
+  }]);
+  api.listSSHConfigHosts.mockResolvedValue([{ host: 'cluster-main', hostname: 'cluster', port: 22, user: 'root', agent: true }]);
+  await render('ssh');
+  const preset = result.options.find(option => option.id === 'ssh-config:cluster-main')?.preset;
+  expect(preset).toMatchObject({ kind: 'sshConfig', connectionId: 'ssh-root@cluster#22' });
+  expect(workspacePresetHost(preset)?.id).toBe('ssh-root@cluster#22');
+});
+
+it('allows removal only for saved hosts outside SSH Config, including distinct ports', async () => {
+  const profile = { host: 'cluster', port: 22, username: 'root', authType: { type: 'Agent' } };
+  api.listSavedConnections.mockResolvedValue([
+    { ...profile, id: 'config-copy', name: 'Config copy' },
+    { ...profile, id: 'manual', name: 'Other port', port: 2201 },
+  ]);
+  api.listSSHConfigHosts.mockResolvedValue([
+    { host: 'cluster-main', hostname: 'cluster', user: 'root' },
+    { host: 'another', hostname: 'another.test', user: 'root' },
+  ]);
+  await render('ssh');
+  expect(result.options.map(({ id, savedConnectionId }) => ({ id, savedConnectionId }))).toEqual([
+    { id: 'config-copy', savedConnectionId: undefined },
+    { id: 'manual', savedConnectionId: 'manual' },
+    { id: 'ssh-config:another', savedConnectionId: undefined },
+  ]);
+});
+
+it('routes ~/.ssh/config entries to the dialog when saved profiles cannot be listed', async () => {
+  api.listSavedConnections.mockRejectedValue(new Error('offline'));
+  api.listSSHConfigHosts.mockResolvedValue([{ host: 'cluster-main', hostname: 'cluster', port: 22, user: 'root', agent: true }]);
+  await render('ssh');
+  const preset = result.options.find(option => option.id === 'ssh-config:cluster-main')?.preset;
+  expect(preset).toMatchObject({ kind: 'sshConfig' });
+  expect(preset && 'connectionId' in preset ? preset.connectionId : undefined).toBeUndefined();
+  // No connectable profile: the caller opens the connection dialog instead of a one-click connect.
+  expect(workspacePresetHost(preset)).toBeUndefined();
+});
+
+it('lists workspace records once per discovery pass, not once per ~/.ssh/config entry', async () => {
+  api.listSSHConfigHosts.mockResolvedValue([
+    { host: 'node-1', hostname: 'cluster', port: 2201, user: 'root', agent: true },
+    { host: 'node-2', hostname: 'cluster', port: 2202, user: 'root', agent: true },
+    { host: 'node-3', hostname: 'cluster', port: 2203, user: 'root', agent: true },
+  ]);
+  await render('ssh');
+  expect(result.options.map(option => option.preset).filter(preset => preset.kind === 'sshConfig')
+    .map(preset => 'connectionId' in preset ? preset.connectionId : undefined))
+    .toEqual(['ssh-root@cluster#2201', 'ssh-root@cluster#2202', 'ssh-root@cluster#2203']);
+  expect(workspaceRecords.opened).toHaveBeenCalledTimes(1);
+  expect(workspaceRecords.recent).toHaveBeenCalledTimes(1);
 });

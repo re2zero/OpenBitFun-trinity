@@ -58,7 +58,7 @@ Desktop bootstrap 和产品前端也不能反向定义公共主题值。
    组件差异；必须在 `appearanceTokenContract.ts` 中登记。
 3. **Product domain**：`--openbitfun-domain-*`。用于 Git lane、语言身份、syntax、inspector、工具类别等明确的
    专用语义；不得当作普通 UI 的备用色板。
-4. **Renderer payload**：Monaco、xterm、Mermaid、OpenBitFun Canvas 等第三方或专用渲染器的显式配置。
+4. **Renderer payload**：Monaco、xterm、Mermaid、GenUI 等第三方或专用渲染器的显式配置。
    它们有各自格式，不进入普通组件 CSS。
 
 Primitive/reference 色值只存在于主题 authoring、明确的主题 preset 或专用 renderer owner 中。普通组件
@@ -69,7 +69,7 @@ Primitive/reference 色值只存在于主题 authoring、明确的主题 preset 
 普通 UI 的状态色统一由设计系统定义。成功强调色引用 `color.codeChange.added`（`#1aa73e`），
 错误/危险强调色引用 `color.codeChange.removed`（`#ec221f`）；警告固定使用 `#ff8c00`，
 信息/进行中复用已有的清亮蓝 `ref.color.blue.550`（`#2e7eff`）。这组鲜明色相搭配淡着色背景，
-避免在不同页面或内置皮肤中混入灰绿、粉红和另一套橙黄色。
+避免在不同页面或内置主题中混入灰绿、粉红和另一套橙黄色。
 
 - `color.status.*.emphasis` 用于图标和短强调，与增删行等源色对齐。
 - `content` 从同一 emphasis 混入黑/白来保证长文本可读，`surface` 和 `border` 分别使用 10% 与 30% 着色。
@@ -77,8 +77,8 @@ Primitive/reference 色值只存在于主题 authoring、明确的主题 preset 
 - 三个新增 emphasis Token（info/success/danger）由 Icon、Alert、ConfirmDialog、StatusPill 和工具卡状态图标
   消费；它们区分图形强调与可读文本，不能用于重新建立局部色板。
 - 状态源文件保留 Token 引用和混色关系，主题构建将它们解析为 hex/RGBA，以便 CSS 与专用 renderer
-  使用同一结果。内置 Appearance 和 Installer 只选取这些状态值，不再接受私有状态色覆盖；Git 增删、暂存和
-  变更状态也由相同源色派生。第三方 Appearance 的现有 Token 名称与导入格式保持可读。
+  使用同一结果。内置主题和 Installer 只选取这些状态值，不再接受私有状态色覆盖；Git 增删、暂存和
+  变更状态也由相同源色派生。历史 Appearance 数据的 Token 名称与存储格式保持可读。
 
 新增颜色按以下顺序判断：
 
@@ -100,9 +100,18 @@ Primitive/reference 色值只存在于主题 authoring、明确的主题 preset 
 
 更新提醒与详情弹窗共用磨砂材质。暗色通过现有 surface、content、info 与 highlight Token 提亮底面，
 并用 `--openbitfun-component-update-material-cyan` 保留青色衬光；该组件 Token 复用公开浅色主题的
-accent，由 Web UI Appearance 提供默认值并接受皮肤覆盖。暗色全局 accent 为蓝色，无法同时表达
+accent，由 Web UI 主题层提供默认值。暗色全局 accent 为蓝色，无法同时表达
 青蓝两种材质色；其他组件的青色 Token 也不属于更新材质。该差异因此由更新组件的最小契约承载，
-不新增基础色。旧皮肤通过现有组合逻辑补齐默认值。
+不新增基础色。历史 Appearance 数据通过现有组合逻辑补齐默认值。
+
+Session Usage 的输入、输出数据系列使用 `--openbitfun-component-session-usage-input` 和
+`--openbitfun-component-session-usage-output`，分别引用对应明暗设计系统主题的蓝色信息强调色与紫色次强调色。
+产品主题的主、次强调色可能同时为黑灰色，不能保证数据系列的彩色区分。
+这两个最小组件令牌由 Appearance 统一提供，环形图、分段图和图例共用，不新增基础色。旧皮肤自动补齐，显式覆盖继续保留。
+Token 分段图将缓存命中与未命中归入输入分组：命中复用输入蓝色，未命中以同色与场景底色混合区分，输出保留紫色。
+上下文的其他分类复用 success、warning、danger 强调色，并使用 `color-mix()` 与输入/输出系列色组合区分，
+不增加基础色或图表组件令牌；图例文字与数值始终保留，颜色不作为唯一的信息来源。
+工具定义预览的折叠标题复用这组颜色，与场景底色混合成柔和背景；展开与收起均保留底色，正文维持场景底色。
 
 普通应用组件和页面必须满足：
 
@@ -182,7 +191,7 @@ Tokyo Night 使用夜靛外壳、storm 靛蓝内容与蓝紫浮层。Cyber 保�
 登记稳定 `id`、源码 root、颜色 owner 和审计引擎；新增目录不能依赖维护者再给 `package.json` 手写一段命令。
 当前注册表覆盖：
 
-- Web UI、`@openbitfun/ui`、Design Lab、Website、Mini App Market、Skin Market、Mobile Web 和 Installer。
+- Web UI、`@openbitfun/ui`、Design Lab、Website、Mini App Market、Mobile Web 和 Installer。
 - Desktop JavaScript 启动前页面、Native Mobile 比较预览、CLI/TUI。
 - HarmonyOS、Android、iOS 三端原生源码。
 - 全部 builtin/Demo MiniApp 及其内置 Skill reference mirror。
@@ -199,7 +208,7 @@ Tokyo Night 使用夜靛外壳、storm 靛蓝内容与蓝紫浮层。Cyber 保�
 
 ### Design Lab、Website、Market
 
-Design Lab、Website、Mini App Market 与 Skin Market 直接加载 `@openbitfun/theme-openbitfun/default.css`，通过
+Design Lab、Website 与 Mini App Market 直接加载 `@openbitfun/theme-openbitfun/default.css`，通过
 `data-openbitfun-design-system-root`、`data-color-scheme`、`data-contrast` 和 `data-density` 选择已发布主题。
 它们可以拥有布局和产品交互，但不得再维护本地 light/dark palette。
 
@@ -230,7 +239,7 @@ Native Mobile 预览的工具 chrome 消费 canonical `--openbitfun-*`；设备�
 ### HarmonyOS / Android / iOS
 
 原生移动端不加载 Web CSS，也不复制 `@openbitfun/theme-openbitfun`。它们的唯一跨平台视觉事实 owner 是
-`src/apps/mobile/design-system/tokens/mobile-tokens.json`：
+[src/apps/mobile/design-system/tokens/mobile-tokens.json](https://github.com/openBitFun/OpenBitFun-Mobile/tree/main/src/apps/mobile/design-system/tokens/mobile-tokens.json)：
 
 - 颜色名称按语义登记，例如 content、surface、status、scrim、media control 和 shadow；不得使用 `green`、
   `red`、`white` 之类数值或外观名称充当公共 API。
@@ -359,3 +368,10 @@ pnpm run check:web
 
 完成目标不是“色值数量最少”，而是每个颜色只有一个权威 owner、每个消费方只依赖稳定语义、每次回退都能
 被自动门禁准确阻断。
+
+### 项目图标识别色
+
+`color.identity.project.*` 定义用户选择的八种项目识别色，复用主题 reference 色阶并分别映射浅色和深色模式。
+状态、全局强调色和助手身份色各有独立含义，不能用它们隐式定义项目色板。Web UI 与 mobile-web 只消费这组
+canonical 变量。自定义 HEX 是经校验的用户内容，只作用于图标绘制区域；选中态、展开箭头和焦点标识继续使用
+系统 Token。自定义图片保持原色。不得通过放宽颜色审计 baseline 允许组件自建色板。

@@ -765,6 +765,7 @@ mod tests {
             interruption_reason: None,
         };
         let turn = crate::service::session::DialogTurnData {
+            published_figures: Default::default(),
             turn_id: "assistant-message".to_string(),
             turn_index: 0,
             session_id: "session-a".to_string(),
@@ -792,6 +793,7 @@ mod tests {
                 provider_id: Some("provider-a".to_string()),
                 model_config_id: Some("model-a".to_string()),
                 effective_model_name: None,
+                routing: None,
                 first_chunk_ms: None,
                 first_visible_output_ms: None,
                 stream_duration_ms: None,

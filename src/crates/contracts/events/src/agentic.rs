@@ -22,6 +22,16 @@ where
     }
 }
 
+/// Observable selection facts for one logical round; not a billing estimate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelRoutingDecision {
+    pub route: String,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AgenticEventPriority {
     Critical = 0, // Immediately send (error, cancellation)
@@ -82,6 +92,27 @@ pub struct DeepReviewQueueState {
     pub max_queue_wait_seconds: Option<u64>,
     #[serde(default)]
     pub session_concurrency_high: bool,
+}
+
+/// Workspace binding of the session that owns a Turn. A surface that has not
+/// loaded the session (remote control, a bot, another device) uses it to
+/// attribute the Turn to its owning workspace instead of guessing one.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionWorkspaceBinding {
+    /// Execution root of the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    /// Main project root that owns persistence for the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_workspace_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_target: Option<SessionExecutionTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_connection_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_ssh_host: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +203,9 @@ pub enum AgenticEvent {
         original_user_input: Option<String>,
         /// Image metadata JSON for UI rendering (id, name, data_url, mime_type, image_path)
         user_message_metadata: Option<serde_json::Value>,
+        /// Owning workspace of the session. Absent from older hosts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_binding: Option<SessionWorkspaceBinding>,
     },
 
     /// Low-frequency linking event that associates a hidden subagent session
@@ -313,6 +347,8 @@ pub enum AgenticEvent {
         model_config_id: String,
         /// Provider model name sent on the request.
         effective_model_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        routing: Option<ModelRoutingDecision>,
     },
 
     /// Emitted as soon as an automatic retry supersedes one model attempt.
@@ -521,6 +557,26 @@ pub enum ToolEventData {
         #[serde(flatten)]
         identity: ToolEventIdentity,
         params: String,
+    },
+    /// Decoded source delta from a historical GenerativeUI tool or an older peer.
+    GenUIStream {
+        #[serde(flatten)]
+        identity: ToolEventIdentity,
+        message_id: String,
+        seq: u64,
+        format: String,
+        text: String,
+        reset: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        library_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        library_revision: Option<u64>,
     },
     Queued {
         #[serde(flatten)]
@@ -776,6 +832,7 @@ impl ToolEventData {
         match self {
             Self::EarlyDetected { identity }
             | Self::ParamsPartial { identity, .. }
+            | Self::GenUIStream { identity, .. }
             | Self::Queued { identity, .. }
             | Self::Waiting { identity, .. }
             | Self::Started { identity, .. }
@@ -815,6 +872,7 @@ impl ToolEventData {
 
             Self::EarlyDetected { .. }
             | Self::ParamsPartial { .. }
+            | Self::GenUIStream { .. }
             | Self::Queued { .. }
             | Self::Waiting { .. }
             | Self::Progress { .. }
@@ -999,6 +1057,31 @@ mod tests {
 
         assert_eq!(json["duration_ms"], 120);
         assert_eq!(json["execution_ms"], 90);
+    }
+
+    #[test]
+    fn native_genui_stream_event_serializes_decoded_source_delta() {
+        let event = ToolEventData::GenUIStream {
+            identity: ToolEventIdentity::direct("tool-genui", "GenerativeUI"),
+            message_id: "tool-genui".to_string(),
+            seq: 3,
+            format: "openui-lang".to_string(),
+            text: "root = Text(\"Hello\")".to_string(),
+            reset: false,
+            app_id: Some("app-1".to_string()),
+            title: Some("Hello".to_string()),
+            template: Some("openbitfun.app".to_string()),
+            library_id: Some("openbitfun.composable.v1".to_string()),
+            library_revision: Some(2),
+        };
+
+        let json = serde_json::to_value(&event).expect("serialize genui stream event");
+        assert_eq!(json["event_type"], "GenUIStream");
+        assert_eq!(json["format"], "openui-lang");
+        assert_eq!(json["seq"], 3);
+        assert_eq!(json["text"], "root = Text(\"Hello\")");
+        assert_eq!(json["app_id"], "app-1");
+        assert_eq!(json["library_revision"], 2);
     }
 
     #[test]

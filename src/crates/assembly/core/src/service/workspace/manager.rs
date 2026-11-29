@@ -13,7 +13,8 @@ pub use openbitfun_runtime_ports::RelatedPath;
 use openbitfun_services_core::workspace_identity::{
     canonical_ssh_connection_id, canonicalize_local_workspace_root,
     local_workspace_stable_storage_id, normalize_local_workspace_root_for_stable_id,
-    normalize_remote_workspace_path, remote_workspace_stable_id, LOCAL_WORKSPACE_SSH_HOST,
+    normalize_remote_workspace_path, remote_workspace_stable_id_for_connection,
+    LOCAL_WORKSPACE_SSH_HOST,
 };
 
 use serde::{Deserialize, Serialize};
@@ -190,6 +191,10 @@ pub struct WorkspaceOpenOptions {
     pub scan_options: ScanOptions,
     pub auto_set_current: bool,
     pub add_to_recent: bool,
+    /// When `true` (default for explicit folder opens), opening an already-open
+    /// project workspace promotes it to the first project slot. Selection by ID,
+    /// legacy upgrade paths, and background SSH restore pass `false`.
+    pub promote_if_opened: bool,
     pub workspace_kind: WorkspaceKind,
     pub assistant_id: Option<String>,
     pub display_name: Option<String>,
@@ -211,6 +216,7 @@ impl Default for WorkspaceOpenOptions {
             scan_options: ScanOptions::default(),
             auto_set_current: true,
             add_to_recent: true,
+            promote_if_opened: true,
             workspace_kind: WorkspaceKind::Normal,
             assistant_id: None,
             display_name: None,
@@ -359,7 +365,7 @@ impl WorkspaceInfoRuntimeExt for WorkspaceInfo {
                         "Remote workspace requires a non-empty sshHost in the current OpenBitFun format",
                     )
                 })?;
-            options
+            let connection_id = options
                 .remote_connection_id
                 .as_deref()
                 .map(str::trim)
@@ -377,7 +383,11 @@ impl WorkspaceInfoRuntimeExt for WorkspaceInfo {
                     root_path.display()
                 )));
             }
-            let expected_id = remote_workspace_stable_id(ssh_host, &normalized_root);
+            let expected_id = remote_workspace_stable_id_for_connection(
+                ssh_host,
+                Some(connection_id),
+                &normalized_root,
+            );
             let supplied_id = options
                 .stable_workspace_id
                 .as_ref()
@@ -1067,7 +1077,11 @@ impl WorkspaceManager {
                 }
             }
             if keep_opened {
-                self.ensure_workspace_open(&workspace_id);
+                if options.promote_if_opened {
+                    self.promote_workspace_open(&workspace_id);
+                } else {
+                    self.ensure_workspace_open(&workspace_id);
+                }
             }
             if options.auto_set_current {
                 self.set_current_workspace_with_recent_policy(
@@ -1252,7 +1266,15 @@ impl WorkspaceManager {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string)
-            .or_else(|| host.map(|host| remote_workspace_stable_id(host, &path_norm)))?;
+            .or_else(|| {
+                host.map(|host| {
+                    remote_workspace_stable_id_for_connection(
+                        host,
+                        options.remote_connection_id.as_deref(),
+                        &path_norm,
+                    )
+                })
+            })?;
         self.workspaces.get(&stable).filter(|workspace| {
             workspace.workspace_kind == WorkspaceKind::Remote
                 && normalize_remote_workspace_path(&workspace.root_path.to_string_lossy())
@@ -1458,9 +1480,16 @@ impl WorkspaceManager {
     }
 
     fn find_next_workspace_id_after_close(&self, preferred_kind: &WorkspaceKind) -> Option<String> {
-        let same_kind = self
-            .opened_workspace_ids
+        // The opened list keeps the user's arrangement, so recency comes from
+        // the recent lists: the most recently used opened workspace wins.
+        let mut by_recency = self
+            .recent_workspaces
             .iter()
+            .chain(self.recent_assistant_workspaces.iter())
+            .filter(|id| self.opened_workspace_ids.contains(id))
+            .chain(self.opened_workspace_ids.iter());
+        let same_kind = by_recency
+            .clone()
             .find(|id| {
                 self.workspaces
                     .get(id.as_str())
@@ -1480,14 +1509,83 @@ impl WorkspaceManager {
             return None;
         }
 
-        self.opened_workspace_ids.first().cloned()
+        by_recency.next().cloned()
     }
 
-    /// Ensures a workspace stays in the opened list.
+    /// Ensures a workspace is in the opened list. A newly opened workspace goes
+    /// to the front of its section (projects skip leading assistants); an
+    /// already opened one keeps its place, so activating a workspace never
+    /// reorders the list users arrange (recency lives in the recent list).
     fn ensure_workspace_open(&mut self, workspace_id: &str) {
-        self.opened_workspace_ids.retain(|id| id != workspace_id);
+        if self
+            .opened_workspace_ids
+            .iter()
+            .any(|id| id == workspace_id)
+        {
+            return;
+        }
+        let is_assistant = self
+            .workspaces
+            .get(workspace_id)
+            .is_some_and(|workspace| workspace.workspace_kind == WorkspaceKind::Assistant);
+        let insert_at = if is_assistant {
+            0
+        } else {
+            self.opened_workspace_ids
+                .iter()
+                .position(|id| {
+                    self.workspaces.get(id).is_none_or(|workspace| {
+                        workspace.workspace_kind != WorkspaceKind::Assistant
+                    })
+                })
+                .unwrap_or(self.opened_workspace_ids.len())
+        };
         self.opened_workspace_ids
-            .insert(0, workspace_id.to_string());
+            .insert(insert_at, workspace_id.to_string());
+    }
+
+    /// Ensures a workspace is open and, when it is a project workspace, places
+    /// it at the front of the project slots while leaving assistant slots in place.
+    fn promote_workspace_open(&mut self, workspace_id: &str) {
+        let is_assistant = self
+            .workspaces
+            .get(workspace_id)
+            .is_some_and(|workspace| workspace.workspace_kind == WorkspaceKind::Assistant);
+        if is_assistant
+            || !self
+                .opened_workspace_ids
+                .iter()
+                .any(|id| id == workspace_id)
+        {
+            self.ensure_workspace_open(workspace_id);
+            return;
+        }
+
+        let workspaces = &self.workspaces;
+        let mut projects: Vec<String> = self
+            .opened_workspace_ids
+            .iter()
+            .filter(|id| {
+                id.as_str() != workspace_id
+                    && workspaces.get(*id).is_none_or(|workspace| {
+                        workspace.workspace_kind != WorkspaceKind::Assistant
+                    })
+            })
+            .cloned()
+            .collect();
+        projects.insert(0, workspace_id.to_string());
+
+        let mut project_iter = projects.into_iter();
+        for slot in &mut self.opened_workspace_ids {
+            let is_project_slot = workspaces
+                .get(slot.as_str())
+                .is_none_or(|workspace| workspace.workspace_kind != WorkspaceKind::Assistant);
+            if is_project_slot {
+                if let Some(next) = project_iter.next() {
+                    *slot = next;
+                }
+            }
+        }
     }
 
     /// Returns manager statistics.
@@ -1680,6 +1778,130 @@ mod tests {
         );
     }
 
+    #[test]
+    fn activating_an_opened_workspace_keeps_the_opened_order() {
+        let mut manager = super::WorkspaceManager::new(super::WorkspaceManagerConfig::default());
+        manager.opened_workspace_ids = vec!["a".into(), "b".into(), "c".into()];
+        manager.ensure_workspace_open("c");
+        assert_eq!(manager.opened_workspace_ids, vec!["a", "b", "c"]);
+        manager.ensure_workspace_open("d");
+        assert_eq!(manager.opened_workspace_ids, vec!["d", "a", "b", "c"]);
+    }
+
+    #[tokio::test]
+    async fn closing_the_current_workspace_activates_the_most_recently_used_one() {
+        use super::{WorkspaceInfo, WorkspaceInfoRuntimeExt, WorkspaceKind, WorkspaceOpenOptions};
+
+        let mut manager = super::WorkspaceManager::new(super::WorkspaceManagerConfig::default());
+        let options = WorkspaceOpenOptions {
+            workspace_kind: WorkspaceKind::Remote,
+            remote_connection_id: Some("ssh-recent".into()),
+            remote_ssh_host: Some("remote.example".into()),
+            auto_set_current: false,
+            ..Default::default()
+        };
+        let mut ids = Vec::new();
+        for root in ["/srv/a", "/srv/b", "/srv/c"] {
+            let workspace = WorkspaceInfo::new_without_worktree(root.into(), options.clone())
+                .await
+                .unwrap();
+            ids.push(workspace.id.clone());
+            manager.workspaces.insert(workspace.id.clone(), workspace);
+        }
+        manager.opened_workspace_ids = ids.clone();
+        manager.recent_workspaces = vec![ids[2].clone(), "closed".into(), ids[0].clone()];
+        assert_eq!(
+            manager.find_next_workspace_id_after_close(&WorkspaceKind::Remote),
+            Some(ids[2].clone())
+        );
+        manager.recent_workspaces.clear();
+        assert_eq!(
+            manager.find_next_workspace_id_after_close(&WorkspaceKind::Remote),
+            Some(ids[0].clone())
+        );
+    }
+
+    #[tokio::test]
+    async fn port_scoped_connections_open_distinct_workspaces_beside_legacy_records() {
+        use super::{
+            remote_workspace_stable_id_for_connection, RemoteConnectionRebind, WorkspaceKind,
+            WorkspaceManager, WorkspaceManagerConfig, WorkspaceOpenOptions,
+        };
+        use openbitfun_services_core::workspace_identity::remote_workspace_stable_id;
+
+        let mut manager = WorkspaceManager::new(WorkspaceManagerConfig::default());
+        let open = |connection_id: &str| WorkspaceOpenOptions {
+            workspace_kind: WorkspaceKind::Remote,
+            remote_connection_id: Some(connection_id.into()),
+            remote_ssh_host: Some("cluster.example".into()),
+            remote_connection_rebind: RemoteConnectionRebind::Reject,
+            ..Default::default()
+        };
+
+        // A record created by an older build (port-less id, any port) keeps
+        // the host + root stable id byte-for-byte.
+        let legacy = manager
+            .open_workspace_with_options("/srv/app".into(), open("ssh-root@cluster.example"))
+            .await
+            .unwrap();
+        assert_eq!(
+            legacy.id,
+            remote_workspace_stable_id("cluster.example", "/srv/app")
+        );
+
+        // Nodes behind the same address on other ports are separate
+        // workspaces instead of a rebind conflict on the legacy record.
+        let node_a = manager
+            .open_workspace_with_options("/srv/app".into(), open("ssh-root@cluster.example#2201"))
+            .await
+            .unwrap();
+        let node_b = manager
+            .open_workspace_with_options("/srv/app".into(), open("ssh-root@cluster.example#2202"))
+            .await
+            .unwrap();
+        assert_eq!(
+            node_a.id,
+            remote_workspace_stable_id_for_connection(
+                "cluster.example",
+                Some("ssh-root@cluster.example#2201"),
+                "/srv/app"
+            )
+        );
+        assert_ne!(node_a.id, legacy.id);
+        assert_ne!(node_b.id, legacy.id);
+        assert_ne!(node_a.id, node_b.id);
+        assert_eq!(
+            manager
+                .get_workspace(&legacy.id)
+                .unwrap()
+                .remote_ssh_connection_id(),
+            Some("ssh-root@cluster.example")
+        );
+        assert_eq!(
+            node_a
+                .metadata
+                .get("sshHost")
+                .and_then(|value| value.as_str()),
+            Some("cluster.example"),
+            "sshHost metadata keeps the plain host"
+        );
+
+        // A supplied id that ignores the port scope is still rejected.
+        let mismatched = manager
+            .open_workspace_with_options(
+                "/srv/other".into(),
+                WorkspaceOpenOptions {
+                    stable_workspace_id: Some(remote_workspace_stable_id(
+                        "cluster.example",
+                        "/srv/other",
+                    )),
+                    ..open("ssh-root@cluster.example#2201")
+                },
+            )
+            .await;
+        assert!(mismatched.is_err());
+    }
+
     #[tokio::test]
     async fn remote_workspace_reopen_rebinds_connection_only_with_an_allowed_reason() {
         use super::{
@@ -1795,6 +2017,79 @@ mod tests {
         assert_eq!(
             WorkspaceIdentity::collect_changed_fields(Some(&previous), Some(&current)),
             vec!["avatar".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn opening_project_promotes_to_first_project_slot_without_moving_assistants() {
+        use super::{
+            WorkspaceInfo, WorkspaceInfoRuntimeExt, WorkspaceKind, WorkspaceManager,
+            WorkspaceManagerConfig, WorkspaceOpenOptions,
+        };
+
+        let temp = tempfile::tempdir().expect("temp assistant dir");
+        let mut manager = WorkspaceManager::new(WorkspaceManagerConfig::default());
+        let assistant = WorkspaceInfo::new_without_worktree(
+            temp.path().to_path_buf(),
+            WorkspaceOpenOptions {
+                workspace_kind: WorkspaceKind::Assistant,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        manager
+            .workspaces
+            .insert(assistant.id.clone(), assistant.clone());
+        manager.opened_workspace_ids = vec![assistant.id.clone()];
+
+        let remote = |promote_if_opened: bool| WorkspaceOpenOptions {
+            workspace_kind: WorkspaceKind::Remote,
+            remote_connection_id: Some("ssh-dev".into()),
+            remote_ssh_host: Some("dev.example".into()),
+            promote_if_opened,
+            ..Default::default()
+        };
+
+        let proj_a = manager
+            .open_workspace_with_options("/srv/proj-a".into(), remote(true))
+            .await
+            .unwrap();
+        let proj_b = manager
+            .open_workspace_with_options("/srv/proj-b".into(), remote(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.opened_workspace_ids,
+            vec![assistant.id.clone(), proj_b.id.clone(), proj_a.id.clone()]
+        );
+
+        // Background restore (`promote_if_opened: false`) preserves existing order.
+        manager
+            .open_workspace_with_options("/srv/proj-a".into(), remote(false))
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.opened_workspace_ids,
+            vec![assistant.id.clone(), proj_b.id.clone(), proj_a.id.clone()]
+        );
+
+        // Explicit open (`promote_if_opened: true`) moves proj-a to the first project slot,
+        // keeping the leading assistant untouched.
+        manager
+            .open_workspace_with_options("/srv/proj-a".into(), remote(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.opened_workspace_ids,
+            vec![assistant.id.clone(), proj_a.id.clone(), proj_b.id.clone()]
+        );
+
+        // Ordinary activation keeps existing order.
+        manager.set_active_workspace(&proj_b.id).unwrap();
+        assert_eq!(
+            manager.opened_workspace_ids,
+            vec![assistant.id.clone(), proj_a.id.clone(), proj_b.id.clone()]
         );
     }
 }

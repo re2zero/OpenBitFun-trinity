@@ -66,6 +66,8 @@ pub struct ListPersistedSessionsPageRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<openbitfun_services_core::session::page::SessionCatalogQuery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_external_discovery: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_connection_id: Option<String>,
@@ -151,7 +153,10 @@ pub struct ExportSessionTranscriptRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchReferenceableSessionsRequest {
-    pub query: String,
+    /// Omit the query to browse recent sessions. An explicit blank query is
+    /// still an empty search for legacy callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
     #[serde(default = "default_session_reference_search_limit")]
     pub limit: usize,
 }
@@ -233,6 +238,12 @@ pub struct GetSessionUsageReportRequest {
     pub remote_ssh_host: Option<String>,
     #[serde(default = "default_include_hidden_subagents")]
     pub include_hidden_subagents: bool,
+    #[serde(default)]
+    pub include_system_prompt_preview: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_preview_category: Option<openbitfun_core_types::UsageContextCategory>,
+    #[serde(default)]
+    pub context_estimate: Option<openbitfun_core_types::UsageContextEstimateRequest>,
 }
 
 fn default_include_hidden_subagents() -> bool {
@@ -363,7 +374,7 @@ pub async fn search_session_content(
         })
 }
 
-/// Search lightweight persisted metadata across open local and SSH
+/// Browse or search lightweight persisted metadata across open local and SSH
 /// workspaces. This deliberately never loads dialog turns or generates a
 /// transcript; that work happens only when the selected message is dispatched.
 #[tauri::command]
@@ -372,8 +383,8 @@ pub async fn search_referenceable_sessions(
     runtime: State<'_, DesktopRuntimeContext>,
     app_state: State<'_, AppState>,
 ) -> Result<Vec<SessionReferenceCandidate>, String> {
-    let query = request.query.trim().to_lowercase();
-    if query.is_empty() {
+    let query = request.query.map(|query| query.trim().to_lowercase());
+    if query.as_deref() == Some("") {
         return Ok(Vec::new());
     }
     let limit = request.limit.clamp(1, 30);
@@ -419,7 +430,9 @@ pub async fn search_referenceable_sessions(
                 || scheduler.as_ref().is_some_and(|scheduler| {
                     scheduler.is_session_busy_or_queued(&session.session_id)
                 })
-                || !session.session_name.to_lowercase().contains(&query)
+                || query
+                    .as_ref()
+                    .is_some_and(|query| !session.session_name.to_lowercase().contains(query))
             {
                 continue;
             }
@@ -461,6 +474,7 @@ pub async fn list_persisted_sessions_page(
             request.limit,
             request.session_ids.as_deref(),
             request.query.as_ref(),
+            request.refresh_external_discovery.unwrap_or(false),
         )
         .await
         .map_err(|error| {
@@ -553,6 +567,9 @@ pub async fn get_session_usage_report(
             ),
             request.session_id,
             request.include_hidden_subagents,
+            request.include_system_prompt_preview,
+            request.context_preview_category,
+            request.context_estimate,
         )
         .await
         .map_err(|error| {
@@ -916,7 +933,24 @@ pub async fn delete_all_archived_sessions(
 
 #[cfg(test)]
 mod catalog_request_tests {
-    use super::ListPersistedSessionsPageRequest;
+    use super::{ListPersistedSessionsPageRequest, SearchReferenceableSessionsRequest};
+
+    #[test]
+    fn session_reference_request_distinguishes_browsing_from_legacy_search() {
+        for query in ["Docs", ""] {
+            let legacy = serde_json::json!({"query": query, "limit": 30});
+            let request: SearchReferenceableSessionsRequest =
+                serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(request.query.as_deref(), Some(query));
+            assert_eq!(serde_json::to_value(request).unwrap(), legacy);
+        }
+
+        let browse = serde_json::json!({"limit": 30});
+        let request: SearchReferenceableSessionsRequest =
+            serde_json::from_value(browse.clone()).unwrap();
+        assert!(request.query.is_none());
+        assert_eq!(serde_json::to_value(request).unwrap(), browse);
+    }
 
     #[test]
     fn session_catalog_request_preserves_legacy_payload_and_optional_query() {
@@ -932,5 +966,32 @@ mod catalog_request_tests {
             serde_json::from_value(current.clone()).unwrap();
         assert_eq!(request.query.as_ref().unwrap().workspace_id, "main");
         assert_eq!(serde_json::to_value(request).unwrap(), current);
+        current["refresh_external_discovery"] = serde_json::json!(true);
+        let request: ListPersistedSessionsPageRequest =
+            serde_json::from_value(current.clone()).unwrap();
+        assert_eq!(request.refresh_external_discovery, Some(true));
+        assert_eq!(serde_json::to_value(request).unwrap(), current);
+    }
+}
+
+#[cfg(test)]
+mod context_estimate_request_tests {
+    use super::*;
+
+    #[test]
+    fn current_context_estimate_preserves_legacy_request_defaults() {
+        let legacy = serde_json::json!({"session_id": "session-1", "workspace_id": "workspace-1"});
+        let request: GetSessionUsageReportRequest = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(request.context_estimate.is_none());
+        assert!(request.include_hidden_subagents);
+        let mut current = legacy;
+        current["context_estimate"] =
+            serde_json::json!({"includeContents": true, "contextOnly": true});
+        let request: GetSessionUsageReportRequest = serde_json::from_value(current).unwrap();
+        let restored: GetSessionUsageReportRequest =
+            serde_json::from_value(serde_json::to_value(request).unwrap()).unwrap();
+        let options = restored.context_estimate.unwrap();
+        assert!(options.include_contents);
+        assert!(options.context_only);
     }
 }

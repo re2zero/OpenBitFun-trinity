@@ -49,10 +49,13 @@
   },
   "subscriptionAuth": {
     "sectionTitle": "Subscription accounts",
-    "sectionDescription": "Connect Codex, Antigravity, OpenCode, xAI, Hermes, or ZCode subscriptions",
+    "sectionDescription": "Connect Codex, OpenCode, xAI, Hermes, or ZCode subscriptions",
     "rescan": "Refresh status",
     "import": "Use as model",
     "login": "Sign in",
+    "loginTitle": "{{provider}} sign-in",
+    "backToProviders": "Back to providers",
+    "cancelAndBack": "Cancel sign-in and go back",
     "browserLogin": "Browser sign-in",
     "deviceLogin": "Device-code sign-in",
     "cancel": "Cancel",
@@ -63,13 +66,15 @@
     "refreshFailed": "Refresh failed: {{error}}",
     "loginSuccess": "Signed in",
     "loginFailed": "Sign-in failed: {{error}}",
-    "peerLoginRequiresLocalDevice": "Antigravity sign-in must be completed on the device running OpenBitFun. Switch to that device and sign in there.",
+    "peerLoginRequiresLocalDevice": "Antigravity subscription sign-in is no longer supported. Existing configurations are preserved.",
     "logoutSuccess": "Signed out",
     "logoutCleanupPending": "Signed out. Credential cleanup is pending and will retry automatically.",
     "logoutFailed": "Sign-out failed: {{error}}",
     "userCodeHint": "Enter this code in the browser: {{code}}",
     "openUrlManually": "Could not open the browser automatically. Open this URL manually: {{url}}",
     "expiresAt": "Authorization valid until {{time}}",
+    "expiresIn": "Authorization expires in {{time}}",
+    "authorizationExpired": "Authorization expired",
     "tokenValid": "Connected",
     "notSignedIn": "Not signed in",
     "label": "Authentication",
@@ -77,7 +82,7 @@
     "chooseRegionHint": "Select the platform where you have a Coding Plan subscription.",
     "products": {
       "codex": "Codex",
-      "antigravity": "Antigravity",
+      "antigravity": "Antigravity (removed)",
       "opencode": "OpenCode",
       "grok": "Grok",
       "hermes": "Hermes",
@@ -86,24 +91,28 @@
       "zcode": "ZCode"
     },
     "details": {
-      "codex": "ChatGPT subscription",
-      "antigravity": "Google subscription",
-      "opencode": "Console · Zen",
-      "grok": "SuperGrok subscription",
-      "hermes": "Nous Portal subscription",
+      "codex": "ChatGPT",
+      "antigravity": "Removed · subscription import is no longer supported",
+      "opencode": "Zen",
+      "grok": "SuperGrok",
+      "hermes": "Nous Portal",
       "workbuddy": "Removed · vendor no longer supports sign-in",
       "workbuddy_ai": "Removed · international",
-      "zcode": "GLM Coding Plan"
+      "zcode": "GLM Coding"
     },
     "regions": {
-      "zai": "Z.ai",
+      "zai": "Z.ai (International)",
       "bigmodel": "BigModel (China)"
+    },
+    "regionsShort": {
+      "zai": "Global",
+      "bigmodel": "China"
     },
     "options": {
       "opencode": "OpenCode",
       "apiKey": "API Key",
       "codex": "Codex",
-      "antigravity": "Antigravity",
+      "antigravity": "Antigravity (removed)",
       "grok": "Grok",
       "hermes": "Hermes",
       "workbuddy": "WorkBuddy (removed)",
@@ -138,8 +147,13 @@
     "logoutNoAffectedModels": "No model configuration currently uses this subscription account.",
     "logoutConsequence": "Model configurations will not be deleted. Sign in to the same subscription account again to resume using them.",
     "confirmLogout": "Sign out",
+    "forget": "Remove account",
+    "forgetConfirmTitle": "Remove this signed-out account?",
+    "forgetConsequence": "This account is not signed in, so removing it only deletes the retained identity and its row. Model configurations stay, and signing in again recreates the account.",
+    "confirmForget": "Remove account",
+    "forgetSuccess": "Subscription account removed",
     "openCodeRemoved": "OpenCode Console OAuth supports Zen only. Select API key and enter a Go key. Your existing model configuration is preserved.",
-    "retiredProvider": "WorkBuddy subscriptions were removed because the vendor no longer allows subscription access. Your configuration and credentials are preserved; create an API key provider to keep using these models.",
+    "retiredProvider": "This subscription provider was removed because subscription access is no longer supported. Your configuration and credentials are preserved; create an API key provider to keep using these models.",
     "editorDescription": "Models from this service share the signed-in subscription account",
     "accountLabel": "Account",
     "accountAuthentication": "Subscription account",
@@ -228,7 +242,55 @@
     "urlHint": "Official API URL pre-filled, modify if using proxy or private deployment",
     "formatHint": "Automatically selected based on provider, usually no need to change"
   },
+  "magpie": {
+    "description": "Connect to Magpie and add models.",
+    "connect": "Detect Magpie",
+    "keyHint": "Keep the default for local connections. Use a Magpie key for remote or Docker connections.",
+    "manage": "Manage models",
+    "addConnection": "Another gateway",
+    "address": "Gateway address",
+    "key": "Gateway key",
+    "detect": "Detect",
+    "refresh": "Refresh models",
+    "manual": "Configure manually",
+    "hostHint": "localhost refers to the connected remote device.",
+    "search": "Search Magpie models",
+    "imported": "Added",
+    "routingGroup": "Magpie routing group",
+    "missing": "Unavailable",
+    "missingHint": "These models are missing from Magpie. Your saved settings are kept.",
+    "poolHint": "Added models can be set as defaults or included in model pools.",
+    "importSelected": "Add {{count}} models",
+    "saveConnection": "Save connection",
+    "close": "Collapse",
+    "states": {
+      "idle": "Not checked",
+      "checking": "Connecting…",
+      "ready": "Magpie detected",
+      "empty": "Magpie detected, but no models yet. Enable models in Magpie, then refresh.",
+      "unreachable": "Magpie not detected. Make sure it is running.",
+      "accessDenied": "Access denied. Check the key and Magpie sharing settings.",
+      "unrecognized": "This address is not a Magpie service.",
+      "catalogError": "Magpie detected, but the model list failed to load. Try again.",
+      "invalidAddress": "Enter an http:// or https:// address without credentials or query parameters.",
+      "unsupported": "Detection is unavailable on this device. Update OpenBitFun or configure manually.",
+      "failed": "The operation failed. Reopen model settings and try again.",
+      "saved": "Saved."
+    },
+    "contextTooSmall": "Requires at least 32,000 context tokens",
+    "invalidLimits": "Unsupported model limits",
+    "discard": "Cancel"
+  },
   "providers": {
+    "magpie": {
+      "name": "Magpie",
+      "description": "Models and routing groups from your Magpie gateway",
+      "urlOptions": {
+        "openai": "Magpie gateway",
+        "responses": "Magpie gateway",
+        "anthropic": "Magpie gateway"
+      }
+    },
     "opencode-zen": {
       "name": "OpenCode Zen",
       "description": "OpenCode models with free access and pay-as-you-go API keys."
@@ -241,8 +303,16 @@
       "name": "OpenBitFun Service",
       "description": "OpenBitFun Model Platform",
       "urlOptions": {
-        "default": "Anthropic Format",
-        "openai": "OpenAI Compatible Format - Default"
+        "default": "Official API",
+        "openai": "Official API"
+      }
+    },
+    "openai": {
+      "name": "OpenAI",
+      "description": "OpenAI GPT and reasoning models",
+      "urlOptions": {
+        "default": "Official API",
+        "chatCompletions": "Official API"
       }
     },
     "gemini": {
@@ -257,52 +327,52 @@
       "name": "MiniMax",
       "description": "MiniMax series models",
       "urlOptions": {
-        "default": "China - Anthropic Format - Default",
-        "openai": "China - OpenAI Compatible",
-        "intl": "Global - Anthropic Format",
-        "intlOpenai": "Global - OpenAI Compatible"
+        "default": "China - Default",
+        "openai": "China",
+        "intl": "Global",
+        "intlOpenai": "Global"
       }
     },
     "xiaomi": {
       "name": "Xiaomi MiMo",
       "description": "Xiaomi MiMo models. API and Token Plan keys are separate.",
       "urlOptions": {
-        "default": "API - OpenAI Chat Completions - Default",
-        "responses": "API - OpenAI Responses",
-        "anthropic": "API - Anthropic Messages",
-        "tokenPlan": "China - Token Plan - OpenAI",
-        "tokenPlanAnthropic": "China - Token Plan - Anthropic"
+        "default": "API - Default",
+        "responses": "API",
+        "anthropic": "API",
+        "tokenPlan": "China - Token Plan",
+        "tokenPlanAnthropic": "China - Token Plan"
       }
     },
     "moonshot": {
       "name": "Moonshot AI",
       "description": "Moonshot Kimi series models",
       "urlOptions": {
-        "default": "China - OpenAI Format - Default",
-        "anthropic": "China - Anthropic Format",
-        "intl": "Global - OpenAI Format",
-        "intlAnthropic": "Global - Anthropic Format",
+        "default": "China - Default",
+        "anthropic": "China",
+        "intl": "Global",
+        "intlAnthropic": "Global",
         "kimiForCoding": "Kimi For Coding plan (models: k3 / kimi-for-coding)",
-        "kimiForCodingAnthropic": "Kimi For Coding plan - Anthropic Format"
+        "kimiForCodingAnthropic": "Kimi For Coding plan"
       }
     },
     "deepseek": {
       "name": "DeepSeek",
       "description": "DeepSeek series models",
       "urlOptions": {
-        "default": "OpenAI Format - Default",
-        "anthropic": "Anthropic Format"
+        "default": "Official API - Default",
+        "anthropic": "Official API"
       }
     },
     "zhipu": {
       "name": "Zhipu AI",
       "description": "Zhipu AI GLM series models",
       "urlOptions": {
-        "default": "China - OpenAI Format - Default",
-        "anthropic": "China - Anthropic Format",
+        "default": "China - Default",
+        "anthropic": "China",
         "codingPlan": "China - Coding Plan",
-        "intl": "Global (Z.AI) - OpenAI Format",
-        "intlAnthropic": "Global (Z.AI) - Anthropic Format",
+        "intl": "Global (Z.AI)",
+        "intlAnthropic": "Global (Z.AI)",
         "intlCodingPlan": "Global (Z.AI) - Coding Plan"
       }
     },
@@ -310,10 +380,10 @@
       "name": "Qwen",
       "description": "Alibaba Cloud Bailian Model Platform",
       "urlOptions": {
-        "default": "China - OpenAI Format - Default",
-        "intl": "Global (International) - OpenAI Format",
+        "default": "China - Default",
+        "intl": "Global (International)",
         "codingPlan": "China - Coding Plan",
-        "codingPlanAnthropic": "China - Coding Plan - Anthropic Format",
+        "codingPlanAnthropic": "China - Coding Plan",
         "intlCodingPlan": "Global - Coding Plan"
       }
     },
@@ -330,9 +400,9 @@
       "name": "SiliconFlow",
       "description": "SiliconFlow Model Platform",
       "urlOptions": {
-        "default": "China - OpenAI Format - Default",
-        "anthropic": "China - Anthropic Format",
-        "intl": "Global - OpenAI Format"
+        "default": "China - Default",
+        "anthropic": "China",
+        "intl": "Global"
       }
     },
     "nvidia": {
@@ -385,6 +455,7 @@
     "modelSelection": "Select Models",
     "modelNameHint": "GLM-ASR uses glm-asr, other speech models use their corresponding model names",
     "baseUrl": "API URL",
+    "baseUrlPlaceholder": "https://api.example.com/v1",
     "resolvedUrlLabel": "Request URL: ",
     "forceUrlHint": "Append # to force use the exact URL you entered",
     "apiKey": "API Key",
@@ -393,6 +464,8 @@
     "provider": "Request Format",
     "providerPlaceholder": "Select request format",
     "contextWindow": "Context Window Size",
+    "maxImagesPerRequest": "Images per request",
+    "maxImagesPerRequestHint": "Optional limit on the number of images sent in one request, including conversation history and tool results. Leave blank to apply no additional limit.",
     "contextWindowHint": "Determines when context is compacted; may be lower than the model's supported limit",
     "contextWindowLongWarning": "Context above 400K may reduce quality. Around 300K is recommended.",
     "maxTokens": "Max Output Tokens",
@@ -425,14 +498,14 @@
     "configTitle": "Reasoning settings",
     "dialogTitle": "Reasoning settings · {{provider}} · {{model}}",
     "catalogSource": "Reasoning preset source",
-    "catalogAuto": "Auto-detect",
+    "catalogAuto": "Match presets automatically",
     "catalogModelsDev": "Use explicit models.dev model",
     "catalogDisabled": "Custom presets only",
-    "catalogAutoTooltip": "Uses precise presets for recognized models, then offers manual generic on, off, and low/medium/high controls when no projection matches. Custom presets are also included.",
+    "catalogAutoTooltip": "Matches presets by the configured provider and model without probing the server. Generic options for unrecognized services are manual and unverified; they do not establish server support. Custom presets remain available",
     "catalogModelsDevTooltip": "Uses the reasoning presets of a specific models.dev provider and model. Choose this when the configured model name is an alias or a compatible gateway requires an explicit binding.",
-    "catalogDisabledTooltip": "Disables generated presets from models.dev and adapter fallbacks. Only your custom presets remain available.",
+    "catalogDisabledTooltip": "Stops automatic preset generation. Custom presets and the custom request body still apply. Choosing Follow server default does not clear explicit fields in the request body",
     "catalogSummary": {
-      "auto": "Auto-detect",
+      "auto": "Match presets automatically",
       "modelsDev": "Explicit models.dev",
       "disabled": "Custom only"
     },
@@ -449,8 +522,8 @@
     "catalogModelCustomValueHint": "Use custom model ID",
     "defaultBehavior": "Default reasoning",
     "defaultPreset": "Default preset",
-    "auto": "Auto (model default)",
-    "autoShort": "Auto",
+    "auto": "Follow server default",
+    "autoShort": "Server default",
     "generatedTitle": "Generated presets",
     "unavailableTitle": "Some models.dev presets are unavailable",
     "unavailableDescription": "The current API format, {{format}}, cannot reliably apply these presets: {{presets}}. Refer to your provider's official documentation and configure the required fields with Request body patch (JSON Merge Patch) in a custom preset.",
@@ -499,7 +572,7 @@
   },
   "proxy": {
     "enable": "Enable Proxy",
-    "enableHint": "When enabled, all AI requests are sent through the proxy (requires a OpenBitFun restart)",
+    "enableHint": "With the address left empty, requests follow the operating system proxy, such as the system proxy a local proxy agent sets. With an address and the switch on, every AI request uses that proxy; an address with the switch off forces a direct connection.",
     "url": "Proxy URL",
     "urlPlaceholder": "http://127.0.0.1:7890 or socks5://127.0.0.1:1080",
     "urlHint": "Supports HTTP/HTTPS/SOCKS5 proxy, format: protocol://address:port",
@@ -577,9 +650,9 @@
   "draftClose": {
     "title": "Keep this editing draft?",
     "message": "These changes have not been written to the model configuration. Keeping the draft will not run a connection test, and you can resume it when you reopen this editor.",
-    "keepAndClose": "Keep draft and close",
-    "discard": "Discard changes",
-    "continueEditing": "Continue editing",
+    "keepAndClose": "Keep draft",
+    "discard": "Discard",
+    "continueEditing": "Keep editing",
     "discardDraft": "Discard draft",
     "retainedHint": "The model editing draft is retained and has not been written to the active configuration."
   },
@@ -627,6 +700,9 @@
     "connectionTestMessages": {
       "toolCallsNotDetected": "This test did not detect any tool calls, so tool calling could not be verified this time.",
       "imageInputCheckFailed": "The connection succeeded, but the image input check failed.",
+      "reasoningEffortRejected": "The provider rejected the reasoning-effort setting; check this model's Reasoning settings or custom request body, use a supported value or remove explicit reasoning parameters to follow server default",
+      "reasoningEffortValueRejected": "The provider rejected reasoning_effort={{value}}; check this model's Reasoning settings or custom request body, use a supported value or remove explicit reasoning parameters to follow server default",
+      "reasoningEffortValueRejectedWithSupported": "The provider rejected reasoning_effort={{value}}; reported supported values: {{supported}}; check this model's Reasoning settings or custom request body, use a supported value or remove explicit reasoning parameters to follow server default",
       "tlsOrCertificateIssue": "The connection failure may be related to SSL/TLS certificate verification. Check corporate proxies, self-signed certificates, system root certificates, or network interception. If you trust this network environment, you can enable \"Skip SSL Certificate Verification\" in this model's Advanced Settings, but it reduces HTTPS security.",
       "proxyIssue": "The connection failure may be related to proxy or tunnel configuration. Check global proxy settings, proxy authentication, HTTPS CONNECT support, and whether the current network can reach this model API endpoint.",
       "networkIssue": "The request failed while being sent, before any HTTP response was received. Check network connectivity, DNS, proxy, firewall, and certificate settings. In corporate proxy or self-signed certificate environments, you may also need to review \"Skip SSL Certificate Verification\" in Advanced Settings."
@@ -673,6 +749,10 @@
   },
   "advancedSettings": {
     "title": "Advanced Settings",
+    "maxImagesPerRequest": {
+      "label": "Images per request",
+      "hint": "Optional limit on the number of images sent in one request, including conversation history and tool results. Leave blank to apply no additional limit."
+    },
     "inlineThinkInText": {
       "label": "Parse <think> Tags In Text",
       "hint": "Display content inside <think>...</think> tags as reasoning"
@@ -708,14 +788,24 @@
       "validJson": "JSON format is valid",
       "mergeHint": "Custom fields will override corresponding fields in the default request body"
     },
-    "description": "Adapt requests and responses to service-specific requirements; keep the defaults if unsure"
+    "description": "Adapt requests and responses to service-specific requirements; keep the defaults if unsure",
+    "responses": {
+      "transportLabel": "Responses transport",
+      "transportHint": "Applies to Responses requests. Models can override provider defaults. WebSocket errors are reported without switching to HTTP.",
+      "contextLabel": "Context sending",
+      "contextHint": "HTTP sends full context. WebSocket incremental mode reuses a completed response and sends full context when recovery is required. Response storage stays disabled.",
+      "full": "Full context",
+      "incremental": "Incremental context",
+      "unsupported": "This host does not support Responses WebSocket settings. Update the host to configure them.",
+      "reset": "Use provider settings"
+    }
   },
   "providersDescription": "Manage endpoints, authentication, and the models sharing each connection",
   "editSettingsTitle": "Model parameters",
   "editProviderSettingsTitle": "Service connection",
   "sections": {
-    "acquisition": "Add or import models",
-    "selectionModes": "Model selection modes",
+    "acquisition": "Model sources",
+    "selectionModes": "Smart mode",
     "pool": "All models",
     "more": "More settings"
   },
@@ -728,17 +818,20 @@
     "subscriptions": "Subscriptions",
     "importedSummary": "{{models}} models imported from {{providers}} services",
     "noneImported": "No subscriptions imported yet",
-    "import": "Import",
+    "addSubscription": "Add subscription",
     "importTitle": "Import subscriptions",
     "loadFailed": "Could not load subscriptions. Retry to refresh; existing model configurations are retained.",
-    "noServices": "No subscriptions are available to import on this host"
+    "noServices": "No subscriptions are available to import on this host",
+    "more": "More",
+    "noSignedInAccounts": "No signed-in accounts"
   },
   "selectionModes": {
+    "unavailable": "Not available yet",
     "smart": "Smart mode",
     "smartHint": "Powered by OpenBitFun adaptive routing and collaborative multi-model reasoning to improve cost efficiency and task performance.",
     "battery": "Battery mode",
     "batteryHint": "Multi-source model pooling and failover automatically hand off when quota is exhausted or a connection fails.",
-    "unavailable": "Not available yet"
+    "configure": "Configure smart mode"
   },
   "pool": {
     "manageConnections": "Manage connections",
@@ -770,6 +863,97 @@
     "acknowledge": "Got it"
   },
   "editConfiguredProviderSubtitle": "Update the API address, key, and models for this provider",
+  "billing": {
+    "title": "Billing",
+    "details": "Billing details",
+    "unknown": "Unknown",
+    "api": "API · pay per token",
+    "subscription": "Subscription / Coding Plan",
+    "method": "Billing method",
+    "account": "Account or plan label",
+    "accountPlaceholder": "For your reference; do not enter credentials",
+    "currency": "Currency",
+    "rateUnit": "Price per 1 million tokens. Leave unknown prices blank; zero means free.",
+    "input": "Uncached input",
+    "output": "Output",
+    "cacheRead": "Cached input",
+    "source": "Source / plan terms",
+    "sourcePlaceholder": "Your provider’s price page, invoice or plan description",
+    "quoteHint": "These are rates you enter for this provider configuration, not a verified bill. A model name does not establish your account’s price.",
+    "routingScopeHint": "Quotes and comparisons cover this configuration's base channel only. Backup channels and other pooled accounts may have different rates; their actual charges remain unknown.",
+    "subscriptionAuthHint": "This configuration uses account sign-in. Sign-in alone does not establish its plan, quota or overage terms.",
+    "apiAuthHint": "This configuration uses an API key. API keys may also use a Coding Plan; confirm the billing method with your provider.",
+    "quotaUnknown": "Remaining quota, renewal time and overage charges are unknown. Subscription fees are not converted to per-token prices.",
+    "stale": "The provider, model or credentials changed. Check these rates before confirming them again.",
+    "reviewRequired": "Needs review",
+    "updated": "User-entered rates updated: {{date}}",
+    "saveFailed": "Could not save. The connection, model or billing details may have changed. Close and reopen to load the latest configuration.",
+    "save": "Save billing details",
+    "cancel": "Cancel",
+    "edit": "Edit rates",
+    "fastHigher": "For this example, the fast model costs more than the primary model. It may still be faster, but will not necessarily save money.",
+    "currencyMismatch": "The currencies differ. Costs are not compared without a confirmed exchange rate.",
+    "comparable": "Prices are compared at the same example usage. Actual charges depend on the request and your account.",
+    "incomplete": "Actual prices are not fully known. Primary and fast describe roles, not which costs less.",
+    "estimate": "Primary {{primary}} · Fast {{fast}}",
+    "noPolicy": "These details are advisory. They do not enforce a budget or authorize paid fallback.",
+    "unsupported": "This saved billing format is not supported. The original record is preserved; update the app before editing it.",
+    "compactHigher": "Fast costs more · Estimate",
+    "compactCurrency": "Different currencies",
+    "compactComparable": "View cost estimates",
+    "compactUnknown": "Pricing unconfirmed",
+    "economyHigher": "For this example, the economy model costs more than the primary model. Check the channel rates or choose another economy model.",
+    "economyIncomplete": "Actual prices are not yet confirmed. Economy describes the goal of reducing cost; savings depend on channel rates and your account’s charges.",
+    "economyEstimate": "Primary {{primary}} · Economy {{fast}}",
+    "compactEconomyHigher": "Economy costs more · Estimate"
+  },
+  "router": {
+    "notOpen": "Not available yet",
+    "title": "Smart mode settings",
+    "service": "Router service model",
+    "serviceHint": "Add an API service supporting the classifier protocol in model settings, then select it here; ordinary chat models and Coding Plans may not support it",
+    "protocol": "Router compatibility",
+    "protocolLogprobs": "Standard Router (token logprobs)",
+    "protocolClassifier": "Classifier Router",
+    "protocolUnknown": "Unsupported profile: {{protocol}}",
+    "protocolUnsupported": "This execution host does not support the selected Router profile; upgrade it or choose Standard Router",
+    "classifierHint": "Reads classifier probabilities from the router field and sends requests one at a time",
+    "timeout": "Timeout (seconds)",
+    "timeoutInvalid": "Enter a positive timeout in seconds",
+    "summary": "Auxiliary summaries",
+    "summaryHint": "Uses the economy model to summarize routing history and incurs additional model calls",
+    "on": "On",
+    "off": "Off",
+    "unconfigured": "Not configured",
+    "status": "Status",
+    "connected": "Router service connected",
+    "connectionChecks": {
+      "router": "Router service",
+      "checking": "Checking…",
+      "connected": "Connected",
+      "failed": "Connection failed",
+      "unconfigured": "No available model configured"
+    },
+    "connectionFailures": {
+      "protocol": "Check that the Router compatibility profile matches the service response",
+      "authentication": "Router authentication failed; check the API key and service permissions",
+      "addressOrModel": "Check the Router service address and model name; the endpoint or model may not exist",
+      "rateLimited": "Router requests are rate limited; wait and retry",
+      "serviceUnavailable": "The Router service is temporarily unavailable; wait and retry",
+      "http": "The Router returned an unsuccessful HTTP response; check service settings and retry",
+      "network": "The Router could not be reached or timed out; check the service, network, and timeout settings"
+    },
+    "notReady": "Router not ready",
+    "unsupported": "This execution host does not support smart routing",
+    "tokenBudgetUnsupported": "This execution host still requires a tokenizer file; upgrade it before configuring smart routing",
+    "checkFailed": "Smart mode could not be checked; check the Router service and try again",
+    "loadFailed": "Could not load smart-mode settings; close and retry",
+    "saveFailed": "Could not save smart-mode settings; please retry",
+    "configurationChanged": "Model selections changed elsewhere; reopen this window to review them before saving or checking",
+    "manageModels": "Manage services and models",
+    "test": "Save and test connection",
+    "save": "Save"
+  },
   "pools": {
     "empty": "No model pools yet",
     "title": "Model pools",
@@ -863,5 +1047,15 @@
     "noCandidates": "No eligible backup models",
     "mode": "Routing",
     "modeHint": "Automatic switching tries the backups in order after a failure; a fixed choice only uses that channel and never switches."
+  },
+  "btwModel": {
+    "title": "Side questions",
+    "label": "Default model",
+    "inherit": "Inherit parent session",
+    "pool": "Model pool: {{name}}",
+    "unavailable": "Saved selection is unavailable — choose another model or inherit",
+    "unsupported": "This host does not support side-question model defaults.",
+    "failed": "Could not load or save the side-question model setting. Your saved choice is retained.",
+    "retry": "Retry"
   }
 }

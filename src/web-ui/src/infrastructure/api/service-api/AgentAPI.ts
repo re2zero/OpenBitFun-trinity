@@ -244,11 +244,18 @@ export type PermissionRequestEvent =
 
 export interface CompactSessionRequest {
   sessionId: string;
+  turnId?: string;
   /** Workspace identity; authoritative when present. Paths below are IO projections. */
   workspaceId?: string;
   workspacePath?: string;
   remoteConnectionId?: string;
   remoteSshHost?: string;
+}
+
+export interface CompactSessionResponse {
+  success: boolean;
+  message: string;
+  turnId?: string;
 }
 
  
@@ -326,6 +333,8 @@ export interface SessionViewRestoreTiming {
 }
 
 export interface RestoreSessionViewResponse {
+  /** Explicit execution authority/capability; absent on older hosts. */
+  executionProjection?: 'acp';
   session: SessionInfo;
   turns: DialogTurnData[];
   /** Absent when talking to an older Peer Host. */
@@ -456,6 +465,28 @@ export interface EnsureAssistantBootstrapResponse {
   detail?: string;
 }
 
+export interface ModelRoutingStatus {
+  apiVersion: number;
+  /** Product availability must be explicitly advertised; absent on older hosts. */
+  available?: boolean;
+  mode: string;
+  defaultMode: string;
+  ready: boolean;
+  connected: boolean | null;
+  /** Router-only probe failure; older hosts may only provide the general issue. */
+  connectionIssue?: string | null;
+  issue: string | null;
+  summaryEnabled: boolean;
+  /** Explicit execution-host capability for Router budgeting without a tokenizer file. */
+  estimatedTokenBudgetSupported?: boolean;
+  /** Explicit classifier wire profiles supported by this execution host. */
+  routerProtocols?: string[];
+  /** Legacy response field; current hosts omit this retired control. */
+  subagentModel?: string;
+}
+export type ModelRoutingStatusRequest = Partial<Pick<UpdateSessionModelRequest,
+  'sessionId' | 'workspaceId' | 'workspacePath' | 'remoteConnectionId' | 'remoteSshHost' | 'includeInternal'>> & { probe?: boolean };
+
 export interface UpdateSessionModelRequest {
   sessionId: string;
   modelName: string;
@@ -466,6 +497,7 @@ export interface UpdateSessionModelRequest {
   remoteConnectionId?: string;
   remoteSshHost?: string;
   includeInternal?: boolean;
+  routingMode?: 'manual' | 'smart';
 }
 
 /** `ask` | `auto_approve` | `full_access`; `null` clears the session override. */
@@ -586,6 +618,8 @@ export interface ListBackgroundCommandActivitiesResponse {
 
  
 export interface ModeInfo {
+  /** Present when the host honored includeSubagentCounts. */
+  manageableSubagentCount?: number;
   id: string;
   name: string;
   description: string;
@@ -779,6 +813,7 @@ export interface ModelRoundStartedEvent extends AgenticEvent {
   modelConfigId?: string;
   /** Provider model name sent on the request. */
   effectiveModelName?: string;
+  routing?: import('@/shared/types/session-history').ModelRoutingDecision;
 }
 
 export interface AcpContextUsageUpdatedEvent extends AgenticEvent {
@@ -837,9 +872,9 @@ export class AgentAPI {
     }
   }
 
-  async compactSession(request: CompactSessionRequest): Promise<{ success: boolean; message: string }> {
+  async compactSession(request: CompactSessionRequest): Promise<CompactSessionResponse> {
     try {
-      return await api.invoke<{ success: boolean; message: string }>('compact_session', { request });
+      return await api.invoke<CompactSessionResponse>('compact_session', { request });
     } catch (error) {
       throw createTauriCommandError('compact_session', error, request);
     }
@@ -1245,6 +1280,10 @@ export class AgentAPI {
     } catch (error) {
       throw createTauriCommandError('ensure_coordinator_session', error, request);
     }
+  }
+
+  async getModelRoutingStatus(request: ModelRoutingStatusRequest = {}): Promise<ModelRoutingStatus> {
+    return api.invoke<ModelRoutingStatus>('get_model_routing_status', { request }, { retries: 0 });
   }
 
   async updateSessionModel(request: UpdateSessionModelRequest): Promise<void> {
@@ -1717,11 +1756,14 @@ export class AgentAPI {
   
 
    
-  async getAvailableModes(request: { workspaceId?: string } = {}): Promise<ModeInfo[]> {
+  async getAvailableModes(request: { workspaceId?: string; includeSubagentCounts?: boolean } = {}): Promise<ModeInfo[]> {
     try {
       if (request.workspaceId !== undefined && !request.workspaceId.trim()) throw new Error('Workspace identity is unresolved');
       return translateAgentIdentityFields(await invokePrepared<ModeInfo[]>('get_available_modes', async () => ({
-        request: request.workspaceId !== undefined ? await workspaceIdRequest(request.workspaceId, 'workspacePath') : {},
+        request: {
+          ...(request.workspaceId !== undefined ? await workspaceIdRequest(request.workspaceId, 'workspacePath') : {}),
+          ...(request.includeSubagentCounts ? { includeSubagentCounts: true } : {}),
+        },
       })), 'canonical');
     } catch (error) {
       throw createTauriCommandError('get_available_modes', error);

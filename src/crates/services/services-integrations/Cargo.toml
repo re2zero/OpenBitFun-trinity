@@ -11,6 +11,7 @@ name = "openbitfun_services_integrations"
 crate-type = ["rlib"]
 
 [dependencies]
+zstd = { workspace = true, optional = true }
 pulldown-cmark = { workspace = true, optional = true }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -36,18 +37,17 @@ chrono = { workspace = true, optional = true }
 dunce = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
+glob = { workspace = true, optional = true }
 fs2 = { workspace = true, optional = true }
 git2 = { workspace = true, optional = true }
 hostname = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
-minisign-verify = { version = "0.2", optional = true }
 libc = { workspace = true, optional = true }
 local-ip-address = { workspace = true, optional = true }
 mac_address = { workspace = true, optional = true }
 md5 = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
-oxc = { workspace = true, optional = true }
 qrcode = { workspace = true, features = ["image", "svg"], optional = true }
 rand = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
@@ -63,7 +63,7 @@ sse-stream = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
-tokio-tungstenite = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, default-features = true, optional = true }
 sioc = { workspace = true, optional = true }
 urlencoding = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
@@ -75,7 +75,6 @@ russh = { workspace = true, optional = true }
 russh-sftp = { workspace = true, optional = true }
 russh-keys = { workspace = true, optional = true }
 shellexpand = { workspace = true, optional = true }
-ssh_config = { workspace = true, optional = true }
 terminal-core = { path = "../terminal", optional = true }
 x25519-dalek = { workspace = true, optional = true }
 
@@ -110,15 +109,7 @@ models-dev = [
     "tokio/time",
     "windows",
 ]
-browser-control = ["anyhow", "openbitfun-services-core/process-runtime", "openbitfun-services-core/tls-provider", "dirs", "reqwest", "reqwest/json", "reqwest/rustls-no-provider", "thiserror", "tokio/time"]
-canvas-runtime = [
-    "dep:openbitfun-product-domains",
-    "oxc",
-    "sha2",
-    "tokio/fs",
-    "urlencoding",
-    "uuid",
-]
+browser-control = ["anyhow", "openbitfun-services-core/process-runtime", "openbitfun-services-core/tls-provider", "dirs", "reqwest", "reqwest/json", "reqwest/rustls-no-provider", "thiserror", "tokio/rt", "tokio/time"]
 deep-research = [
     "anyhow",
     "async-trait",
@@ -215,8 +206,8 @@ account-identity = [
 ]
 miniapp-market = [
     "account-identity",
+    "dep:openbitfun-product-domains",
     "openbitfun-services-core/tls-provider",
-    "openbitfun-product-domains/appearance-market",
     "openbitfun-services-core/credential-vault",
     "openbitfun-services-core/product-identity",
     "chrono",
@@ -271,6 +262,7 @@ hook-import = [
     "uuid",
 ]
 remote-connect = [
+    "dep:zstd",
     "dep:sioc",
     "dep:pulldown-cmark",
     "fs2",
@@ -363,19 +355,14 @@ remote-ssh-concrete = [
     "async-trait",
     "base64",
     "dep:openbitfun-core-types",
-    "openbitfun-services-core/tls-provider",
     "dep:openbitfun-runtime-ports",
+    "dep:openbitfun-services-core",
     "chrono",
     "dirs",
-    "minisign-verify",
     "rand",
-    "reqwest",
-    "reqwest/rustls-no-provider",
-    "reqwest/stream",
     "russh",
     "russh-sftp",
     "russh-keys",
-    "semver",
     "shellexpand",
     "ssh_config",
     "terminal-core",
@@ -469,6 +456,7 @@ script-tool-runtime = [
 ]
 ptc-runtime = [
     "async-trait",
+    "dep:openbitfun-core-types",
     "openbitfun-runtime-ports/ptc-runtime",
     "process-tree",
     "tokio/io-util",
@@ -492,7 +480,6 @@ web-tools = [
 product-full = [
     "models-dev",
     "browser-control",
-    "canvas-runtime",
     "deep-research",
     "file-watch",
     "function-agents",
@@ -510,7 +497,7 @@ product-full = [
     "workspace-search",
 ]
 skillhub = ["openbitfun-services-core/tls-provider", "reqwest", "reqwest/json", "reqwest/query", "reqwest/rustls-no-provider", "reqwest/stream", "zip", "tempfile", "tokio/fs", "tokio/io-util"]
-ssh_config = ["dep:ssh_config"]
+ssh_config = ["dep:glob"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

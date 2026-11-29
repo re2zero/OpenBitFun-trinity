@@ -1,6 +1,7 @@
 use super::{common, OpenAIMessageConverter};
 use crate::client::sse::execute_sse_request;
 use crate::client::{AIClient, StreamResponse};
+use crate::providers::reasoning::{self, ReasoningApiFormat};
 use crate::providers::shared;
 use crate::stream::handle_responses_stream;
 use crate::trace::ModelExchangeTraceConfig;
@@ -27,7 +28,7 @@ fn short_hash(value: &str) -> &str {
     value.get(..12).unwrap_or(value)
 }
 
-fn prompt_cache_key_hash(request_body: &serde_json::Value) -> Option<String> {
+pub(crate) fn prompt_cache_key_hash(request_body: &serde_json::Value) -> Option<String> {
     request_body
         .get("prompt_cache_key")
         .and_then(serde_json::Value::as_str)
@@ -79,7 +80,7 @@ fn ensure_reasoning_summary_opt_in(request_body: &mut serde_json::Value) {
 }
 
 fn compile_reasoning_action(
-    preset: &ReasoningPresetDescriptor,
+    _preset: &ReasoningPresetDescriptor,
     action: &ReasoningPresetAction,
     body: &mut serde_json::Value,
 ) -> Result<bool> {
@@ -91,18 +92,18 @@ fn compile_reasoning_action(
             body["reasoning"] = serde_json::json!({ "effort": value, "summary": "auto" });
             Ok(true)
         }
-        ReasoningPresetAction::Toggle { enabled }
-            if shared::is_generic_reasoning_preset(preset) =>
-        {
-            body["reasoning"] = serde_json::json!({
-                "effort": if *enabled { "medium" } else { "none" },
-                "summary": "auto"
-            });
-            Ok(true)
-        }
-        ReasoningPresetAction::Toggle { .. } | ReasoningPresetAction::BudgetTokens { .. } => {
-            Ok(false)
-        }
+        ReasoningPresetAction::Toggle { enabled } => reasoning::compile_format_fallback(
+            ReasoningApiFormat::OpenAiResponses,
+            &ReasoningPresetAction::Toggle { enabled: *enabled },
+            body,
+            None,
+        ),
+        ReasoningPresetAction::BudgetTokens { value } => reasoning::compile_format_fallback(
+            ReasoningApiFormat::OpenAiResponses,
+            &ReasoningPresetAction::BudgetTokens { value: *value },
+            body,
+            None,
+        ),
         ReasoningPresetAction::RequestPatch { .. } => {
             unreachable!("patches are compiled by shared code")
         }
@@ -335,6 +336,20 @@ pub(crate) async fn send_stream(
 
     let compatibility = crate::providers::opencode::FreeTools::prepare(client, &mut request_body)?;
 
+    crate::client::responses_websocket::validate(client)?;
+    if client.config.responses.unwrap_or_default().transport
+        == openbitfun_core_types::responses::ResponsesTransport::Websocket
+    {
+        return crate::client::responses_websocket::send(
+            client,
+            request_body,
+            request_context,
+            trace,
+        )
+        .await
+        .map(|response| compatibility.wrap(response));
+    }
+
     execute_sse_request(
         Some(client),
         "Responses API",
@@ -386,6 +401,7 @@ mod tests {
             format: "responses".to_string(),
             context_window: 128_000,
             max_tokens: None,
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             inline_think_in_text: false,
@@ -394,6 +410,7 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
         })
     }
 
@@ -515,8 +532,10 @@ mod tests {
     fn attaches_runtime_prompt_cache_key_after_custom_body_merge() {
         let client = test_client();
         let request_context = ModelRequestContext {
+            conversation_scope: None,
             prompt_cache_route_key: Some("lineage-1".to_string()),
             output_schema: None,
+            ..Default::default()
         };
         let request_body = build_request_body_with_context(
             &client,
@@ -537,8 +556,10 @@ mod tests {
             "properties": { "summary": { "type": "string" } }
         });
         let request_context = ModelRequestContext {
+            conversation_scope: None,
             prompt_cache_route_key: None,
             output_schema: Some(schema.clone()),
+            ..Default::default()
         };
         let request_body = build_request_body_with_context(
             &test_client(),

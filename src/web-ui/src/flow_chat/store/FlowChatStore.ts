@@ -1,8 +1,10 @@
 import { workspaceManager } from '@/infrastructure/services/business/workspaceManager';
+import { isOutcomeUnknownError } from '@/infrastructure/api/errors/TauriCommandError';
 import { forgetAgentCanvasSession, removeBtwSessionFromAgentCanvas } from '@/app/components/panels/content-canvas/stores/canvasStore';
 import { resolveLegacySessionWorkspace } from '@/infrastructure/api/service-api/legacyWorkspaceCompatibility';
 import { projectUserQuestionTiming } from '../utils/userQuestionTiming';
 import { externalHistoryFromMetadata } from '../utils/externalHistory';
+import { shouldIncludeInternalSession } from '../utils/internalSession';
 import { isExternalSessionEcosystem } from '@/shared/types/external-session';
 /**
  * Flow Chat global state store
@@ -35,6 +37,7 @@ import {
 import { createLogger } from '@/shared/utils/logger';
 import { canonicalAgentId } from '@/shared/agents/identity';
 import { optimisticTurnAdoptionKey } from '../utils/optimisticTurnAdoption';
+import { finishSubmittedMessagePreview } from '../services/submittedMessagePresentation';
 import {
   isRemoteTraceContext,
   markPhaseAfterAnimationFrames,
@@ -43,13 +46,15 @@ import {
 import { elapsedMs, nowMs } from '@/shared/utils/timing';
 import { normalizeRemoteSessionScope } from '@/shared/utils/remoteSessionScope';
 import { isSurfaceReconcileEnabled } from '@/infrastructure/peer-device/deviceSurfaceReconcile';
-import { persistedMayWriteTurn } from '@/flow_chat/session-stream/SessionStream';
+import { adoptHostSettledTurn, persistedMayWriteTurn } from '@/flow_chat/session-stream/SessionStream';
 import { SessionRecordReplica, type SessionRecord } from '@/flow_chat/session-stream/SessionRecordReplica';
 import { RelaySessionHistory } from '../services/RelaySessionHistory';
 import { stateMachineManager } from '../state-machine';
 import { estimateRetainedBytes, resourceBudget } from '@/shared/utils/resourceBudget';
 import { ProcessingPhase, SessionExecutionState } from '../state-machine/types';
 import { isTurnAwaitingRecovery } from '../utils/interruptedTurnRecovery';
+import { isUnmaterializedSessionDraft } from '../utils/sessionDraft';
+import { isBtwSessionDraft } from '../utils/modelSelectionTarget';
 import { sessionActivityStore } from './sessionActivityStore';
 import {
   getActiveSurfaceId,
@@ -58,9 +63,11 @@ import {
   onSurfaceActivated,
   surfaceScopedKey,
   type DeviceSurfaceId,
+  type SurfaceScope,
 } from '@/infrastructure/peer-device/deviceSurface';
 import {
   isRuntimeSessionAttachmentInFlight,
+  isRuntimeSessionProjectionStale,
   markRuntimeSessionProjectionStale,
 } from '@/infrastructure/peer-device/runtimeSessionEventGate';
 import { i18nService } from '@/infrastructure/i18n/core/I18nService';
@@ -69,6 +76,8 @@ import type {
   SessionContextUsage,
   SessionActivitySummary,
   SessionKind,
+  SessionLastTurn,
+  SessionMetadata,
   SessionTurnCatalog,
 } from '@/shared/types/session-history';
 import {
@@ -89,7 +98,7 @@ import { sessionOwningWorkspaceId } from '../utils/sessionOrdering';
 import { sessionProjectWorkspacePath } from '../utils/sessionWorkspace';
 import type { SessionTitleDescriptor } from '../utils/sessionTitle';
 import { deriveContextUsageFromTurns } from '../utils/tokenUsageDisplay';
-import { isAcpAgentType } from '../utils/acpSession';
+import { isAcpAgentType, isAcpFlowSession } from '../utils/acpSession';
 import {
   deriveSessionTitleState,
   deriveSessionTitleStateFromMetadata,
@@ -127,6 +136,7 @@ import {
   isProjectedSessionEmpty,
   canonicalSessionTurns,
   lastUserDialogTurn,
+  localTurnCatalogRevision,
   projectedSessionTurnCount,
   resolveDialogTurnIdentity,
   resolveStorageTurnIndex,
@@ -342,8 +352,10 @@ function sameDispatchTargetIdentity(
 }
 
 const METADATA_LIST_RECENT_DEDUPE_TTL_MS = 1000;
-const HISTORICAL_SESSION_INITIAL_REMOTE_TAIL_TURN_COUNT = 3;
-const HISTORICAL_SESSION_INITIAL_LOCAL_TAIL_TURN_COUNT = 3;
+const HISTORICAL_SESSION_INITIAL_REMOTE_TAIL_TURN_COUNT = 1;
+const HISTORICAL_SESSION_INITIAL_LOCAL_TAIL_TURN_COUNT = 1;
+/** Turns a session keeps in memory when the history budget evicts it. */
+const RESIDENT_TAIL_TURN_COUNT = 3;
 const HISTORICAL_SESSION_FULL_HISTORY_IDLE_TIMEOUT_MS = 1500;
 const HISTORICAL_SESSION_PREVIOUS_WINDOW_TURN_COUNT = 12;
 const PEER_SESSION_REFRESH_TAIL_TURN_COUNT = 3;
@@ -727,6 +739,123 @@ function snapshotDropsProjectedTurnContent(
   return false;
 }
 
+const SETTLED_TURN_STATUSES: ReadonlySet<string> = new Set(['completed', 'cancelled', 'error']);
+
+function isSettledTurnStatus(status: string | undefined): boolean {
+  return status !== undefined && SETTLED_TURN_STATUSES.has(status);
+}
+
+/** Representation-neutral text: live chunks coalesce newlines, the record does not. */
+function comparableStreamText(content: string | undefined): string {
+  return (content ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function supersededAttemptKeys(round: ModelRound): Set<string> {
+  const keys = new Set<string>();
+  for (const attempt of round.attempts ?? []) {
+    if (attempt.status === 'superseded') {
+      keys.add(`id:${attempt.id}`);
+      keys.add(`index:${attempt.index}`);
+    }
+  }
+  return keys;
+}
+
+function belongsToSupersededAttempt(item: AnyFlowItem, superseded: Set<string>): boolean {
+  if (superseded.size === 0) {
+    return false;
+  }
+  return (item.attemptId !== undefined && superseded.has(`id:${item.attemptId}`))
+    || (typeof item.attemptIndex === 'number' && superseded.has(`index:${item.attemptIndex}`));
+}
+
+/**
+ * Whether persisted round text accounts for what a live item painted. Live
+ * delivery is best-effort under load: chunks can be lost from the middle of a
+ * stream, leaving painted text with holes that is no longer a substring of the
+ * record. Its characters still appear in the record in order, while a record
+ * missing the round's later work cannot contain text painted beyond it.
+ */
+function paintedStreamTextIsCovered(settled: string, painted: string): boolean {
+  if (settled.includes(painted)) return true;
+  if (painted.length > settled.length) return false;
+  let next = 0;
+  for (let index = 0; index < settled.length && next < painted.length; index += 1) {
+    if (settled.charCodeAt(index) === painted.charCodeAt(next)) next += 1;
+  }
+  return next === painted.length;
+}
+
+/**
+ * Whether a settled persisted Turn carries everything the projection painted.
+ *
+ * The persisted record of a settled Turn is built by the Runtime, while the
+ * projection was built by this client from live chunks. The two describe the
+ * same content in different shapes: attempt metadata is only partially
+ * persisted, live text coalesces newlines, and segment boundaries can differ.
+ * Comparing by `(type, attempt, ordinal)` keys therefore rejected complete
+ * records, which left a Turn truncated forever once its live tail was missed
+ * (regression: 2026-11-02, surface switch during a running Turn).
+ *
+ * This check is deliberately shape-neutral. It still refuses a read that names
+ * the Turn without its work: a missing round, a missing tool or tool result, or
+ * painted text the record does not contain.
+ */
+function settledReadCoversProjectedTurn(
+  current: DialogTurn,
+  settled: DialogTurn,
+): boolean {
+  if (settled.modelRounds.length < current.modelRounds.length) {
+    return false;
+  }
+
+  for (const currentRound of current.modelRounds) {
+    const settledRound = settled.modelRounds.find(round => round.id === currentRound.id);
+    if (!settledRound) {
+      return false;
+    }
+
+    const superseded = supersededAttemptKeys(currentRound);
+    const settledItems = settledRound.items;
+    const settledText: Record<'text' | 'thinking', string> = {
+      text: comparableStreamText(
+        settledItems.filter(item => item.type === 'text')
+          .map(item => (item as RunningStreamItem).content).join(' '),
+      ),
+      thinking: comparableStreamText(
+        settledItems.filter(item => item.type === 'thinking')
+          .map(item => (item as RunningStreamItem).content).join(' '),
+      ),
+    };
+    const settledTools = toolProgressEntries(settledRound);
+
+    for (const item of currentRound.items) {
+      if (belongsToSupersededAttempt(item, superseded)) {
+        continue;
+      }
+      if (item.type === 'text' || item.type === 'thinking') {
+        const painted = comparableStreamText((item as RunningStreamItem).content);
+        if (painted && !paintedStreamTextIsCovered(settledText[item.type], painted)) {
+          return false;
+        }
+        continue;
+      }
+      if (item.type === 'tool') {
+        const tool = item as FlowToolItem;
+        if (tool.id.startsWith('plan-display-')) {
+          continue;
+        }
+        const settledTool = settledTools.get(tool.toolCall?.id || tool.id);
+        if (!settledTool || (tool.toolResult && !settledTool.toolResult)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
 function preserveClientDerivedDisplayItems(
   current: DialogTurn,
   persisted: DialogTurn,
@@ -756,6 +885,58 @@ function preserveClientDerivedDisplayItems(
   return changed ? { ...persisted, modelRounds } : persisted;
 }
 
+const ROUND_TIMING_KEYS = [
+  'firstChunkMs',
+  'firstVisibleOutputMs',
+  'streamDurationMs',
+  'ttftMs',
+  'attemptCount',
+] as const;
+
+/**
+ * Keep live metrics that an older host's settled checkpoint lacks.
+ *
+ * Hosts that predate journal-carried round timing rebuild the last round of a
+ * Turn without it (duration persisted as 0), because their completion write
+ * usually lands before this client's checkpoint of that event. Adopting such a
+ * record would erase the TTFT and output rate this window already measured.
+ */
+function preserveLiveTurnMetrics(current: DialogTurn, persisted: DialogTurn): DialogTurn {
+  let changed = false;
+  const modelRounds = persisted.modelRounds.map(persistedRound => {
+    const currentRound = current.modelRounds.find(round => round.id === persistedRound.id);
+    if (!currentRound) {
+      return persistedRound;
+    }
+    const patch: Partial<ModelRound> = {};
+    const isMeasured = (durationMs?: number) => typeof durationMs === 'number' && durationMs > 0;
+    if (!isMeasured(persistedRound.durationMs) && isMeasured(currentRound.durationMs)) {
+      patch.durationMs = currentRound.durationMs;
+    }
+    for (const key of ROUND_TIMING_KEYS) {
+      if (persistedRound[key] === undefined && currentRound[key] !== undefined) {
+        patch[key] = currentRound[key];
+      }
+    }
+    if (Object.keys(patch).length === 0) {
+      return persistedRound;
+    }
+    changed = true;
+    return { ...persistedRound, ...patch };
+  });
+
+  // Usage is cumulative within one Turn. Older hosts finish its content and
+  // timing while retaining a checkpoint from an earlier model request. Keep a
+  // more complete live aggregate intact; adding the two would double-count.
+  const tokenUsage = current.tokenUsage && (
+    !persisted.tokenUsage
+    || current.tokenUsage.totalTokens > persisted.tokenUsage.totalTokens
+  ) ? current.tokenUsage : persisted.tokenUsage;
+  return changed || tokenUsage !== persisted.tokenUsage
+    ? { ...persisted, modelRounds, tokenUsage }
+    : persisted;
+}
+
 /**
  * Whether a persisted-record read may replace the Turn already projected.
  *
@@ -781,6 +962,14 @@ function preserveClientDerivedDisplayItems(
  *   A history read carries no position for content it omitted, so "does this
  *   write lose content" is still the only question available. This guard is
  *   deletable once a read reports its own completeness.
+ *
+ * A Host that reports its own state settles the ownership question for a Turn
+ * it is not executing: the Runtime commits the terminal record before it leaves
+ * the processing state, so a terminal record read alongside that state is the
+ * settled Turn. Local stream ownership cannot veto it — a stream that missed the
+ * terminal event (the window was rendering another device) still believes the
+ * Turn is executing, and deferring to that belief froze the Turn at whatever
+ * the last delivered chunk painted.
  */
 function persistedReadMayReplaceTurn(
   sessionId: string,
@@ -788,7 +977,19 @@ function persistedReadMayReplaceTurn(
   incoming: DialogTurn,
   hostExecutingTurnId: string | undefined,
   hostServesRuntimeProjection: boolean,
+  hostStateKnown = false,
 ): boolean {
+  if (
+    hostStateKnown &&
+    incoming.id !== hostExecutingTurnId &&
+    isSettledTurnStatus(incoming.status)
+  ) {
+    if (!settledReadCoversProjectedTurn(projected, incoming)) {
+      return false;
+    }
+    adoptHostSettledTurn(sessionId, incoming.id);
+    return true;
+  }
   if (!persistedMayWriteTurn(sessionId, incoming.id, hostExecutingTurnId)) {
     return (
       !hostServesRuntimeProjection &&
@@ -819,9 +1020,10 @@ function coerceRuntimeEventSnapshot(
   sessionId: string,
   backendActive: boolean,
   fallbackActiveTurnId?: string,
+  executionProjection?: 'acp',
 ): SessionRuntimeEventSnapshot | undefined {
   if (
-    !backendActive ||
+    (!backendActive && executionProjection !== 'acp') ||
     snapshot?.sessionId !== sessionId ||
     typeof snapshot.streamId !== 'string' ||
     !snapshot.streamId ||
@@ -1389,6 +1591,11 @@ interface MetadataPageRequest {
   cleanupTimer?: ReturnType<typeof setTimeout>;
 }
 
+interface SessionMetadataModelConfig {
+  models: any[];
+  defaultModels: Record<string, string>;
+}
+
 interface FullHistoryHydrationRequest {
   surfaceId: DeviceSurfaceId;
   sessionId: string;
@@ -1934,7 +2141,34 @@ interface SurfaceStateContainer {
   readonly relayRecordVersions: Map<string, number>;
   readonly relayMailboxReads: Map<string, Promise<void>>;
   readonly relaySessionRecords: Map<string, SessionRecordReplica>;
+  /** Turns the replica changed that the rendered session does not reflect yet. */
+  readonly relayPendingRecordTurns: Map<string, Set<string>>;
+  /** Sessions rebuilding from a restarted host stream until its replay is ready. */
+  readonly relayResyncingSessions: Set<string>;
   readonly relaySessionHistory: Map<string, RelaySessionHistory>;
+  /**
+   * Sessions projected from a background device's catalog while this surface
+   * was not rendered. They carry no history or state machine yet; the first
+   * metadata pass after activation rebuilds them through the normal path.
+   */
+  readonly seededSessions: Map<string, SeededSessionRecord>;
+}
+
+interface SeededSessionRecord {
+  metadata: SessionMetadata;
+  workspaceId: string;
+  workspacePath: string;
+  remoteConnectionId?: string;
+  remoteSshHost?: string;
+}
+
+/** One workspace page of a background device's catalog. */
+export interface BackgroundSessionPage {
+  workspaceId: string;
+  workspacePath: string;
+  remoteConnectionId?: string;
+  remoteSshHost?: string;
+  sessions: readonly SessionMetadata[];
 }
 
 function createSurfaceStateContainer(surfaceId: DeviceSurfaceId): SurfaceStateContainer {
@@ -1955,9 +2189,131 @@ function createSurfaceStateContainer(surfaceId: DeviceSurfaceId): SurfaceStateCo
     relayMailboxVersions: new Map(),
     relayMailboxReads: new Map(),
     relaySessionRecords: new Map(),
+    relayPendingRecordTurns: new Map(),
+    relayResyncingSessions: new Set(),
     relaySessionHistory: new Map(),
+    seededSessions: new Map(),
   };
 }
+
+const isTerminalRelayTurnStatus = (status: DialogTurn['status']): boolean => (
+  status === 'completed' || status === 'cancelled' || status === 'error'
+);
+
+/**
+ * The FlowChat projection of one persisted session record, before any history
+ * is loaded. Shared by metadata pages and background-device seeding so a
+ * session looks the same whichever path put it in a surface container.
+ */
+function sessionFromPersistedMetadata(metadata: any, context: {
+  workspaceId?: string;
+  projectWorkspaceId?: string;
+  workspacePath: string;
+  remoteConnectionId?: string;
+  remoteSshHost?: string;
+  maxContextTokens: number;
+}): Session {
+  const { workspaceId, projectWorkspaceId, workspacePath, maxContextTokens } = context;
+  const relationship = deriveSessionRelationshipFromMetadata(metadata);
+  const lastFinishedAt = deriveLastFinishedAtFromMetadata(metadata);
+  const titleState = deriveSessionTitleStateFromMetadata(metadata);
+  const hasDynamicDefaultTitle = titleState.titleSource === 'i18n';
+  const remoteScope = persistedSessionRemoteScope(metadata, context.remoteConnectionId, context.remoteSshHost);
+  const persistedCurrentContextUsage = persistedCurrentContextUsageValue(metadata);
+  const restoredAgentType = resolveRestoredAgentType(metadata.agentType);
+  const restoredCurrentTokenUsage = isAcpAgentType(restoredAgentType)
+    ? undefined
+    : deriveRestoredCurrentTokenUsage(persistedCurrentContextUsage);
+
+  return {
+    sessionId: metadata.sessionId,
+    workspaceId, projectWorkspaceId,
+    title: titleState.title,
+    titleSource: titleState.titleSource,
+    titleI18nKey: titleState.titleI18nKey,
+    titleI18nParams: titleState.titleI18nParams,
+    titleStatus: hasDynamicDefaultTitle ? undefined : 'generated',
+    dialogTurns: [],
+    status: 'idle',
+    persistedStatus: metadata.status,
+    persistedTurnCount: metadata.turnCount,
+    importedSource: metadata.customMetadata?.importedFrom,
+    externalHistory: externalHistoryFromMetadata(metadata.customMetadata),
+    externalBranchOf: metadata.customMetadata?.externalBranchOf,
+    config: {
+      agentType: restoredAgentType,
+      modelName: metadata.modelName,
+      workspaceId, projectWorkspaceId,
+      workspacePath: metadata.workspacePath || workspacePath,
+      projectWorkspacePath: metadata.projectWorkspacePath || workspacePath,
+      executionTarget: metadata.executionTarget,
+    },
+    createdAt: metadata.createdAt,
+    lastActiveAt: metadata.lastActiveAt,
+    lastFinishedAt,
+    error: null,
+    isHistorical: true,
+    historyState: 'metadata-only',
+    todos: (metadata as any).todos || [],
+    maxContextTokens,
+    currentTokenUsage: restoredCurrentTokenUsage,
+    mode: restoredAgentType,
+    lastUserDialogMode: metadata.lastUserDialogAgentType,
+    lastSubmittedMode: metadata.lastSubmittedAgentType,
+    workspacePath: (metadata as any).workspacePath || workspacePath,
+    projectWorkspacePath: metadata.projectWorkspacePath || workspacePath,
+    remoteConnectionId: remoteScope.remoteConnectionId,
+    remoteSshHost: remoteScope.remoteSshHost,
+    workspaceHostname: metadata.workspaceHostname,
+    parentSessionId: relationship.parentSessionId,
+    sessionKind: relationship.sessionKind,
+    parentToolCallId: relationship.parentToolCallId,
+    subagentType: relationship.subagentType,
+    continuationPolicy: relationship.continuationPolicy,
+    btwThreads: [],
+    btwOrigin: relationship.btwOrigin,
+    hasUnreadCompletion: metadata.unreadCompletion,
+    unreadCompletionReceipt: persistedUnreadReceipt(metadata),
+    needsUserAttention: metadata.needsUserAttention,
+    deepReviewRunManifest: metadata.deepReviewRunManifest,
+    reviewTargetEvidence: metadata.reviewTargetEvidence,
+    isTransient: false,
+  };
+}
+
+/**
+ * A remote-driven placeholder becomes the persisted session: identity, title,
+ * binding and mode come from the host's record; the live Turns it already
+ * projected stay. Earlier Turns hydrate on open like any unopened session.
+ */
+function adoptPersistedMetadataIntoPlaceholder(placeholder: Session, persisted: Session): Session {
+  const hasEarlierTurns = (persisted.persistedTurnCount ?? 0) > placeholder.dialogTurns.length;
+  return {
+    ...persisted,
+    dialogTurns: placeholder.dialogTurns,
+    status: placeholder.status,
+    error: placeholder.error,
+    lastFinishedAt: placeholder.lastFinishedAt ?? persisted.lastFinishedAt,
+    lastActiveAt: Math.max(placeholder.lastActiveAt ?? 0, persisted.lastActiveAt ?? 0),
+    currentTokenUsage: placeholder.currentTokenUsage ?? persisted.currentTokenUsage,
+    btwThreads: placeholder.btwThreads ?? persisted.btwThreads,
+    isHistorical: placeholder.isHistorical || hasEarlierTurns,
+    historyState: placeholder.historyState === 'new' && !hasEarlierTurns
+      ? placeholder.historyState
+      : persisted.historyState,
+    externalPlaceholder: undefined,
+  };
+}
+
+const EMPTY_SESSION_MAP: ReadonlyMap<string, Session> = new Map();
+
+/** The host's record of an unread result, as its read receipt must name it. */
+function persistedUnreadReceipt(metadata: any): SessionLastTurn | undefined {
+  if (!metadata?.unreadCompletion) return undefined;
+  return metadata.customMetadata?.unreadCompletionTarget ?? metadata.lastTurn ?? undefined;
+}
+/** Placeholder until promotion reads the device's model configuration. */
+const DEFAULT_SEEDED_CONTEXT_TOKENS = 128128;
 
 export class FlowChatStore {
   private static instance: FlowChatStore;
@@ -1965,6 +2321,9 @@ export class FlowChatStore {
   private listeners: Set<(state: FlowChatState) => void> = new Set();
   private selectorListeners: Set<SelectorListener> = new Set();
   private silentMode = false;
+  private stateBatchDepth = 0;
+  private stateBatchInitialState?: FlowChatState;
+  private stateBatchRestoreSilentMode = false;
   /**
    * Request dedup and negotiated capabilities outlive the switch that stranded
    * them, so their keys carry the surface instead of the container: an entry
@@ -1973,6 +2332,9 @@ export class FlowChatStore {
    */
   private metadataListRequests = new Map<string, MetadataListRequest>();
   private metadataPageRequests = new Map<string, MetadataPageRequest>();
+  /** Model context windows are shared by every metadata page on one surface. */
+  private sessionMetadataModelConfigRequests = new Map<string, Promise<SessionMetadataModelConfig>>();
+  private sessionMetadataModelConfigUnsubscribe?: () => void;
   /** Announced switches, for the window before a surface activation lands. */
   private detachedSurfaceGeneration = 0;
   private fullHistoryHydrationRequests = new Map<string, FullHistoryHydrationRequest>();
@@ -1986,7 +2348,7 @@ export class FlowChatStore {
   /** Requested intervals remain protected until every deduplicated caller processes the response. */
   private sessionTurnWindowProtections = new Map<string, SessionTurnWindowProtection>();
   private unsupportedRestoreCommands = new Set<string>();
-  private onPersistUnreadCompletion?: (sessionId: string, value: 'completed' | 'error' | 'interrupted' | undefined) => void;
+  private onPersistUnreadCompletion?: (sessionId: string, value: 'completed' | 'error' | 'interrupted' | undefined, receipt?: SessionLastTurn) => void;
 
   private constructor() {
     this.clearOldStorage();
@@ -1997,6 +2359,7 @@ export class FlowChatStore {
         for (const subscription of container.relaySessionHistory.values()) subscription.close();
         container.relaySessionHistory.clear();
       }
+      this.sessionMetadataModelConfigRequests.clear();
       this.notifyListeners();
     });
   }
@@ -2096,6 +2459,7 @@ export class FlowChatStore {
     const key = this.surfaceKey(sessionId);
     this.historyLeases.set(key, (this.historyLeases.get(key) ?? 0) + 1);
     this.activeSurface.relaySessionHistory.get(sessionId)?.setVisible(true);
+    this.followMountedRelaySession(sessionId);
     const resident = this.historyResidency.get(key);
     if (resident) { resident.lastUsedAt = Date.now(); resourceBudget.touch(resident.key); }
     let released = false;
@@ -2110,6 +2474,33 @@ export class FlowChatStore {
       if (retained) { retained.lastUsedAt = Date.now(); resourceBudget.touch(retained.key); }
       this.scheduleHistoryBudget();
     };
+  }
+
+  /**
+   * A peer host streams a session's events only to a controller subscribed to
+   * it, and peer session refresh subscribes only the active session. A mounted
+   * transcript beside it (side question, review, or subagent pane, docked
+   * chat) would otherwise show no live progress, including after the device
+   * switch that closes every subscription. Opening one is idempotent and
+   * replays from the host's records; it closes with the session or the device.
+   */
+  private followMountedRelaySession(sessionId: string): void {
+    const surface = this.activeSurface;
+    if (surface.surfaceId === 'local' || surface.relaySessionHistory.has(sessionId)) return;
+    // Peer session refresh owns the active session, including deferring its
+    // read while a device switch is still choosing the tab to show.
+    if (surface.state.activeSessionId === sessionId) return;
+    const session = surface.state.sessions.get(sessionId);
+    if (!session || isUnmaterializedSessionDraft(session)) return;
+    // The host knows a side question only once its first question is sent;
+    // that submission opens the subscription itself.
+    if (isBtwSessionDraft(session) && !session.btwOrigin?.requestId) return;
+    // Historical shells keep their existing hydration owner.
+    if (session.isHistorical && session.historyState === 'metadata-only') return;
+    if (resolveSessionDriverId(sessionId, session) !== 'local') return;
+    void this.loadRelaySessionHistory(sessionId).catch(error => {
+      log.warn('Mounted peer session subscription failed', { sessionId, error });
+    });
   }
 
   private scheduleHistoryBudget(): void {
@@ -2170,6 +2561,36 @@ export class FlowChatStore {
             this.historyResidency.delete(id);
             const current = surface.state.sessions.get(sessionId);
             if (!current) return;
+            // First eviction keeps the session's latest turns: reopening it
+            // then shows them at once, exactly as a fresh tail restore would,
+            // and older turns page in through its catalog. Only a session
+            // already down to that tail (or without a catalog to page from)
+            // drops to metadata.
+            const view = surface.sessionHistoryViews.get(sessionId);
+            const total = projectedSessionTurnCount(current);
+            const tail = current.dialogTurns.filter(turn => !isProvisionalUsageReportTurn(turn))
+              .slice(-RESIDENT_TAIL_TURN_COUNT);
+            const hasMoreThanTail = current.dialogTurns.length > tail.length
+              || (view?.loadedRanges.some(range => range.turns.length > 0 && range.startOrdinal < total - tail.length) ?? false);
+            const catalog = view?.catalog ?? current.turnCatalog ?? null;
+            if (view && catalog && tail.length > 0 && total >= tail.length && hasMoreThanTail) {
+              surface.sessionHistoryViews.set(sessionId, {
+                catalog,
+                loadedRanges: [{
+                  startOrdinal: total - tail.length, endOrdinalExclusive: total, turns: tail,
+                  lastAccessedAt: Date.now(), source: 'initial-tail',
+                }],
+                activeRange: null,
+                pendingTargetOrdinal: null,
+                navigationGeneration: view.navigationGeneration,
+              });
+              surface.sessionHistoryTurnAccessTimes.delete(sessionId);
+              const sessions = new Map(surface.state.sessions);
+              sessions.set(sessionId, { ...current, dialogTurns: tail, isPartial: true, loadedTurnCount: tail.length });
+              surface.state = { ...surface.state, sessions };
+              if (surface.surfaceId === getActiveSurfaceId()) this.notifyListeners();
+              return;
+            }
             surface.sessionHistoryViews.delete(sessionId);
             surface.sessionHistoryTurnAccessTimes.delete(sessionId);
             const sessions = new Map(surface.state.sessions);
@@ -2489,6 +2910,15 @@ export class FlowChatStore {
     const existing = this.sessionHistoryViews.get(sessionId);
     if (existing) {
       if (catalog !== undefined && existing.catalog === null) {
+        if (catalog && existing.loadedRanges.length > 0) {
+          // First catalog adoption versions previously unlocated live bodies.
+          // Their local offsets cannot vouch for global history ordinals.
+          existing.navigationGeneration += 1;
+          existing.pendingTargetOrdinal = null;
+          existing.activeRange = null;
+          existing.loadedRanges = [];
+          this.sessionHistoryTurnAccessTimes.delete(sessionId);
+        }
         existing.catalog = catalog;
       }
       return existing;
@@ -2882,7 +3312,17 @@ export class FlowChatStore {
     if (catalog.sessionId !== sessionId) {
       return;
     }
-    this.ensureSessionHistoryView(sessionId, catalog).catalog = catalog;
+    const view = this.ensureSessionHistoryView(sessionId, catalog);
+    if (view.catalog?.revision !== catalog.revision) {
+      // Catalog revisions also version the cached bodies and in-flight reads.
+      // A stale page can discover a rewrite before the next Session snapshot.
+      view.navigationGeneration += 1;
+      view.pendingTargetOrdinal = null;
+      view.activeRange = null;
+      view.loadedRanges = [];
+      this.sessionHistoryTurnAccessTimes.delete(sessionId);
+    }
+    view.catalog = catalog;
     this.setState(prev => {
       const session = prev.sessions.get(sessionId);
       if (!session) {
@@ -3125,6 +3565,8 @@ export class FlowChatStore {
       this.activeSurface.relaySessionHistory.get(id)?.close();
       this.activeSurface.relaySessionHistory.delete(id);
       this.activeSurface.relaySessionRecords.delete(id);
+      this.activeSurface.relayPendingRecordTurns.delete(id);
+      this.activeSurface.relayResyncingSessions.delete(id);
       this.activeSurface.relayQuestionMailboxes.delete(id);
       this.activeSurface.relayRecordVersions.delete(id);
       this.activeSurface.relayMailboxVersions.delete(id);
@@ -3275,7 +3717,7 @@ export class FlowChatStore {
         workspaceId,
         remoteConnectionId: session.remoteConnectionId,
         remoteSshHost: session.remoteSshHost,
-        includeInternal: session.sessionKind === 'subagent',
+        includeInternal: shouldIncludeInternalSession(session),
         requireActiveSession: false,
         startImmediately: true,
         initialSessionTraceId: sessionTraceId,
@@ -3365,6 +3807,18 @@ export class FlowChatStore {
     }
   }
 
+  public loadPreviousSessionTurnWindow(
+    sessionId: string,
+    targetOrdinal: number,
+  ): Promise<SessionTurnWindowLoadResult> {
+    // The tail warm-up and the older boundary must share the same request.
+    return this.loadSessionTurnWindow(sessionId, targetOrdinal, {
+      source: 'prefetch',
+      before: 12,
+      after: 1,
+    });
+  }
+
   public async loadSessionTurnWindow(
     sessionId: string,
     targetOrdinal: number,
@@ -3388,22 +3842,21 @@ export class FlowChatStore {
     const entry = catalog?.entries.find(
       candidate => candidate.ordinal === normalizedTargetOrdinal,
     );
-    if (!session || !catalog || !entry) {
-      return {
-        status: 'not-found',
+    const notFound = (): SessionTurnWindowLoadResult => ({
+      status: 'not-found',
+      sessionId,
+      targetOrdinal: normalizedTargetOrdinal,
+      navigationGeneration: generation,
+      isCurrent: this.isSessionTurnWindowRequestCurrent(
         sessionId,
-        targetOrdinal: normalizedTargetOrdinal,
-        navigationGeneration: generation,
-        isCurrent: this.isSessionTurnWindowRequestCurrent(
-          sessionId,
-          generation,
-          normalizedTargetOrdinal,
-          source,
-        ),
-        cacheHit: false,
-        ...(catalog ? { catalog } : {}),
-      };
-    }
+        generation,
+        normalizedTargetOrdinal,
+        source,
+      ),
+      cacheHit: false,
+      ...(catalog ? { catalog } : {}),
+    });
+    if (!session || !catalog) return notFound();
 
     const cachedRange = view.loadedRanges.find(range =>
       range.startOrdinal <= normalizedTargetOrdinal
@@ -3411,7 +3864,22 @@ export class FlowChatStore {
     );
     if (cachedRange) {
       const cachedTarget = cachedRange.turns[normalizedTargetOrdinal - cachedRange.startOrdinal];
-      if (!entry.turnId || cachedTarget?.id === entry.turnId) {
+      // A live/optimistic Turn can be rendered before the next persisted
+      // catalog includes it. Only the current canonical tail can vouch for
+      // that ordinal; an unrelated stale cache entry cannot fill a catalog gap.
+      const canonicalTarget = !entry && cachedTarget
+        ? session.dialogTurns.find(turn => turn.id === cachedTarget.id)
+        : undefined;
+      const canonicalOrdinal = canonicalTarget
+        ? resolveDialogTurnIdentity(session, canonicalTarget)?.ordinal
+        : undefined;
+      const cachedStorageTurnIndex = cachedTarget
+        ? resolveStorageTurnIndex(session, cachedTarget)
+        : undefined;
+      if (cachedTarget && (entry
+        ? (!entry.turnId || cachedTarget.id === entry.turnId)
+          && (cachedStorageTurnIndex === undefined || cachedStorageTurnIndex === entry.storageTurnIndex)
+        : canonicalOrdinal === normalizedTargetOrdinal)) {
         const selected = selectTargetHistoryPresentationRange(
           cachedRange,
           normalizedTargetOrdinal,
@@ -3440,6 +3908,8 @@ export class FlowChatStore {
         };
       }
     }
+
+    if (!entry) return notFound();
 
     if (getActiveSurfaceId() !== 'local') {
       // Turn navigation reads the same canonical log replica. It never starts
@@ -3499,7 +3969,7 @@ export class FlowChatStore {
       remoteSshHost: session.remoteSshHost,
       includeInternal:
         options?.includeInternal
-        ?? session.sessionKind === 'subagent',
+        ?? shouldIncludeInternalSession(session),
       targetOrdinal: normalizedTargetOrdinal,
       targetStorageTurnIndex: entry.storageTurnIndex,
       originalTargetTurnId: entry.turnId,
@@ -3566,6 +4036,8 @@ export class FlowChatStore {
       request.workspaceId ? '' : request.remoteSshHost ?? '',
       request.targetStorageTurnIndex,
       request.catalog.revision,
+      request.originalTargetTurnId ?? '',
+      request.includeInternal ? 'internal' : 'public',
       request.before,
       request.after,
     );
@@ -3677,18 +4149,15 @@ export class FlowChatStore {
         };
       }
 
-      const isCurrent = this.isSessionTurnWindowRequestCurrent(
+      const currentCatalog = this.sessionHistoryViews.get(request.sessionId)?.catalog;
+      const catalogIsCurrent = !currentCatalog || currentCatalog.revision === request.catalog.revision;
+      const isCurrent = catalogIsCurrent && this.isSessionTurnWindowRequestCurrent(
         request.sessionId,
         request.generation,
         request.targetOrdinal,
         request.source,
       );
-      const currentCatalog = this.sessionHistoryViews.get(request.sessionId)?.catalog;
-      if (
-        isCurrent
-        || !currentCatalog
-        || currentCatalog.revision === request.catalog.revision
-      ) {
+      if (catalogIsCurrent) {
         this.updateAuthoritativeSessionTurnCatalog(request.sessionId, response.catalog);
       }
       if (response.status === 'stale' && request.staleRetryCount === 0 && isCurrent) {
@@ -3699,7 +4168,7 @@ export class FlowChatStore {
           );
         if (relocatedEntry) {
           const view = this.sessionHistoryViews.get(request.sessionId);
-          if (request.source === 'target' && view?.navigationGeneration === request.generation) {
+          if (request.source === 'target' && view) {
             view.pendingTargetOrdinal = relocatedEntry.ordinal;
           }
           return this.loadSessionTurnWindowAttempt({
@@ -3708,6 +4177,7 @@ export class FlowChatStore {
             targetStorageTurnIndex: relocatedEntry.storageTurnIndex,
             originalTargetTurnId: relocatedEntry.turnId ?? request.originalTargetTurnId,
             catalog: response.catalog,
+            generation: view?.navigationGeneration ?? request.generation,
             staleRetryCount: 1,
           });
         }
@@ -3742,6 +4212,22 @@ export class FlowChatStore {
     sessionId: string,
     options?: FullHistoryHydrationReleaseOptions
   ): boolean {
+    this.activeSurface.relaySessionHistory.get(sessionId)?.markPresented();
+    const session = this.state.sessions.get(sessionId);
+    // Warm one adjacent range without changing the rendered tail. The native
+    // history shell intentionally leaves blank space below a short last Turn;
+    // cached older Turns are presented only when the reader asks for them.
+    if (getActiveSurfaceId() === 'local' && session?.isPartial && resourceBudget.canPrefetch()
+      && session.turnCatalog?.sessionId === sessionId && this.state.activeSessionId === sessionId) {
+      const first = canonicalSessionTurns(session)[0];
+      const firstOrdinal = session.turnCatalog.entries.find(entry => entry.turnId === first?.id)?.ordinal;
+      if (firstOrdinal !== undefined && firstOrdinal > 0) {
+        void this.loadPreviousSessionTurnWindow(sessionId, firstOrdinal - 1)
+          .catch(error => {
+            if (!isSurfaceChangedError(error)) log.debug('Adjacent session history prefetch stopped', { sessionId, error });
+          });
+      }
+    }
     let released = false;
     for (const request of this.fullHistoryHydrationRequests.values()) {
       if (!this.ownedByActiveSurface(request) || request.sessionId !== sessionId) {
@@ -4188,6 +4674,28 @@ export class FlowChatStore {
       });
     }
   }
+
+  private beginStateBatch(): void {
+    if (this.stateBatchDepth === 0) {
+      this.stateBatchInitialState = this.state;
+      this.stateBatchRestoreSilentMode = this.silentMode;
+      this.silentMode = true;
+    }
+    this.stateBatchDepth += 1;
+  }
+
+  private endStateBatch(scope: SurfaceScope): void {
+    this.stateBatchDepth = Math.max(0, this.stateBatchDepth - 1);
+    if (this.stateBatchDepth !== 0) return;
+
+    const shouldNotify = !this.stateBatchRestoreSilentMode
+      && scope.isCurrent()
+      && this.state !== this.stateBatchInitialState;
+    this.silentMode = this.stateBatchRestoreSilentMode;
+    this.stateBatchInitialState = undefined;
+    this.stateBatchRestoreSilentMode = false;
+    if (shouldNotify) this.notifyListeners();
+  }
   
   /**
    * Silent state update (does not trigger listeners)
@@ -4311,7 +4819,7 @@ export class FlowChatStore {
    * Called by FlowChatManager during initialization.
    */
   public registerPersistUnreadCompletionCallback(
-    callback: (sessionId: string, value: 'completed' | 'error' | 'interrupted' | undefined) => void
+    callback: (sessionId: string, value: 'completed' | 'error' | 'interrupted' | undefined, receipt?: SessionLastTurn) => void
   ): void {
     this.onPersistUnreadCompletion = callback;
   }
@@ -4358,7 +4866,6 @@ export class FlowChatStore {
         titleSource: titleState.titleSource,
         titleI18nKey: titleState.titleI18nKey,
         titleI18nParams: titleState.titleI18nParams,
-        workspaceSessionNumber: titleState.workspaceSessionNumber,
         titleStatus: undefined,
         dialogTurns: [],
         status: 'idle',
@@ -4418,6 +4925,10 @@ export class FlowChatStore {
       continuationPolicy?: Session['continuationPolicy'];
       isTransient?: boolean;
       agentBackedTransient?: boolean;
+      /** See `Session.externalPlaceholder`. */
+      externalPlaceholder?: boolean;
+      /** The host already holds earlier Turns; opening must hydrate them. */
+      persistedHistory?: boolean;
       deepReviewRunManifest?: Session['deepReviewRunManifest'];
       focusedReviewDisplayLabel?: Session['focusedReviewDisplayLabel'];
       reviewTargetEvidence?: Session['reviewTargetEvidence'];
@@ -4467,8 +4978,9 @@ export class FlowChatStore {
         mode: mode || 'Standard',
         lastUserDialogMode: undefined,
         lastSubmittedMode: undefined,
-        isHistorical: false,
-        historyState: 'new',
+        isHistorical: meta?.persistedHistory === true,
+        historyState: meta?.persistedHistory ? 'metadata-only' : 'new',
+        externalPlaceholder: meta?.externalPlaceholder || undefined,
         workspacePath,
         projectWorkspacePath: meta?.projectWorkspacePath,
         workspaceId: meta?.workspaceId,
@@ -4497,6 +5009,50 @@ export class FlowChatStore {
         ...prev,
         sessions: newSessions,
       };
+    });
+  }
+
+  /**
+   * Correct a remote-driven placeholder once an event names its owning
+   * workspace (an earlier event, such as image analysis, may have carried no
+   * binding). Sessions loaded from the host are never rebound here.
+   */
+  public rebindExternalPlaceholder(sessionId: string, binding: {
+    workspaceId?: string;
+    workspacePath?: string;
+    projectWorkspacePath?: string;
+    executionTarget?: Session['config']['executionTarget'];
+    remoteConnectionId?: string;
+    remoteSshHost?: string;
+    persistedHistory?: boolean;
+  }): void {
+    this.setState(prev => {
+      const existing = prev.sessions.get(sessionId);
+      if (!existing?.externalPlaceholder || !binding.workspaceId) return prev;
+      const historyState = binding.persistedHistory && existing.historyState === 'new'
+        ? 'metadata-only' as const
+        : existing.historyState;
+      if (existing.workspaceId === binding.workspaceId && historyState === existing.historyState) return prev;
+      const projectWorkspacePath = binding.projectWorkspacePath || binding.workspacePath;
+      const sessions = new Map(prev.sessions);
+      sessions.set(sessionId, {
+        ...existing,
+        workspaceId: binding.workspaceId,
+        workspacePath: binding.workspacePath ?? existing.workspacePath,
+        projectWorkspacePath: projectWorkspacePath ?? existing.projectWorkspacePath,
+        remoteConnectionId: binding.remoteConnectionId,
+        remoteSshHost: binding.remoteSshHost,
+        isHistorical: existing.isHistorical || historyState === 'metadata-only',
+        historyState,
+        config: {
+          ...existing.config,
+          workspaceId: binding.workspaceId,
+          workspacePath: binding.workspacePath ?? existing.config.workspacePath,
+          projectWorkspacePath: projectWorkspacePath ?? existing.config.projectWorkspacePath,
+          executionTarget: binding.executionTarget ?? existing.config.executionTarget,
+        },
+      });
+      return { ...prev, sessions };
     });
   }
 
@@ -4696,6 +5252,16 @@ export class FlowChatStore {
         ...prev,
         sessions: newSessions,
       };
+    });
+  }
+
+  public markBtwModelSelectionExplicit(sessionId: string): void {
+    this.setState(state => {
+      const session = state.sessions.get(sessionId);
+      if (!session || session.sessionKind !== 'btw' || session.dialogTurns.length > 0) return state;
+      return { ...state, sessions: new Map(state.sessions).set(sessionId, {
+        ...session, config: { ...session.config, btwModelSelectionExplicit: true },
+      }) };
     });
   }
 
@@ -5399,10 +5965,31 @@ export class FlowChatStore {
         scope.assertCurrent('delete session');
         const sess = this.state.sessions.get(id);
         if (sess?.draft?.phase !== 'editing') {
-          if (!sess || !sessionProjectWorkspacePath(sess)) {
-            throw new Error(`Workspace path not found for session ${id}`);
+          // Session storage is resolved by workspace ID, so a session whose
+          // workspace directory is gone must still reach the backend. Pre-ID
+          // sessions fail loudly in sessionHistoryWorkspaceId.
+          const workspaceId = this.sessionHistoryWorkspaceId(id);
+          try {
+            await agentAPI.deleteSession(id, workspaceId);
+          } catch (error) {
+            scope.assertCurrent('verify session deletion');
+            // A host deletion event may have confirmed the result before its
+            // RPC acknowledgement was lost. Otherwise only an authoritative
+            // read can settle an unknown outcome; never replay the mutation.
+            if (this.state.sessions.has(id)) {
+              if (scope.surfaceId === 'local' || !isOutcomeUnknownError(error)) throw error;
+              let confirmed = false;
+              try {
+                const { sessionAPI } = await import('@/infrastructure/api/service-api/SessionAPI');
+                scope.assertCurrent('read session deletion outcome');
+                confirmed = await sessionAPI.loadSessionMetadata(id, workspaceId) === null;
+              } catch (readError) {
+                log.warn('Could not verify peer session deletion', { sessionId: id, error: readError });
+              }
+              scope.assertCurrent('apply verified session deletion');
+              if (!confirmed) throw error;
+            }
           }
-          await agentAPI.deleteSession(id, this.sessionHistoryWorkspaceId(id));
           scope.assertCurrent('complete session deletion');
         }
         stateMachineManager.delete(id);
@@ -5676,6 +6263,7 @@ export class FlowChatStore {
     if (surfaceId === getActiveSurfaceId()) {
       this.notifyListeners();
     }
+    this.notifySurfaceSessions(surfaceId, 'discarded');
     return removedSessionIds;
   }
 
@@ -5769,6 +6357,15 @@ export class FlowChatStore {
       const catalog = updatedSession.turnCatalog?.sessionId === sessionId
         ? updatedSession.turnCatalog
         : undefined;
+      const storageTurnIndex = resolveStorageTurnIndex(updatedSession, dialogTurn);
+      const hasCatalogIdentity = catalog?.entries.some(entry => entry.turnId === dialogTurn.id
+        || (!entry.turnId && storageTurnIndex !== undefined && entry.storageTurnIndex === storageTurnIndex)) === true;
+      const historyUnresolved = updatedSession.historyState === 'metadata-only'
+        || updatedSession.historyState === 'hydrating'
+        || (updatedSession.isHistorical === true && updatedSession.isPartial !== true);
+      // Keep the live Turn in canonical state while lazy history is unknown.
+      // A local fallback ordinal is for presentation, not a global cache key.
+      if (historyUnresolved && !hasCatalogIdentity) return;
       const identity = resolveDialogTurnIdentity(updatedSession, dialogTurn);
       if (!identity) {
         return;
@@ -5990,7 +6587,9 @@ export class FlowChatStore {
         ? truncateTurnCatalog(
           currentCatalog,
           clampedIndex,
-          `${currentCatalog.revision}:rollback:${clampedIndex}:${Date.now()}`,
+          localTurnCatalogRevision(
+            `${currentCatalog.revision}:rollback:${clampedIndex}:${Date.now()}`,
+          ),
         )
         : undefined;
       const updatedSession = {
@@ -6057,11 +6656,16 @@ export class FlowChatStore {
     const surface = this.activeSurface;
     if (surface.surfaceId === 'local') throw new Error('Local history is owned by the local runtime');
     if (!surface.state.sessions.has(sessionId)) throw new Error('Relay session shell is not loaded');
+    // The host rejects a reserved ID, and that rejection would falsely mark an
+    // empty composer session as a failed history restore. It has no history yet.
+    if (isUnmaterializedSessionDraft(surface.state.sessions.get(sessionId))) return;
     let history = surface.relaySessionHistory.get(sessionId);
     if (!history) {
+      this.rebaseRelaySessionReplica(sessionId);
       history = new RelaySessionHistory(sessionId,
         record => this.applyRelaySessionRecord(record),
         ready => {
+          if (ready.live !== true) this.finishRelaySessionResync(sessionId);
           this.setState(previous => {
             const session = previous.sessions.get(sessionId);
             if (!session) return previous;
@@ -6074,7 +6678,12 @@ export class FlowChatStore {
             return { ...previous, sessions };
           });
           if (!ready.hasMore) this.refreshRelayTurnCatalog(sessionId);
-        }, error => {
+        }, (error, options) => {
+          if (options?.retrying) {
+            log.warn('Relay session sync interrupted; retaining subscription for recovery', { sessionId, error });
+            this.setSessionHistoryState(sessionId, 'failed');
+            return;
+          }
           log.error('Relay session history failed', { sessionId, error });
           this.setSessionHistoryState(sessionId, 'failed');
           // Retrying opens a fresh replay owner; a failed owner must not turn
@@ -6083,16 +6692,84 @@ export class FlowChatStore {
             surface.relaySessionHistory.delete(sessionId);
             history?.close();
           }
-        }, () => this.refreshRelayInteractionMailbox(sessionId));
+        }, () => this.refreshRelayInteractionMailbox(sessionId),
+        () => this.flushRelaySessionRecords(sessionId),
+        () => this.beginRelaySessionResync(sessionId));
       history.setVisible(this.historyLeases.has(this.surfaceKey(sessionId)));
       surface.relaySessionHistory.set(sessionId, history);
     }
     try { await history.open(); }
     catch (error) {
-      if (surface === this.activeSurface) this.setSessionHistoryState(sessionId, 'failed');
-      if (surface.relaySessionHistory.get(sessionId) === history) surface.relaySessionHistory.delete(sessionId);
+      // A retired reader (closed by a re-read or resync) cannot fail its replacement.
+      if (surface.relaySessionHistory.get(sessionId) === history) {
+        surface.relaySessionHistory.delete(sessionId);
+        if (surface === this.activeSurface) this.setSessionHistoryState(sessionId, 'failed');
+      }
       throw error;
     }
+  }
+
+  /**
+   * A new subscription reads the session from the host again. When the host's
+   * previous stream expired while nothing was subscribed (switched away, slept,
+   * failed open), it rebuilds the stream and stamps the snapshot with revisions
+   * the replica already holds or exceeds, so a turn that finished meanwhile
+   * would be rejected and keep running. The new subscription's records must
+   * supersede what earlier subscriptions delivered. This is not a host resync:
+   * held content, pending turns and rendered turns all stay.
+   */
+  private rebaseRelaySessionReplica(sessionId: string): void {
+    this.activeSurface.relaySessionRecords.get(sessionId)?.rebaseRevisions();
+  }
+
+  /**
+   * Re-read the session from the host when a controller fact can no longer be
+   * trusted, e.g. a stop that the host acknowledged without settling anything.
+   * The host projects a turn without a live executor as settled, so this is
+   * the authoritative way back from a stale running state. A subscription still
+   * waiting for its first page is already reading the host and is left alone.
+   */
+  public async reloadRelaySessionFromHost(sessionId: string): Promise<void> {
+    const surface = this.activeSurface;
+    if (surface.surfaceId === 'local' || !surface.state.sessions.has(sessionId)) return;
+    const history = surface.relaySessionHistory.get(sessionId);
+    if (history?.awaitingFirstPage()) return;
+    if (history) {
+      surface.relaySessionHistory.delete(sessionId);
+      history.close();
+    }
+    await this.loadRelaySessionHistory(sessionId);
+  }
+
+  /**
+   * Re-read the session from the host as a full resync, when the host may have
+   * removed turns without tombstones reaching this controller (a rollback whose
+   * reply was lost). The replay is reduced into a fresh replica and, at its
+   * ready, rendered turns it does not contain are pruned, exactly as after a
+   * host stream restart. Rendered turns stay until then.
+   */
+  public async resyncRelaySessionFromHost(sessionId: string): Promise<void> {
+    const surface = this.activeSurface;
+    if (surface.surfaceId === 'local' || !surface.state.sessions.has(sessionId)) return;
+    // Even a reader still awaiting its first page may have read a snapshot
+    // from before the mutation; it is replaced, not reused.
+    const history = surface.relaySessionHistory.get(sessionId);
+    if (history) {
+      surface.relaySessionHistory.delete(sessionId);
+      history.close();
+    }
+    this.beginRelaySessionResync(sessionId);
+    await this.loadRelaySessionHistory(sessionId);
+  }
+
+  /**
+   * Whether the rendered device's canonical records hold this turn. Only host
+   * records enter the replica, so an optimistic controller turn never counts.
+   */
+  public relayHostHasTurn(sessionId: string, turnId: string): boolean {
+    const surface = this.activeSurface;
+    if (surface.surfaceId === 'local') return false;
+    return surface.relaySessionRecords.get(sessionId)?.snapshot(turnId).turn != null;
   }
 
   private refreshRelayInteractionMailbox(sessionId: string): Promise<void> {
@@ -6113,6 +6790,7 @@ export class FlowChatStore {
         // Canonical terminal facts fence an overlapping mailbox response. Do
         // not turn a busy token stream into repeated mailbox requests.
         if (recordVersion !== (surface.relayRecordVersions.get(sessionId) ?? 0)) {
+          this.flushRelaySessionRecords(sessionId);
           const turns = surface.state.sessions.get(sessionId)?.dialogTurns ?? [];
           mailbox.userQuestions = { ...mailbox.userQuestions, questions: mailbox.userQuestions.questions.filter(question => {
             const turn = turns.find(value => value.id === question.dialogTurnId);
@@ -6132,6 +6810,7 @@ export class FlowChatStore {
   }
 
   public async loadOlderRelaySessionHistory(sessionId: string): Promise<boolean> {
+    if (isUnmaterializedSessionDraft(this.state.sessions.get(sessionId))) return false;
     await this.loadRelaySessionHistory(sessionId);
     const history = this.activeSurface.relaySessionHistory.get(sessionId);
     if (!history) throw new Error('Relay session history is no longer active');
@@ -6149,7 +6828,9 @@ export class FlowChatStore {
       ordinal, storageTurnIndex: turn.storageTurnIndex!, turnId: turn.id,
       preview: turn.userMessage.content, previewTruncated: false,
     }));
-    const revision = `relay:${entries.map(entry => entry.turnId).join('|')}`;
+    // The replica cannot reproduce the host's catalog revision, so mark it as
+    // controller-local rather than letting it pass for a host token.
+    const revision = localTurnCatalogRevision(`relay:${entries.map(entry => entry.turnId).join('|')}`);
     this.updateAuthoritativeSessionTurnCatalog(sessionId, {
       schemaVersion: 1, sessionId, revision, complete: true,
       totalTurnCount: entries.length, entries,
@@ -6157,8 +6838,95 @@ export class FlowChatStore {
     this.seedSessionHistoryLoadedRanges(sessionId);
   }
 
-  /** Both realtime delivery and historical pages use the same record owner. */
-  public applyRelaySessionRecord(record: SessionRecord): void {
+  /**
+   * The host restarted this session's stream. Its replay carries fresh
+   * revisions that an existing replica could reject as older, and no
+   * tombstones for what the host dropped, so it is reduced into a new replica.
+   * Rendered turns stay until the replay is ready, then only its turns remain.
+   */
+  private beginRelaySessionResync(sessionId: string): void {
+    const surface = this.activeSurface;
+    if (surface.surfaceId === 'local' || !surface.state.sessions.has(sessionId)) return;
+    surface.relaySessionRecords.set(sessionId, new SessionRecordReplica(sessionId));
+    surface.relayPendingRecordTurns.delete(sessionId);
+    surface.relayResyncingSessions.add(sessionId);
+  }
+
+  private finishRelaySessionResync(sessionId: string): void {
+    const surface = this.activeSurface;
+    if (!surface.relayResyncingSessions.delete(sessionId)) return;
+    const replica = surface.relaySessionRecords.get(sessionId);
+    // Optimistic submissions have no storage index and are joined by their echo.
+    // The ready handler then records whether older pages remain and rebuilds
+    // the catalog only for a complete history.
+    this.removeRelaySessionTurns(sessionId, turn => (
+      turn.storageTurnIndex !== undefined && !replica?.snapshot(turn.id).turn
+    ), false);
+  }
+
+  /**
+   * A completed rollback on a device surface hides these turns on the host.
+   * The host stream only reports that after it restarts, so the rendered copy
+   * drops them now instead of offering a target the host no longer has.
+   */
+  public retireRelaySessionTurns(sessionId: string, turnIds: readonly string[]): void {
+    const surface = this.activeSurface;
+    if (surface.surfaceId === 'local' || turnIds.length === 0) return;
+    let replica = surface.relaySessionRecords.get(sessionId);
+    if (!replica) {
+      replica = new SessionRecordReplica(sessionId);
+      surface.relaySessionRecords.set(sessionId, replica);
+    }
+    replica.retireTurns(turnIds);
+    const retired = new Set(turnIds);
+    const pending = surface.relayPendingRecordTurns.get(sessionId);
+    if (pending) {
+      retired.forEach(turnId => pending.delete(turnId));
+      if (pending.size === 0) surface.relayPendingRecordTurns.delete(sessionId);
+    }
+    this.removeRelaySessionTurns(sessionId, turn => retired.has(turn.id), true);
+  }
+
+  private removeRelaySessionTurns(
+    sessionId: string,
+    remove: (turn: DialogTurn) => boolean,
+    refreshCatalog: boolean,
+  ): void {
+    const surface = this.activeSurface;
+    const session = surface.state.sessions.get(sessionId);
+    if (!session || !session.dialogTurns.some(remove)) return;
+    this.setState(previous => {
+      const current = previous.sessions.get(sessionId);
+      if (!current) return previous;
+      const dialogTurns = current.dialogTurns.filter(turn => !remove(turn));
+      const sourceRemoved = Boolean(current.currentTokenUsage?.turnId)
+        && !dialogTurns.some(turn => turn.id === current.currentTokenUsage?.turnId);
+      const sessions = new Map(previous.sessions);
+      sessions.set(sessionId, {
+        ...current,
+        dialogTurns,
+        currentTokenUsage: currentTokenUsageAfterSourceRemoval(current, dialogTurns, sourceRemoved),
+        loadedTurnCount: dialogTurns.length,
+        totalTurnCount: current.isPartial === false ? dialogTurns.length : undefined,
+        turnCatalog: undefined,
+        lastUserDialogMode: this.deriveLastUserDialogMode(dialogTurns),
+      });
+      return { ...previous, sessions };
+    });
+    // Loaded ranges and the catalog index ordinals that no longer exist.
+    surface.sessionHistoryViews.delete(sessionId);
+    surface.sessionHistoryTurnAccessTimes.delete(sessionId);
+    surface.deferredFullHistoryProjections.delete(sessionId);
+    surface.fullHistoryProjectionApplyRequests.delete(sessionId);
+    if (refreshCatalog) this.refreshRelayTurnCatalog(sessionId);
+  }
+
+  /**
+   * Both realtime delivery and historical pages use the same record owner. This
+   * reduces only; `RelaySessionHistory` owns when the result is rendered, and
+   * true asks it to do so now: a rendered turn just reached a terminal status.
+   */
+  private applyRelaySessionRecord(record: SessionRecord): boolean {
     const surface = this.activeSurface;
     if (surface.surfaceId === 'local') throw new Error('Relay record cannot target the local runtime');
     if (!surface.state.sessions.has(record.sessionId)) throw new Error('Relay session shell is not loaded');
@@ -6167,32 +6935,82 @@ export class FlowChatStore {
       replica = new SessionRecordReplica(record.sessionId);
       surface.relaySessionRecords.set(record.sessionId, replica);
     }
-    const previousTurn = surface.state.sessions.get(record.sessionId)?.dialogTurns;
-    const change = replica.apply(record);
+    const turnId = replica.ingest(record);
     surface.relayRecordVersions.set(record.sessionId, (surface.relayRecordVersions.get(record.sessionId) ?? 0) + 1);
-    if (!change) return;
-    const incoming = change.turn
-      ? this.convertToDialogTurns([change.turn], { activeTurnId: change.turn.turnId })[0]
-      : null;
+    if (turnId === null) return false;
+    const pending = surface.relayPendingRecordTurns.get(record.sessionId);
+    if (pending) pending.add(turnId);
+    else surface.relayPendingRecordTurns.set(record.sessionId, new Set([turnId]));
+    // A replayed page is full of terminal records for turns not rendered yet;
+    // only a running turn that finished has a reader waiting on this record.
+    return !record.deleted && isTerminalRelayTurnStatus(normalizeLiveTurnStatus(record.turn.status))
+      && !!surface.state.sessions.get(record.sessionId)?.dialogTurns
+        .some(turn => turn.id === turnId && !isTerminalRelayTurnStatus(turn.status));
+  }
+
+  /** Direct events amend rendered turns, so they must follow the records received before them. */
+  public settleRelaySessionRecords(sessionId: string): void {
+    try { this.flushRelaySessionRecords(sessionId); }
+    catch (error) { log.error('Relay session records could not be rendered', { sessionId, error }); }
+  }
+
+  /**
+   * Render what the replica received since the last flush as one state update.
+   * The replica already holds these revisions and will not report them again, so
+   * a turn stays pending until it was rendered; one that cannot be converted does
+   * not hold back the others and is retried by the next flush.
+   */
+  private flushRelaySessionRecords(sessionId: string): void {
+    const surface = this.activeSurface;
+    const pending = surface.relayPendingRecordTurns.get(sessionId);
+    const replica = surface.relaySessionRecords.get(sessionId);
+    if (!pending || !replica) return;
+    // Closing the subscription of a removed session must not recreate its state.
+    if (!surface.state.sessions.has(sessionId)) {
+      surface.relayPendingRecordTurns.delete(sessionId);
+      return;
+    }
+    const previousTurn = surface.state.sessions.get(sessionId)?.dialogTurns;
+    // A submission can be painted before the runtime allocates its turn ID.
+    // The stable user-message ID joins that optimistic row to its echo.
+    const incoming = new Map<string, DialogTurn>();
+    const settled = new Set<string>();
+    const failed = new Map<string, unknown>();
+    for (const turnId of pending) {
+      try {
+        const { turn } = replica.snapshot(turnId);
+        const dialogTurn = turn && this.convertToDialogTurns([turn], { activeTurnId: turn.turnId })[0];
+        if (dialogTurn) incoming.set(dialogTurn.userMessage.id, dialogTurn);
+        settled.add(turnId);
+      } catch (error) { failed.set(turnId, error); }
+    }
     this.setState(previous => {
-      const session = previous.sessions.get(record.sessionId);
+      const session = previous.sessions.get(sessionId);
       if (!session) return previous;
-      let dialogTurns = session.dialogTurns.filter(turn => turn.id !== change.turnId);
-      if (incoming) {
-        // A submission can be painted before the runtime allocates its turn ID.
-        // The stable user-message ID joins that optimistic row to its echo.
-        dialogTurns = dialogTurns.filter(turn => turn.userMessage.id !== incoming.userMessage.id);
-        dialogTurns.push(incoming);
+      const dialogTurns = session.dialogTurns.filter(turn => (
+        !settled.has(turn.id) && !incoming.has(turn.userMessage.id)
+      ));
+      if (incoming.size > 0) {
+        dialogTurns.push(...incoming.values());
         dialogTurns.sort((a, b) => a.storageTurnIndex !== undefined && b.storageTurnIndex !== undefined
           ? a.storageTurnIndex - b.storageTurnIndex : a.startTime - b.startTime);
       }
       const sessions = new Map(previous.sessions);
-      sessions.set(record.sessionId, { ...session, dialogTurns });
+      sessions.set(sessionId, { ...session, dialogTurns });
       return { ...previous, sessions };
     });
-    const mailbox = surface.relayQuestionMailboxes.get(record.sessionId);
+    if (failed.size > 0) surface.relayPendingRecordTurns.set(sessionId, new Set(failed.keys()));
+    else surface.relayPendingRecordTurns.delete(sessionId);
+    // The host's record is the real Turn for a send from this window. Its user
+    // message carries the host's ID, so DialogTurnStarted cannot match the
+    // preview by message; the reserved turn ID is the join. A preview left
+    // behind stays hidden only while the Turn exists, and would reappear as a
+    // bare user message once a rollback retires it.
+    const scope = getActiveSurfaceScope();
+    incoming.forEach(turn => finishSubmittedMessagePreview(scope, sessionId, turn.id));
+    const mailbox = surface.relayQuestionMailboxes.get(sessionId);
     if (mailbox) {
-      const turns = this.state.sessions.get(record.sessionId)?.dialogTurns ?? [];
+      const turns = this.state.sessions.get(sessionId)?.dialogTurns ?? [];
       const questions = mailbox.questions.filter(question => {
         const turn = turns.find(value => value.id === question.dialogTurnId);
         if (turn && ['completed', 'cancelled', 'error'].includes(turn.status)) return false;
@@ -6201,14 +7019,14 @@ export class FlowChatStore {
         return !item || item.type !== 'tool' || !['completed', 'failed', 'cancelled', 'error'].includes(item.status);
       });
       const currentMailbox = { ...mailbox, questions };
-      surface.relayQuestionMailboxes.set(record.sessionId, currentMailbox);
-      this.reconcilePendingUserQuestions(record.sessionId, currentMailbox);
+      surface.relayQuestionMailboxes.set(sessionId, currentMailbox);
+      this.reconcilePendingUserQuestions(sessionId, currentMailbox);
     }
-    const currentTurns = this.state.sessions.get(record.sessionId)?.dialogTurns ?? [];
+    const currentTurns = this.state.sessions.get(sessionId)?.dialogTurns ?? [];
     if (previousTurn?.length !== currentTurns.length
       || previousTurn?.some((turn, index) => turn.id !== currentTurns[index]?.id
         || turn.storageTurnIndex !== currentTurns[index]?.storageTurnIndex)) {
-      this.refreshRelayTurnCatalog(record.sessionId);
+      this.refreshRelayTurnCatalog(sessionId);
     }
     const latest = currentTurns.at(-1);
     const running = latest && !['completed', 'cancelled', 'error'].includes(latest.status);
@@ -6216,7 +7034,7 @@ export class FlowChatStore {
     const pendingTools = running ? latest.modelRounds.flatMap(modelRound => modelRound.items)
       .filter((item): item is FlowToolItem => item.type === 'tool' && item.status === 'pending_confirmation')
       .map(item => item.toolCall.id) : [];
-    stateMachineManager.getOrCreate(record.sessionId).acceptRuntimeStatus({
+    stateMachineManager.getOrCreate(sessionId).acceptRuntimeStatus({
       state: latest?.status === 'error' ? SessionExecutionState.ERROR
         : running ? SessionExecutionState.PROCESSING : SessionExecutionState.IDLE,
       turnId: latest?.id ?? null, roundId: round?.id ?? null,
@@ -6225,6 +7043,8 @@ export class FlowChatStore {
           ? ProcessingPhase.TOOL_CALLING : ProcessingPhase.THINKING,
       pendingTools, error: latest?.error ?? null,
     });
+    const [failure] = failed.values();
+    if (failed.size > 0) throw failure;
   }
 
   public updateDialogTurn(
@@ -6587,7 +7407,16 @@ export class FlowChatStore {
       const updatedModelRounds = turn.modelRounds.map(modelRound => {
         if (updated) return modelRound;
 
-        const activeAttempts = modelRound.attempts ?? deriveRoundAttemptsFromItems(modelRound.items);
+        const recordedAttempts = modelRound.attempts;
+        if (!recordedAttempts && !modelRound.items.some((item: any) => itemMatchesIdentity(item, itemId))) {
+          // Derived attempts only repackage these same items, so a round that
+          // does not hold the item cannot hold it after derivation either. A
+          // streamed token lands in the last round; without this probe every
+          // earlier round re-derives its attempts on every flush.
+          return modelRound;
+        }
+
+        const activeAttempts = recordedAttempts ?? deriveRoundAttemptsFromItems(modelRound.items);
         if (activeAttempts && activeAttempts.length > 0) {
           let foundInAttempts = false;
           const nextAttempts = activeAttempts.map(attempt => {
@@ -6897,15 +7726,20 @@ export class FlowChatStore {
     // Bind it to the host summary so a later status refresh cannot restore it.
     const summary = sessionActivityStore.get(sessionId)?.summary;
     const acknowledgedSummaryTurn = summary?.unreadTurn ?? summary?.lastTurn;
+    // The receipt names the host's record of the result; capture it before the
+    // unread fields are cleared, so the persisted acknowledgement can match.
+    let receipt: SessionLastTurn | undefined;
     this.setState(prev => {
       const session = prev.sessions.get(sessionId);
       if (!session || !session.hasUnreadCompletion) return prev;
+      receipt = acknowledgedSummaryTurn ?? session.unreadCompletionReceipt;
 
       const updatedSession: Session = {
         ...session,
         hasUnreadCompletion: undefined,
         unreadCompletionTurnId: undefined,
         unreadCompletionGeneration: undefined,
+        unreadCompletionReceipt: undefined,
       };
 
       const newSessions = new Map(prev.sessions);
@@ -6920,7 +7754,7 @@ export class FlowChatStore {
         acknowledgedSummaryTurn.executionGeneration, acknowledgedSummaryTurn.recoveryPending);
       else if (turn) sessionActivityStore.acknowledge(sessionId, turn.id,
         turn.recovery?.executionGeneration ?? turn.recoveryEpoch, isTurnAwaitingRecovery(turn));
-      this.onPersistUnreadCompletion?.(sessionId, undefined);
+      this.onPersistUnreadCompletion?.(sessionId, undefined, receipt);
     }
   }
 
@@ -6952,6 +7786,7 @@ export class FlowChatStore {
       sessions.set(summary.sessionId, {
         ...session, hasUnreadCompletion: summary.unreadCompletion, unreadCompletionTurnId: turnId,
         unreadCompletionGeneration: generation,
+        unreadCompletionReceipt: summary.unreadCompletion ? unreadTurn : undefined,
       });
       return { ...prev, sessions };
     });
@@ -7202,6 +8037,7 @@ export class FlowChatStore {
             providerId: round.providerId,
             modelConfigId: round.modelConfigId,
             effectiveModelName: round.effectiveModelName,
+          routing: round.routing,
             firstChunkMs: round.firstChunkMs,
             firstVisibleOutputMs: round.firstVisibleOutputMs,
             streamDurationMs: round.streamDurationMs,
@@ -7303,33 +8139,50 @@ export class FlowChatStore {
     return loadPromise;
   }
 
-  private async loadSessionMetadataModelConfig(): Promise<{
-    models: any[];
-    defaultModels: Record<string, string>;
-  }> {
-    let models: any[] = [];
-    let defaultModels: Record<string, string> = {};
-    try {
-      const { configManager } = await import('@/infrastructure/config/services/ConfigManager');
-      const configData = await configManager.getConfigs([
-        'ai.models',
-        'ai.default_models',
-      ]);
+  private async loadSessionMetadataModelConfig(): Promise<SessionMetadataModelConfig> {
+    const scope = getActiveSurfaceScope();
+    const requestKey = scope.key('session-metadata-model-config');
+    const existingRequest = this.sessionMetadataModelConfigRequests.get(requestKey);
+    if (existingRequest) return existingRequest;
 
-      if (Array.isArray(configData['ai.models'])) {
-        models = configData['ai.models'];
-      }
-      if (
-        configData['ai.default_models'] &&
-        typeof configData['ai.default_models'] === 'object'
-      ) {
-        defaultModels = configData['ai.default_models'] as Record<string, string>;
-      }
-    } catch (error) {
-      log.warn('Failed to load model config for session metadata, using defaults', { error });
-    }
+    const request = (async (): Promise<SessionMetadataModelConfig> => {
+      let models: any[] = [];
+      let defaultModels: Record<string, string> = {};
+      try {
+        const { configManager } = await import('@/infrastructure/config/services/ConfigManager');
+        // ConfigManager already caches individual paths. This second-level
+        // cache keeps page processing from repeatedly entering the config
+        // service when a catalog traverses several pages in one turn.
+        if (!this.sessionMetadataModelConfigUnsubscribe && typeof configManager.onConfigChange === 'function') {
+          this.sessionMetadataModelConfigUnsubscribe = configManager.onConfigChange(path => {
+            if (path === 'ai' || path === 'ai.models' || path === 'ai.default_models'
+              || path.startsWith('ai.models.') || path.startsWith('ai.default_models.')) {
+              this.sessionMetadataModelConfigRequests.clear();
+            }
+          });
+        }
+        const configData = await configManager.getConfigs([
+          'ai.models',
+          'ai.default_models',
+        ]);
 
-    return { models, defaultModels };
+        if (Array.isArray(configData['ai.models'])) {
+          models = configData['ai.models'];
+        }
+        if (
+          configData['ai.default_models'] &&
+          typeof configData['ai.default_models'] === 'object'
+        ) {
+          defaultModels = configData['ai.default_models'] as Record<string, string>;
+        }
+      } catch (error) {
+        log.warn('Failed to load model config for session metadata, using defaults', { error });
+      }
+
+      return { models, defaultModels };
+    })();
+    this.sessionMetadataModelConfigRequests.set(requestKey, request);
+    return request;
   }
 
   private async processPersistedSessionMetadataList(
@@ -7360,8 +8213,10 @@ export class FlowChatStore {
       try {
         logPersistedDispatchMetadataOverlap(metadata, 'metadata-page');
         scope.assertCurrent('processPersistedSessionMetadata');
-        const existingSession = this.state.sessions.get(metadata.sessionId);
+        const seededSession = this.isRebuildableSeed(metadata.sessionId);
+        const existingSession = seededSession ? undefined : this.state.sessions.get(metadata.sessionId);
         if ((existingSession?.workspaceId || existingSession?.config.workspaceId)
+          && !existingSession?.externalPlaceholder
           && !(existingSession?.sessionKind === 'subagent' && existingSession.continuationPolicy === undefined)
           && !existingSession?.externalHistory && !existingSession?.externalBranchOf
           && !metadata.customMetadata?.externalHistoryMode && !metadata.customMetadata?.externalBranchOf) {
@@ -7402,19 +8257,27 @@ export class FlowChatStore {
           workspacePath: metadata.projectWorkspacePath || workspacePath, remoteConnectionId, remoteSshHost,
         }, legacyRecords)?.id;
         const relationship = deriveSessionRelationshipFromMetadata(metadata);
-        const lastFinishedAt = deriveLastFinishedAtFromMetadata(metadata);
         const titleState = deriveSessionTitleStateFromMetadata(metadata);
-        const hasDynamicDefaultTitle = titleState.titleSource === 'i18n';
         const remoteScope = persistedSessionRemoteScope(
           metadata,
           remoteConnectionId,
           remoteSshHost,
         );
-        const persistedCurrentContextUsage = persistedCurrentContextUsageValue(metadata);
 
         this.setState(prev => {
           if (!scope.isCurrent()) return prev;
-          const existing = prev.sessions.get(metadata.sessionId);
+          const existing = seededSession ? undefined : prev.sessions.get(metadata.sessionId);
+          this.activeSurface.seededSessions.delete(metadata.sessionId);
+          if (existing?.externalPlaceholder) {
+            const sessions = new Map(prev.sessions);
+            sessions.set(metadata.sessionId, adoptPersistedMetadataIntoPlaceholder(
+              existing,
+              sessionFromPersistedMetadata(metadata, {
+                workspaceId, projectWorkspaceId, workspacePath, remoteConnectionId, remoteSshHost, maxContextTokens,
+              }),
+            ));
+            return { ...prev, sessions };
+          }
           if (existing) {
             const continuationPolicy = existing.continuationPolicy ?? relationship.continuationPolicy;
             const importedSource = metadata.customMetadata?.importedFrom ?? existing.importedSource;
@@ -7445,65 +8308,9 @@ export class FlowChatStore {
             return { ...prev, sessions };
           }
 
-          const restoredAgentType = resolveRestoredAgentType(metadata.agentType);
-          const restoredCurrentTokenUsage = isAcpAgentType(restoredAgentType)
-            ? undefined
-            : deriveRestoredCurrentTokenUsage(persistedCurrentContextUsage);
-
-          const session: Session = {
-            sessionId: metadata.sessionId,
-            workspaceId, projectWorkspaceId,
-            title: titleState.title,
-            titleSource: titleState.titleSource,
-            titleI18nKey: titleState.titleI18nKey,
-            titleI18nParams: titleState.titleI18nParams,
-            workspaceSessionNumber: titleState.workspaceSessionNumber,
-            titleStatus: hasDynamicDefaultTitle ? undefined : 'generated',
-            dialogTurns: [],
-            status: 'idle',
-            persistedStatus: metadata.status,
-            persistedTurnCount: metadata.turnCount,
-            importedSource: metadata.customMetadata?.importedFrom,
-            externalHistory: externalHistoryFromMetadata(metadata.customMetadata),
-            externalBranchOf: metadata.customMetadata?.externalBranchOf,
-            config: {
-              agentType: restoredAgentType,
-              modelName: metadata.modelName,
-              workspaceId, projectWorkspaceId,
-              workspacePath: metadata.workspacePath || workspacePath,
-              projectWorkspacePath: metadata.projectWorkspacePath || workspacePath,
-              executionTarget: metadata.executionTarget,
-            },
-            createdAt: metadata.createdAt,
-            lastActiveAt: metadata.lastActiveAt,
-            lastFinishedAt,
-            error: null,
-            isHistorical: true,
-            historyState: 'metadata-only',
-            todos: (metadata as any).todos || [],
-            maxContextTokens,
-            currentTokenUsage: restoredCurrentTokenUsage,
-            mode: restoredAgentType,
-            lastUserDialogMode: metadata.lastUserDialogAgentType,
-            lastSubmittedMode: metadata.lastSubmittedAgentType,
-            workspacePath: (metadata as any).workspacePath || workspacePath,
-            projectWorkspacePath: metadata.projectWorkspacePath || workspacePath,
-            remoteConnectionId: remoteScope.remoteConnectionId,
-            remoteSshHost: remoteScope.remoteSshHost,
-            workspaceHostname: metadata.workspaceHostname,
-            parentSessionId: relationship.parentSessionId,
-            sessionKind: relationship.sessionKind,
-            parentToolCallId: relationship.parentToolCallId,
-            subagentType: relationship.subagentType,
-            continuationPolicy: relationship.continuationPolicy,
-            btwThreads: [],
-            btwOrigin: relationship.btwOrigin,
-            hasUnreadCompletion: metadata.unreadCompletion,
-            needsUserAttention: metadata.needsUserAttention,
-            deepReviewRunManifest: metadata.deepReviewRunManifest,
-            reviewTargetEvidence: metadata.reviewTargetEvidence,
-            isTransient: false,
-          };
+          const session = sessionFromPersistedMetadata(metadata, {
+            workspaceId, projectWorkspaceId, workspacePath, remoteConnectionId, remoteSshHost, maxContextTokens,
+          });
 
           const newSessions = new Map(prev.sessions);
           newSessions.set(metadata.sessionId, session);
@@ -7524,7 +8331,200 @@ export class FlowChatStore {
       }
     };
 
-    await Promise.all(sessions.map(processSession));
+    // A page commonly contains several rows. Keep the existing state update
+    // semantics, but publish the resulting page as one store notification so
+    // navigation selectors do not rerender once per row.
+    this.beginStateBatch();
+    try {
+      await Promise.all(sessions.map(processSession));
+    } finally {
+      this.endStateBatch(scope);
+    }
+  }
+
+  /** Whether the rendered surface still holds an unpromoted background seed. */
+  public hasUnpromotedSeed(sessionId: string): boolean {
+    return this.isRebuildableSeed(sessionId);
+  }
+
+  /** A seed may be replaced only until the session has history or runtime state. */
+  private isRebuildableSeed(sessionId: string): boolean {
+    const container = this.activeSurface;
+    if (!container.seededSessions.has(sessionId)) return false;
+    const session = container.state.sessions.get(sessionId);
+    if (session && session.dialogTurns.length === 0 && session.historyState === 'metadata-only') return true;
+    container.seededSessions.delete(sessionId);
+    return false;
+  }
+
+  private surfaceSessionListeners = new Set<(surfaceId: DeviceSurfaceId, change: 'updated' | 'discarded') => void>();
+
+  /** Sessions of any surface's container, for background-device navigation. */
+  public getSurfaceSessions(surfaceId: DeviceSurfaceId): ReadonlyMap<string, Session> {
+    return this.surfaceContainers.get(surfaceId)?.state.sessions ?? EMPTY_SESSION_MAP;
+  }
+
+  /** Directory projections also need to know when their container was disposed. */
+  public subscribeSurfaceSessions(listener: (surfaceId: DeviceSurfaceId, change: 'updated' | 'discarded') => void): () => void {
+    this.surfaceSessionListeners.add(listener);
+    return () => { this.surfaceSessionListeners.delete(listener); };
+  }
+
+  private notifySurfaceSessions(surfaceId: DeviceSurfaceId, change: 'updated' | 'discarded' = 'updated'): void {
+    for (const listener of Array.from(this.surfaceSessionListeners)) {
+      try {
+        listener(surfaceId, change);
+      } catch (error) {
+        log.warn('Surface session listener threw', { error });
+      }
+    }
+  }
+
+  /**
+   * Project a background device's catalog pages into that device's container,
+   * using the same Session projection as a metadata page. Navigation then
+   * draws the device the same way before and after it is rendered, and a
+   * switch finds its sessions already present. The rendered surface is never
+   * seeded: its live reads own it.
+   *
+   * `onlyMissing` adds sessions the container lacks and leaves every other
+   * one as it is: for pages older than what the container already holds.
+   */
+  public seedSurfaceSessions(
+    surfaceId: DeviceSurfaceId,
+    pages: readonly BackgroundSessionPage[],
+    options: { onlyMissing?: boolean } = {},
+  ): void {
+    if (surfaceId === getActiveSurfaceId()) return;
+    let container = this.surfaceContainers.get(surfaceId);
+    if (!container) {
+      container = createSurfaceStateContainer(surfaceId);
+      this.surfaceContainers.set(surfaceId, container);
+    }
+    const sessions = new Map(container.state.sessions);
+    let changed = false;
+    for (const page of pages) {
+      for (const metadata of page.sessions) {
+        if (metadata.status === 'archived') continue;
+        const existing = sessions.get(metadata.sessionId);
+        if (existing && options.onlyMissing) continue;
+        let seeded = container.seededSessions.has(metadata.sessionId);
+        if (seeded && existing && (existing.dialogTurns.length > 0 || existing.historyState !== 'metadata-only')) {
+          // Opened since it was seeded: it is a loaded session now.
+          container.seededSessions.delete(metadata.sessionId);
+          seeded = false;
+        }
+        if (existing && !seeded) {
+          // A session this window loaded keeps its state; only the catalog
+          // facts navigation shows are refreshed.
+          const titleState = deriveSessionTitleStateFromMetadata(metadata);
+          const lastFinishedAt = deriveLastFinishedAtFromMetadata(metadata);
+          if (existing.title === titleState.title && existing.lastActiveAt === metadata.lastActiveAt
+            && existing.lastFinishedAt === lastFinishedAt && existing.persistedStatus === metadata.status
+            && existing.hasUnreadCompletion === metadata.unreadCompletion
+            && existing.needsUserAttention === metadata.needsUserAttention) continue;
+          sessions.set(metadata.sessionId, {
+            ...existing, title: titleState.title, titleSource: titleState.titleSource,
+            titleI18nKey: titleState.titleI18nKey, titleI18nParams: titleState.titleI18nParams,
+            lastActiveAt: metadata.lastActiveAt, lastFinishedAt, persistedStatus: metadata.status,
+            hasUnreadCompletion: metadata.unreadCompletion, needsUserAttention: metadata.needsUserAttention,
+            unreadCompletionReceipt: persistedUnreadReceipt(metadata),
+          });
+          changed = true;
+          continue;
+        }
+        const record: SeededSessionRecord = {
+          metadata, workspaceId: metadata.workspaceId ?? page.workspaceId, workspacePath: page.workspacePath,
+          remoteConnectionId: page.remoteConnectionId, remoteSshHost: page.remoteSshHost,
+        };
+        const previous = container.seededSessions.get(metadata.sessionId);
+        if (previous && JSON.stringify(previous.metadata) === JSON.stringify(metadata)) continue;
+        container.seededSessions.set(metadata.sessionId, record);
+        sessions.set(metadata.sessionId, sessionFromPersistedMetadata(metadata, {
+          workspaceId: record.workspaceId,
+          projectWorkspaceId: metadata.projectWorkspaceId ?? record.workspaceId,
+          workspacePath: record.workspacePath,
+          remoteConnectionId: record.remoteConnectionId,
+          remoteSshHost: record.remoteSshHost,
+          maxContextTokens: DEFAULT_SEEDED_CONTEXT_TOKENS,
+        }));
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    container.state = { ...container.state, sessions };
+    this.notifySurfaceSessions(surfaceId);
+  }
+
+  /**
+   * Rebuild the rendered surface's seeded sessions through the normal
+   * metadata path (model context window, state machines) before they are
+   * opened. Untouched seeds only; a session that already has history stays.
+   */
+  public async promoteSeededSessions(targetSessionId?: string): Promise<void> {
+    const container = this.activeSurface;
+    const scope = getActiveSurfaceScope();
+    const byWorkspace = new Map<string, SeededSessionRecord[]>();
+    for (const [sessionId, record] of container.seededSessions) {
+      if (targetSessionId !== undefined && sessionId !== targetSessionId) continue;
+      if (!this.isRebuildableSeed(sessionId)) continue;
+      const group = byWorkspace.get(record.workspaceId) ?? [];
+      group.push(record);
+      byWorkspace.set(record.workspaceId, group);
+    }
+    for (const records of byWorkspace.values()) {
+      scope.assertCurrent('promote device catalog sessions');
+      const [first] = records;
+      await this.processPersistedSessionMetadataList(
+        records.map(record => record.metadata), first.workspacePath, first.remoteConnectionId, first.remoteSshHost,
+      );
+    }
+    scope.assertCurrent('finish device catalog session promotion');
+  }
+
+  /**
+   * Remove sessions a background device's host no longer lists (deleted or
+   * archived there). Never touches the rendered surface or a draft.
+   */
+  public dropSurfaceSessions(surfaceId: DeviceSurfaceId, sessionIds: readonly string[]): void {
+    if (surfaceId === getActiveSurfaceId() || sessionIds.length === 0) return;
+    const container = this.surfaceContainers.get(surfaceId);
+    if (!container) return;
+    const sessions = new Map(container.state.sessions);
+    let changed = false;
+    for (const sessionId of sessionIds) {
+      const session = sessions.get(sessionId);
+      if (!session || session.isTransient || isUnmaterializedSessionDraft(session)) continue;
+      sessions.delete(sessionId);
+      container.seededSessions.delete(sessionId);
+      changed = true;
+    }
+    if (!changed) return;
+    container.state = { ...container.state, sessions };
+    this.notifySurfaceSessions(surfaceId);
+  }
+
+  /** Drop seeds of a surface (account change); loaded sessions are untouched. */
+  public discardSeededSessions(surfaceId: DeviceSurfaceId): void {
+    const container = this.surfaceContainers.get(surfaceId);
+    if (!container || container.seededSessions.size === 0 || surfaceId === getActiveSurfaceId()) return;
+    const sessions = new Map(container.state.sessions);
+    for (const sessionId of container.seededSessions.keys()) sessions.delete(sessionId);
+    container.seededSessions.clear();
+    container.state = { ...container.state, sessions };
+    this.notifySurfaceSessions(surfaceId);
+  }
+
+  /**
+   * Adopt metadata the rendered device's host already returned (for example a
+   * device catalog page read just before this device was rendered), so a
+   * cross-device open needs no second round trip. Records are host-authored;
+   * they go through the same projection as a metadata page.
+   */
+  public async adoptHostSessionMetadata(workspaceId: string, sessions: readonly SessionMetadata[]): Promise<void> {
+    if (sessions.length === 0) return;
+    const { workspacePath, remoteConnectionId, remoteSshHost } = this.workspaceForId(workspaceId);
+    await this.processPersistedSessionMetadataList([...sessions], workspacePath, remoteConnectionId, remoteSshHost);
   }
 
   /**
@@ -7588,7 +8588,7 @@ export class FlowChatStore {
     limit: number,
     cursor?: string,
     traceSource = 'unknown',
-    options?: { fresh?: boolean; query?: SessionCatalogQuery },
+    options?: { fresh?: boolean; query?: SessionCatalogQuery; dedupeInFlight?: boolean },
   ): Promise<SessionMetadataPage> {
     const { remoteConnectionId, remoteSshHost } = this.workspaceForId(workspaceId);
     const requestKey = this.getMetadataPageRequestKey(
@@ -7596,6 +8596,9 @@ export class FlowChatStore {
     ) + JSON.stringify(options?.query ?? null);
     const existingRequest = this.metadataPageRequests.get(requestKey);
     const remote = isRemoteTraceContext(remoteConnectionId, remoteSshHost);
+    if (existingRequest && (options?.dedupeInFlight && existingRequest.completedAtMs === undefined)) {
+      return existingRequest.promise;
+    }
     if (existingRequest && !options?.fresh) {
       const completedAtMs = existingRequest.completedAtMs;
       const isRecentCompletedRequest =
@@ -7819,27 +8822,7 @@ export class FlowChatStore {
 
       const { stateMachineManager } = await import('../state-machine');
 
-      let models: any[] = [];
-      let defaultModels: Record<string, string> = {};
-      try {
-        const { configManager } = await import('@/infrastructure/config/services/ConfigManager');
-        const configData = await configManager.getConfigs([
-          'ai.models',
-          'ai.default_models',
-        ]);
-
-        if (Array.isArray(configData['ai.models'])) {
-          models = configData['ai.models'];
-        }
-        if (
-          configData['ai.default_models'] &&
-          typeof configData['ai.default_models'] === 'object'
-        ) {
-          defaultModels = configData['ai.default_models'] as Record<string, string>;
-        }
-      } catch (error) {
-        log.warn('Failed to load model config for session metadata, using defaults', { error });
-      }
+      const { models, defaultModels } = await this.loadSessionMetadataModelConfig();
 
       const processSession = async (metadata: any) => {
         try {
@@ -7912,7 +8895,6 @@ export class FlowChatStore {
               titleSource: titleState.titleSource,
               titleI18nKey: titleState.titleI18nKey,
               titleI18nParams: titleState.titleI18nParams,
-              workspaceSessionNumber: titleState.workspaceSessionNumber,
               titleStatus: hasDynamicDefaultTitle ? undefined : 'generated',
               dialogTurns: [],
               status: 'idle',
@@ -7954,6 +8936,7 @@ export class FlowChatStore {
               btwThreads: [],
               btwOrigin: relationship.btwOrigin,
               hasUnreadCompletion: metadata.unreadCompletion,
+              unreadCompletionReceipt: persistedUnreadReceipt(metadata),
               needsUserAttention: metadata.needsUserAttention,
               deepReviewRunManifest: metadata.deepReviewRunManifest,
               reviewTargetEvidence: metadata.reviewTargetEvidence,
@@ -7979,7 +8962,12 @@ export class FlowChatStore {
         }
       };
 
-      await Promise.all(sessions.map(processSession));
+      this.beginStateBatch();
+      try {
+        await Promise.all(sessions.map(processSession));
+      } finally {
+        this.endStateBatch(scope);
+      }
       startupTrace.markPhase('session_metadata_list_end', {
         remote,
         source: traceSource,
@@ -8061,6 +9049,7 @@ export class FlowChatStore {
       requireActiveSession: true,
       shouldApply,
       shouldReplayRuntimeSnapshot: () => false,
+      synchronizeHistoryCatalog: true,
     });
     if (!result.applied && shouldApply?.() !== false && this.state.sessions.get(sessionId) !== session) {
       throw new Error('Session history changed during source synchronization');
@@ -8082,6 +9071,8 @@ export class FlowChatStore {
       requireActiveSession?: boolean;
       shouldApply?: () => boolean;
       shouldReplayRuntimeSnapshot?: (snapshot: SessionRuntimeEventSnapshot) => boolean;
+      /** Explicit recovery accepts a new host revision even if its previews are incomplete. */
+      synchronizeHistoryCatalog?: boolean;
     },
   ): Promise<PeerSessionSnapshotRefreshResult> {
     const scope = getActiveSurfaceScope();
@@ -8106,6 +9097,11 @@ export class FlowChatStore {
     // This snapshot describes the device it was read from; reconciling it into
     // the surface that is rendered now would merge two devices' turns.
     scope.assertCurrent('refreshPeerSessionSnapshot');
+    if (isAcpFlowSession(initialSession) && restored.executionProjection !== 'acp'
+      && isRuntimeSessionProjectionStale(scope.surfaceId, sessionId)) {
+      this.setSessionHistoryState(sessionId, 'failed');
+      throw new Error('ACP execution recovery is not supported by this host');
+    }
     if (restored.interactionSnapshot?.sessionId === sessionId) {
       liveSessionInteractionStore.reconcilePermissionSnapshot(
         scope.surfaceId,
@@ -8121,6 +9117,7 @@ export class FlowChatStore {
       sessionId,
       backendActive,
       persistTailTurnId,
+      restored.executionProjection,
     );
     const activeTurnId = backendActive
       ? runtimeEventSnapshot?.activeTurnId ?? persistTailTurnId
@@ -8159,12 +9156,55 @@ export class FlowChatStore {
         return prev;
       }
       const persistMergeSafe = session === initialSession;
+      // A live event racing this read can only have written the Turn the Host
+      // is executing. Turns the Host reports settled are unaffected by that
+      // race, and skipping them left a Turn truncated when a remote controller
+      // started the next Turn while this window rendered another device.
+      const adoptSettledTurns = (turns: DialogTurn[]): DialogTurn[] => {
+        let adopted = turns;
+        for (const snapshotTurn of snapshotTurns) {
+          if (snapshotTurn.id === activeTurnId || !isSettledTurnStatus(snapshotTurn.status)) {
+            continue;
+          }
+          const index = adopted.findIndex(turn => turn.id === snapshotTurn.id);
+          if (
+            index === -1 ||
+            adopted[index] === snapshotTurn ||
+            !persistedReadMayReplaceTurn(
+              sessionId,
+              adopted[index],
+              snapshotTurn,
+              activeTurnId,
+              Boolean(runtimeEventSnapshot),
+              true,
+            )
+          ) {
+            continue;
+          }
+          if (adopted === turns) {
+            adopted = [...turns];
+          }
+          adopted[index] = preserveLiveTurnMetrics(adopted[index], snapshotTurn);
+        }
+        return adopted;
+      };
+
       // A live event or hydrate won the race while HostInvoke was in flight.
-      // Persisted-turn merge is then unsafe, but a required Runtime replay
-      // still needs an empty current-Turn shell — hiding the journal used to
-      // leave in-progress tool cards frozen.
+      // Persisted-turn merge is then unsafe for the executing Turn, but a
+      // required Runtime replay still needs an empty current-Turn shell —
+      // hiding the journal used to leave in-progress tool cards frozen.
       if (!persistMergeSafe && !runtimeReplaySnapshot) {
-        return prev;
+        const adoptedTurns = adoptSettledTurns(session.dialogTurns);
+        if (adoptedTurns === session.dialogTurns) {
+          return prev;
+        }
+        return {
+          ...prev,
+          sessions: new Map(prev.sessions).set(sessionId, {
+            ...session,
+            dialogTurns: adoptedTurns,
+          }),
+        };
       }
 
       if (!persistMergeSafe && runtimeReplaySnapshot) {
@@ -8172,7 +9212,7 @@ export class FlowChatStore {
         if (!replayTurnId) {
           return prev;
         }
-        const mergedTurns = [...session.dialogTurns];
+        const mergedTurns = adoptSettledTurns(session.dialogTurns).slice();
         const existingIndex = mergedTurns.findIndex(turn => turn.id === replayTurnId);
         if (existingIndex === -1) {
           const shell = snapshotTurns.find(turn => turn.id === replayTurnId);
@@ -8201,23 +9241,27 @@ export class FlowChatStore {
       let turnsChanged = false;
       for (const snapshotTurn of snapshotTurns) {
         const existingIndex = mergedTurns.findIndex(turn => turn.id === snapshotTurn.id);
+        // The Runtime journal replay *is* the runtime writer, so it always
+        // establishes its own active Turn.
+        const isRuntimeReplayTurn = Boolean(runtimeReplaySnapshot)
+          && snapshotTurn.id === runtimeReplaySnapshot?.activeTurnId;
         if (existingIndex === -1) {
           mergedTurns.push(snapshotTurn);
           turnsChanged = true;
         } else if (
-          // The Runtime journal replay *is* the runtime writer, so it always
-          // establishes its own active Turn.
-          runtimeReplaySnapshot && snapshotTurn.id === runtimeReplaySnapshot.activeTurnId
-            ? true
-            : persistedReadMayReplaceTurn(
-                sessionId,
-                mergedTurns[existingIndex],
-                snapshotTurn,
-                activeTurnId,
-                Boolean(runtimeEventSnapshot),
-              )
+          isRuntimeReplayTurn
+          || persistedReadMayReplaceTurn(
+            sessionId,
+            mergedTurns[existingIndex],
+            snapshotTurn,
+            activeTurnId,
+            Boolean(runtimeEventSnapshot),
+            true,
+          )
         ) {
-          mergedTurns[existingIndex] = snapshotTurn;
+          mergedTurns[existingIndex] = isRuntimeReplayTurn
+            ? snapshotTurn
+            : preserveLiveTurnMetrics(mergedTurns[existingIndex], snapshotTurn);
           turnsChanged = true;
         }
       }
@@ -8243,7 +9287,10 @@ export class FlowChatStore {
         }
       }
       const turnCatalog = restored.turnCatalog?.sessionId === sessionId
-        ? selectPreferredTurnCatalog(session.turnCatalog, restored.turnCatalog)
+        ? options?.synchronizeHistoryCatalog
+          && session.turnCatalog?.revision !== restored.turnCatalog.revision
+          ? restored.turnCatalog
+          : selectPreferredTurnCatalog(session.turnCatalog, restored.turnCatalog)
         : session.turnCatalog;
       const restoredAgentType = resolveRestoredAgentType(
         restored.session.agentType, session.mode, session.config.agentType,
@@ -8363,7 +9410,7 @@ export class FlowChatStore {
       sessionId,
       this.sessionHistoryWorkspaceId(sessionId),
       `settled-turn-${turnId.slice(0, 8)}`,
-      initialSession.sessionKind === 'subagent',
+      shouldIncludeInternalSession(initialSession),
       SETTLED_TURN_RECONCILE_TAIL_TURN_COUNT,
     );
     scope.assertCurrent('reconcileSettledDialogTurn');
@@ -8375,6 +9422,7 @@ export class FlowChatStore {
       sessionId,
       backendActive,
       persistedTailTurnId,
+      restored.executionProjection,
     );
     const hostExecutingTurnId = backendActive
       ? runtimeSnapshot?.activeTurnId ?? persistedTailTurnId
@@ -8403,7 +9451,10 @@ export class FlowChatStore {
         return prev;
       }
       const current = session.dialogTurns[turnIndex];
-      const reconciled = preserveClientDerivedDisplayItems(current, incoming);
+      const reconciled = preserveLiveTurnMetrics(
+        current,
+        preserveClientDerivedDisplayItems(current, incoming),
+      );
       if (
         !['completed', 'cancelled', 'error'].includes(current.status)
         || !persistedReadMayReplaceTurn(
@@ -8412,6 +9463,7 @@ export class FlowChatStore {
           reconciled,
           hostExecutingTurnId,
           Boolean(runtimeSnapshot),
+          true,
         )
       ) {
         return prev;
@@ -8520,12 +9572,26 @@ export class FlowChatStore {
       limit?: number;
       includeInternal?: boolean;
       deferFullHistoryUntilActive?: boolean;
+      /** Retain a speculative last-Turn read without loading older history. */
+      retainInactiveTail?: boolean;
       /** A background source refresh must not replace a view after drafting starts. */
       shouldApply?: () => boolean;
     }
   ): Promise<void> {
     const traceStartedAt = nowMs();
     const initialSession = this.state.sessions.get(sessionId);
+    const includeInternal = options?.includeInternal
+      ?? (shouldIncludeInternalSession(initialSession) || undefined);
+    const prewarmStillApplies = (): boolean => {
+      if (options?.retainInactiveTail !== true) return true;
+      const session = this.state.sessions.get(sessionId);
+      return session?.isHistorical === true
+        && session.dialogTurns === initialSession?.dialogTurns
+        && session.config === initialSession?.config
+        && session.workspaceId === initialSession?.workspaceId
+        && session.remoteConnectionId === initialSession?.remoteConnectionId
+        && session.remoteSshHost === initialSession?.remoteSshHost;
+    };
     const remoteConnectionId = initialSession?.remoteConnectionId;
     const remoteSshHost = initialSession?.remoteSshHost;
     const remote = isRemoteTraceContext(remoteConnectionId, remoteSshHost);
@@ -8585,15 +9651,26 @@ export class FlowChatStore {
       return;
     }
     if (scope.surfaceId !== 'local') {
+      if (isUnmaterializedSessionDraft(initialSession)) return;
       if (initialSession?.externalHistory?.mode === 'follow') {
         // Relay history has its own cursor/version contract. Until it can pin
         // immutable source snapshots, do not silently project a stale source.
         this.setSessionHistoryState(sessionId, 'failed');
         throw new Error(i18nService.t('flow-chat:externalHistory.unsupportedSurface'));
       }
-      this.setSessionHistoryState(sessionId, 'hydrating');
+      // An open subscription is already the live owner and announces no second
+      // first page; marking it hydrating again would block submission until
+      // an unrelated stream restart happened to report ready.
+      const open = this.activeSurface.relaySessionHistory.has(sessionId)
+        && initialSession?.historyState === 'ready';
+      if (!open) this.setSessionHistoryState(sessionId, 'hydrating');
       await this.loadRelaySessionHistory(sessionId);
       scope.assertCurrent('load relay session history');
+      startupTrace.markPhase('historical_session_hydrate_end', {
+        remote: true, sessionId, sessionTraceId, surfaceId: scope.surfaceId,
+        turnCount: this.state.sessions.get(sessionId)?.dialogTurns.length ?? 0,
+        durationMs: elapsedMs(traceStartedAt),
+      });
       return;
     }
     const suppressInitialHydratingState =
@@ -8604,7 +9681,7 @@ export class FlowChatStore {
       initialSession.historyState === 'metadata-only';
     let hydratingStateNotified = false;
     const notifyHydratingState = (): void => {
-      if (options?.shouldApply) return;
+      if (options?.shouldApply || options?.retainInactiveTail) return;
       if (suppressInitialHydratingState) {
         return;
       }
@@ -8631,7 +9708,7 @@ export class FlowChatStore {
       let restoredRuntimeEventSnapshot: SessionRuntimeEventSnapshot | undefined;
 
       const stateMachineManagerPromise = import('../state-machine');
-      if (!isAcpSession) {
+      {
         const restoreStartedAt = nowMs();
         startupTrace.markPhase('historical_session_restore_start', {
           remote,
@@ -8659,7 +9736,7 @@ export class FlowChatStore {
                   sessionId,
                   this.sessionHistoryWorkspaceId(sessionId),
                   sessionTraceId,
-                  options?.includeInternal,
+                  includeInternal,
                 );
                 notifyHydratingState();
                 const restored = await restoredPromise;
@@ -8687,7 +9764,7 @@ export class FlowChatStore {
               sessionId,
               this.sessionHistoryWorkspaceId(sessionId),
               sessionTraceId,
-              options?.includeInternal,
+              includeInternal,
             );
             notifyHydratingState();
             restoredSessionInfo = await restoredSessionPromise;
@@ -8703,29 +9780,35 @@ export class FlowChatStore {
                 sessionId,
                 this.sessionHistoryWorkspaceId(sessionId),
                 sessionTraceId,
-                options?.includeInternal,
+                includeInternal,
                 historicalSessionInitialTailTurnCount(remote),
               );
               notifyHydratingState();
               const restored = await restoredPromise;
-              restoredSessionInfo = restored.session;
-              turns = restored.turns;
-              contextRestoreState =
-                restored.contextRestoreState === 'ready' ? 'ready' : 'pending';
-              restoredHistoryPartial = restored.isPartial === true;
-              restoredLoadedTurnCount = restored.loadedTurnCount;
-              restoredTotalTurnCount = restored.totalTurnCount;
-              restoredTurnCatalog = restored.turnCatalog?.sessionId === sessionId
-                ? restored.turnCatalog
-                : undefined;
-              restoredTiming = restored.timings;
-              restoredCurrentContextUsage = restored.currentContextUsage;
-              restoredRuntimeEventSnapshot = coerceRuntimeEventSnapshot(
-                restored.runtimeEventSnapshot,
-                sessionId,
-                isBackendSessionActivelyProcessing(restored.session.state),
-                restored.turns[restored.turns.length - 1]?.turnId,
-              );
+              // Older hosts have only a native Runtime snapshot, which is
+              // not an execution fact for an ACP prompt. Keep their existing
+              // persisted-history fallback instead of treating it as idle.
+              if (!isAcpSession || restored.executionProjection === 'acp') {
+                restoredSessionInfo = restored.session;
+                turns = restored.turns;
+                contextRestoreState =
+                  restored.contextRestoreState === 'ready' ? 'ready' : 'pending';
+                restoredHistoryPartial = restored.isPartial === true;
+                restoredLoadedTurnCount = restored.loadedTurnCount;
+                restoredTotalTurnCount = restored.totalTurnCount;
+                restoredTurnCatalog = restored.turnCatalog?.sessionId === sessionId
+                  ? restored.turnCatalog
+                  : undefined;
+                restoredTiming = restored.timings;
+                restoredCurrentContextUsage = restored.currentContextUsage;
+                restoredRuntimeEventSnapshot = coerceRuntimeEventSnapshot(
+                  restored.runtimeEventSnapshot,
+                  sessionId,
+                  isBackendSessionActivelyProcessing(restored.session.state),
+                  restored.turns[restored.turns.length - 1]?.turnId,
+                  restored.executionProjection,
+                );
+              }
             } catch (error) {
               if (!isUnsupportedTauriCommandError(error, 'restore_session_view')) {
                 throw error;
@@ -8797,7 +9880,7 @@ export class FlowChatStore {
       // machine they are about to drive is shared, so a stale hydrate must stop
       // here rather than commit into whichever surface is rendered now.
       scope.assertCurrent('loadSessionHistory');
-      if (options?.shouldApply && !options.shouldApply()) return;
+      if (!prewarmStillApplies() || (options?.shouldApply && !options.shouldApply())) return;
       // A local restore may have started just before the observer bound this
       // session. Re-check ownership after every restore await and before any
       // commit or state-machine mutation so that late empty history cannot
@@ -8817,6 +9900,7 @@ export class FlowChatStore {
 
       const skipStaleLocalHydrateCommit =
         !remote &&
+        options?.retainInactiveTail !== true &&
         options?.deferFullHistoryUntilActive === true &&
         this.state.activeSessionId !== sessionId;
       if (skipStaleLocalHydrateCommit) {
@@ -8905,11 +9989,12 @@ export class FlowChatStore {
               loaded,
               activeTurnId,
               Boolean(restoredRuntimeEventSnapshot),
+              Boolean(restoredSessionInfo?.state),
             )
           ) {
             return existing;
           }
-          return loaded;
+          return existing ? preserveLiveTurnMetrics(existing, loaded) : loaded;
         });
 
         const updatedSession = {
@@ -8996,11 +10081,19 @@ export class FlowChatStore {
           });
         }
       }
-      if (activeTurnId && isSurfaceReconcileEnabled()) {
-        const { requestPeerSessionRefresh } = await import(
+      if (restoredRuntimeEventSnapshot || (activeTurnId && isSurfaceReconcileEnabled())) {
+        const { requestPeerSessionRefresh, requestRuntimeProjectionRepair } = await import(
           '../services/flow-chat-manager/PeerSessionRefreshModule'
         );
-        requestPeerSessionRefresh(sessionId);
+        scope.assertCurrent('request restored Runtime projection replay');
+        if (restoredRuntimeEventSnapshot) {
+          // The active Turn above is an empty journal-replay shell. A local
+          // reload also needs replay, even if this window never changed device.
+          // The stream gap survives a request made before refresh installation.
+          requestRuntimeProjectionRepair(sessionId);
+        } else {
+          requestPeerSessionRefresh(sessionId);
+        }
       }
       completeSessionMutationReconciliation(sessionId);
       startupTrace.markPhase('historical_session_hydrate_end', {
@@ -9033,7 +10126,7 @@ export class FlowChatStore {
             workspaceId: this.sessionHistoryWorkspaceId(sessionId),
             remoteConnectionId,
             remoteSshHost,
-            includeInternal: options?.includeInternal,
+            includeInternal,
             requireActiveSession: options?.deferFullHistoryUntilActive === true,
             initialSessionTraceId: sessionTraceId,
             expectedDialogTurnIds: dialogTurns.map(turn => turn.id),
@@ -9050,6 +10143,8 @@ export class FlowChatStore {
         }
       }
     } catch (error) {
+      if (isSurfaceChangedError(error)) throw error;
+      if (!prewarmStillApplies()) return;
       // The same race can fail instead of resolving. Once dispatch owns the
       // session, that stale local failure must not relabel its projection as a
       // failed historical session or surface an irrelevant restore error.
@@ -9146,6 +10241,7 @@ export class FlowChatStore {
 
       const converted = {
       id: turn.turnId,
+      publishedFigures: turn.publishedFigures,
       sessionId: turn.sessionId,
       kind: turn.kind || 'user_dialog',
       agentType: turn.agentType,
@@ -9271,6 +10367,7 @@ export class FlowChatStore {
           providerId: round.providerId,
           modelConfigId: round.modelConfigId,
           effectiveModelName: round.effectiveModelName,
+          routing: round.routing,
           firstChunkMs: round.firstChunkMs,
           firstVisibleOutputMs: round.firstVisibleOutputMs,
           streamDurationMs: round.streamDurationMs,

@@ -3,7 +3,7 @@ import { RotateCcw } from 'lucide-react';
 
 import { useI18n } from '@/infrastructure/i18n';
 import { getAppearanceOverlayHost } from '@/infrastructure/appearance/runtime/AppearanceOverlayHost';
-import { flowChatStore } from '@/flow_chat/store/FlowChatStore';
+import { markAllSessionsRead } from '@/app/services/markAllSessionsRead';
 import { useSubmenuIntent } from '@/shared/utils/useSubmenuIntent';
 import { EXTERNAL_SESSION_NAMES, type ExternalSessionEcosystem } from '@/shared/types/external-session';
 import { subscribeOverlayInteraction, createOverlayPortal, Icon, IconButton, Menu, MenuItem, MenuSection, MenuSeparator, Tooltip } from '@openbitfun/ui';
@@ -129,7 +129,7 @@ const WorkspaceSessionFilterMenu: React.FC = () => {
       kind: 'single', value: view.ordering, options: ['updated', 'status', 'created', 'name'] as WorkspaceSessionOrdering[], choose: value => view.setOrdering(value as WorkspaceSessionOrdering),
     },
     show: {
-      kind: 'single', value: view.show, options: ['all', 'unread', 'attention'] as WorkspaceSessionShow[], choose: value => view.setShow(value as WorkspaceSessionShow),
+      kind: 'single', value: view.show, options: ['all', 'unread', 'attention', 'archived'] as WorkspaceSessionShow[], choose: value => view.setShow(value as WorkspaceSessionShow),
     },
     status: {
       filter: 'hiddenStatuses',
@@ -294,7 +294,8 @@ const WorkspaceSessionFilterMenu: React.FC = () => {
         ) : null}
         <MenuItem
           onClick={() => {
-            flowChatStore.clearAllSessionUnreadCompletions();
+            // The sidebar lists every device: mark theirs read on their hosts too.
+            markAllSessionsRead();
             close();
           }}
         >

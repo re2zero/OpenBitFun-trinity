@@ -6,6 +6,8 @@
 import React, { useState, useCallback, useRef, useEffect, useMemo, useId } from 'react';
 import { withConversationExcerptFallback } from '@/shared/utils/conversationExcerpt';
 import { getAppearanceOverlayHost } from '@/infrastructure/appearance/runtime/AppearanceOverlayHost';
+import { ImageLightboxCopyButton } from '@/shared/ui/ImageLightboxCopy';
+import { useImageLightboxCopy } from '@/shared/ui/useImageLightboxCopy';
 import { CircleAlert, RotateCcw, Loader2 } from 'lucide-react';
 import type { DialogTurn, FlowUserSteeringItem } from '../../types/flow-chat';
 import type { ImageContext } from '@/shared/types/context';
@@ -27,7 +29,7 @@ import { globalEventBus } from '@/infrastructure/event-bus';
 import { shouldIgnoreCardToggleClick } from '@/shared/utils/textSelection';
 import { observeElementResize } from '@/shared/utils/sharedResizeObserver';
 import { formatContextForPrompt } from '@/shared/utils/contextPrompt';
-import { Button, Dialog, DialogClose, Tooltip, Icon, IconButton, MenuItem, MenuPopover, type MenuEntry, type MenuItemProps } from '@openbitfun/ui';
+import { Button, Dialog, DialogBody, DialogClose, DialogFooter, DialogHeader, DialogHeading, DialogTitle, Textarea, Tooltip, Icon, IconButton, MenuItem, MenuPopover, type MenuEntry, type MenuItemProps } from '@openbitfun/ui';
 import { confirmDanger } from '@/infrastructure/confirm-dialog';
 import { ToolProcessingDots } from '@openbitfun/ui/flow-chat';
 import { UserMessageEditComposer } from './UserMessageEditComposer';
@@ -35,7 +37,7 @@ import {
   describeUserMessageEditImpact,
   editAndRerunUserMessage,
 } from '../../services/UserMessageEditService';
-import { rollbackSessionToTurn } from '../../services/SessionRollbackService';
+import { RollbackOutcomeUnknownError, rollbackSessionToTurn } from '../../services/SessionRollbackService';
 import { createLogger } from '@/shared/utils/logger';
 import type { SessionUsageReport } from '@/infrastructure/api/service-api/SessionAPI';
 import { SessionUsageReportCard } from '../usage/SessionUsageReportCard';
@@ -59,7 +61,10 @@ import {
 import { restoreImageContextsFromPayload } from '../../utils/imageContextRestoration';
 import { writeComposerClipboardPayload } from '../../utils/composerClipboard';
 import { buildImagePayload } from '../../utils/imagePayload';
-import { UserMessagePresentationContent, UserMessageTextContent } from './UserMessagePresentationContent';
+import { UserMessagePresentationContent } from './UserMessagePresentationContent';
+import { UserMessageLargePasteContext } from './userMessageLargePasteContext';
+import { expandLargePastes, readLargePastesMetadata } from '../../utils/largePasteMetadata';
+import { splitUserMessagePreview } from './userMessagePreview';
 import { UserMessageImage } from './UserMessageImage';
 import { useSubmittedMessageMotion } from './useSubmittedMessageMotion';
 import { finishSubmittedMessagePreview } from '../../services/submittedMessagePresentation';
@@ -136,6 +141,7 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
     const [expanded, setExpanded] = useState(false);
     const [hasOverflow, setHasOverflow] = useState(false);
     const [lightboxImage, setLightboxImage] = useState<string | null>(null);
+    const lightboxCopy = useImageLightboxCopy(lightboxImage);
     const [actionMenuOpen, setActionMenuOpen] = useState(false);
     const actionMenuAnchorRef = useRef<HTMLButtonElement>(null);
     const actionMenuId = useId();
@@ -177,6 +183,38 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
       const presentation = parseComposerPresentation(message?.metadata?.composerPresentation);
       return hasComposerPresentationReferences(presentation) ? presentation : null;
     }, [message?.metadata?.composerPresentation]);
+    const largePastes = useMemo(
+      () => readLargePastesMetadata(message?.metadata),
+      [message?.metadata],
+    );
+    // Edit works on the real text: the edit composer has no paste store, and an
+    // unchanged edit must still compare equal to the original.
+    const editableContent = useMemo(
+      () => expandLargePastes(messageContent, largePastes),
+      [largePastes, messageContent],
+    );
+    const editablePresentation = useMemo(() => (
+      composerPresentation && largePastes
+        ? {
+            ...composerPresentation,
+            segments: composerPresentation.segments.map(segment => (
+              segment.kind === 'text'
+                ? { ...segment, text: expandLargePastes(segment.text, largePastes) }
+                : segment
+            )),
+          }
+        : composerPresentation
+    ), [composerPresentation, largePastes]);
+    const [openLargePaste, setOpenLargePaste] = useState<string | null>(null);
+    const [largePasteCopied, setLargePasteCopied] = useState(false);
+    const largePasteContextValue = useMemo(() => (largePastes ? {
+      largePastes,
+      openLargePaste: (placeholder: string) => {
+        setLargePasteCopied(false);
+        setOpenLargePaste(placeholder);
+      },
+    } : null), [largePastes]);
+    const openLargePasteText = openLargePaste ? largePastes?.[openLargePaste] ?? null : null;
     const messageImages = useMemo(() => message?.images ?? [], [message?.images]);
     const restoredComposerContexts = useMemo(() => [
       ...(composerPresentation ? composerPresentationContexts(composerPresentation) : []),
@@ -196,6 +234,7 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
       [restoredComposerContexts],
     );
     const isUsageReportMessage = message?.metadata?.localCommandKind === 'usage_report';
+    const isGenUIHostEvidence = Boolean(message?.metadata?.genUIHostRepair);
     const isGoalLoadingMessage = Boolean(message?.metadata?.threadGoalKickoff);
     const isThreadGoalContinuationCheck = Boolean(message?.metadata?.threadGoalContinuation);
     const isThreadGoalSystemMessage = Boolean(
@@ -209,7 +248,7 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
       () => resolveSessionRelationship(activeSession),
       [activeSession]
     );
-    const canShowRollbackAction = allowUserMessageRollback && !sessionRelationship.isSubagent;
+    const canShowRollbackAction = allowUserMessageRollback && !sessionRelationship.isSubagent && !isGenUIHostEvidence;
 
     const currentSession = activeSessionOverride
       ?? (sessionId ? flowChatStore.getState().sessions.get(sessionId) ?? null : null)
@@ -261,10 +300,11 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
       !isRemoteSession &&
       !isFollowedSource &&
       !isThreadGoalSystemMessage &&
+      !isGenUIHostEvidence &&
       !isSystemTriggered &&
       !steeringStatus && !hostQueueStatus;
     const canEdit = canEditBase && isSessionIdle && !isEditSubmitting && !sessionMutation;
-    const canShowEditAction = allowUserMessageEdit && !isFailed && !isThreadGoalSystemMessage && !hostQueueStatus;
+    const canShowEditAction = allowUserMessageEdit && !isFailed && !isThreadGoalSystemMessage && !isGenUIHostEvidence && !hostQueueStatus;
     const canShowRollbackMenuItem = !isFailed && canShowRollbackAction && !steeringStatus && !hostQueueStatus;
     const canShowActionMenu = canShowEditAction || canShowRollbackMenuItem;
     const rollbackPending = sessionMutation?.kind === 'rollback' && sessionMutation.targetTurnId === turnId;
@@ -326,15 +366,20 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
 
       return cleaned;
     }, [isThreadGoalContinuationCheck, messageContent, messageImages]);
-    const copyText = composerPresentation
+    const copyText = expandLargePastes(composerPresentation
       ? composerPresentationToAccessibleText(composerPresentation)
-      : messageContent;
+      : messageContent, largePastes);
     // The readable value stays in text/plain while the canonical token text
     // rides along in the HTML flavor, so pasting a copied message back into the
     // composer rebuilds its capsules instead of leaving their source text.
-    const copyTokens = composerPresentation
+    const copyTokens = expandLargePastes(composerPresentation
       ? composerPresentationToClipboardText(composerPresentation)
-      : messageContent;
+      : messageContent, largePastes);
+
+    const messagePreview = useMemo(() => splitUserMessagePreview(composerPresentation ?? {
+      version: 1,
+      segments: [{ kind: 'text', text: displayText }],
+    }), [composerPresentation, displayText]);
     
     // Check whether content overflows. Uses the shared ResizeObserver instead
     // of a per-message window resize listener: observer callbacks run after
@@ -348,7 +393,8 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
 
       const checkOverflow = () => {
         // Detect truncated text.
-        const isOverflowing = element.scrollHeight > element.clientHeight ||
+        const isOverflowing = messagePreview.overflow !== null ||
+                              element.scrollHeight > element.clientHeight ||
                               element.scrollWidth > element.clientWidth;
         setHasOverflow(isOverflowing);
       };
@@ -361,7 +407,7 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
       // window-resize handler, which re-read the ref lazily on every event), so
       // the effect must re-run on those transitions or it keeps observing a
       // detached node and never observes the live one.
-    }, [composerPresentation, displayText, expanded, isEditing, isFailed]);
+    }, [messagePreview, expanded, isEditing, isFailed]);
     
     // Copy the user message.
     const handleCopy = useCallback(async (e: React.MouseEvent) => {
@@ -374,6 +420,16 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
         log.error('Failed to copy', error);
       }
     }, [copyText, copyTokens]);
+
+    const handleCopyLargePaste = useCallback(async () => {
+      if (openLargePasteText === null) return;
+      try {
+        await navigator.clipboard.writeText(openLargePasteText);
+        setLargePasteCopied(true);
+      } catch (error) {
+        log.error('Failed to copy pasted content', error);
+      }
+    }, [openLargePasteText]);
 
     const handleRollback = useCallback(async () => {
       if (!canRollback || !resolvedSessionId) return;
@@ -413,20 +469,26 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
             content: composerContent,
             contexts: restoredComposerContexts,
             ...(composerPresentation ? { composerPresentation } : {}),
+            ...(largePastes ? { largePastes } : {}),
           });
         }
 
         notificationService.success(t('message.rollbackSuccess'));
       } catch (error) {
         log.error('Rollback failed', error);
+        if (error instanceof RollbackOutcomeUnknownError) {
+          // The session now shows the device's own history; nothing to restore here.
+          notificationService.warning(error.message);
+          return;
+        }
         notificationService.error(`${t('message.rollbackFailed')}: ${error instanceof Error ? error.message : String(error)}`);
       }
-    }, [actionTurnIndex, canRollback, composerPresentation, resolvedSessionId, restoredComposerContexts, t, turnId, messageContent]);
+    }, [actionTurnIndex, canRollback, composerPresentation, largePastes, resolvedSessionId, restoredComposerContexts, t, turnId, messageContent]);
 
     const handleBeginEdit = useCallback(() => {
       if (!canEdit) return;
-      beginEdit(turnId, messageContent);
-    }, [beginEdit, canEdit, messageContent, turnId]);
+      beginEdit(turnId, editableContent);
+    }, [beginEdit, canEdit, editableContent, turnId]);
 
     const actionMenuItems: MenuEntry[] = [
       ...(canShowEditAction ? [{
@@ -448,11 +510,11 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
     const handleSubmitEdit = useCallback(async (submittedPresentation?: ComposerPresentation) => {
       if (!resolvedSessionId || actionTurnIndex < 0 || isEditSubmitting) return;
 
-      const editedPresentation = submittedPresentation ?? composerPresentation;
+      const editedPresentation = submittedPresentation ?? editablePresentation;
       const editedContent = editedPresentation
         ? composerPresentationToEditorText(editedPresentation)
         : editDraft.trim();
-      if (!editedContent || editedContent === messageContent.trim()) {
+      if (!editedContent || editedContent === editableContent.trim()) {
         cancelEdit();
         return;
       }
@@ -479,7 +541,7 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
         await editAndRerunUserMessage({
           sessionId: resolvedSessionId,
           turnId,
-          originalContent: messageContent,
+          originalContent: editableContent,
           editedContent,
           agentType: currentSession?.mode,
           rerun: async (content, agentType, sessionMutationLeaseId) => {
@@ -516,18 +578,22 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
         notificationService.success(t('message.editSuccess'));
       } catch (error) {
         log.error('Message edit failed', { sessionId: resolvedSessionId, turnId, error });
-        notificationService.error(`${t('message.editFailed')}: ${error instanceof Error ? error.message : String(error)}`);
+        if (error instanceof RollbackOutcomeUnknownError) {
+          notificationService.warning(error.message);
+        } else {
+          notificationService.error(`${t('message.editFailed')}: ${error instanceof Error ? error.message : String(error)}`);
+        }
       } finally {
         setEditSubmitting(false);
       }
     }, [
       cancelEdit,
       actionTurnIndex,
-      composerPresentation,
       currentSession?.mode,
       editDraft,
+      editableContent,
+      editablePresentation,
       isEditSubmitting,
-      messageContent,
       restoredImageContexts,
       resolvedSessionId,
       setEditSubmitting,
@@ -555,11 +621,12 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
         content: messageContent,
         contexts: restoredComposerContexts,
         ...(composerPresentation ? { composerPresentation } : {}),
+        ...(largePastes ? { largePastes } : {}),
       });
       if (submissionPhase === 'failed' && resolvedSessionId) {
         finishSubmittedMessagePreview(getActiveSurfaceScope(), resolvedSessionId, turnId);
       }
-    }, [composerPresentation, messageContent, restoredComposerContexts, submissionPhase, resolvedSessionId, turnId]);
+    }, [composerPresentation, largePastes, messageContent, restoredComposerContexts, submissionPhase, resolvedSessionId, turnId]);
 
     const handleOpenUsageReport = useCallback((report: SessionUsageReport, initialTab?: SessionUsagePanelTab) => {
       void import('../../services/openSessionUsageReport').then(({ openSessionUsagePanel }) => {
@@ -569,28 +636,12 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
           sessionId: currentSession?.sessionId ?? resolvedSessionId,
           workspacePath: currentSession?.workspacePath,
           initialTab,
-          title: t('usage.title'),
+          title: t('usage.panel.report'),
           expand: true,
         });
       });
     }, [currentSession?.sessionId, currentSession?.workspacePath, messageContent, resolvedSessionId, t]);
     
-    // Collapse when clicking outside.
-    useEffect(() => {
-      if (!expanded) return;
-      
-      const handleClickOutside = (e: MouseEvent) => {
-        if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-          setExpanded(false);
-        }
-      };
-      
-      document.addEventListener('mousedown', handleClickOutside);
-      return () => {
-        document.removeEventListener('mousedown', handleClickOutside);
-      };
-    }, [expanded]);
-
     // Avoid zero-size errors by rendering a placeholder instead of null.
     if (!message) {
       return <div data-openbitfun-product-component="user-message-item" data-openbitfun-product-part="root" style={{ minHeight: '1px' }} />;
@@ -621,6 +672,10 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
       );
     }
 
+    // Alternate transcript surfaces may render this component without the
+    // virtual-item projection. Host repair evidence stays invisible there too.
+    if (isGenUIHostEvidence) return null;
+
     const messageImageGallery = messageImages.length > 0 ? (
       <div
         className="user-message-item__images"
@@ -633,6 +688,21 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
       </div>
     ) : null;
     
+    const messageTextContent = (
+      <UserMessageLargePasteContext.Provider value={largePasteContextValue}>
+        {messagePreview.overflow ? (
+          <>
+            <span className="user-message-item__content-preview">
+              <UserMessagePresentationContent presentation={messagePreview.preview} />
+            </span>
+            <span className="user-message-item__content-overflow">
+              <UserMessagePresentationContent presentation={messagePreview.overflow} />
+            </span>
+          </>
+        ) : <UserMessagePresentationContent presentation={messagePreview.preview} />}
+      </UserMessageLargePasteContext.Provider>
+    );
+
     return (
       <div className="user-message-item-shell" ref={shellRef}>
         {messageImageGallery}
@@ -648,7 +718,7 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
           data-status={submissionPhase === 'failed' ? 'error' : resolvedTurnStatus || ''}
           data-failed={isFailed || submissionPhase === 'failed' ? 'true' : 'false'}
         >
-        <span className="user-message-item__surface" aria-hidden="true" />
+        <span className="user-message-item__surface" aria-hidden="true" data-openbitfun-product-component="user-message-item" data-openbitfun-product-part="surface" />
         {isEditing ? (
           <div className="user-message-item__edit-layout">
             <UserMessageEditComposer
@@ -660,7 +730,7 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
               onChange={setEditDraft}
               onSubmit={handleSubmitEdit}
               onCancel={cancelEdit}
-              presentation={composerPresentation}
+              presentation={editablePresentation}
               workspacePath={currentSession?.workspacePath}
               workspaceId={currentSession?.workspaceId}
               remoteConnectionId={
@@ -697,9 +767,7 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
                   }}
                 >
 
-                  {composerPresentation ? (
-                    <UserMessagePresentationContent presentation={composerPresentation} />
-                  ) : <UserMessageTextContent text={displayText} />}
+                  {messageTextContent}
                 </div>
                 {steeringTag && (
                   <div className={`user-message-item__steering-tag ${steeringTag.className}`} data-openbitfun-product-component="user-message-item" data-openbitfun-product-part="steeringTag">
@@ -722,9 +790,7 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
                     cursor: (hasOverflow || expanded) ? 'pointer' : 'text',
                   }}
                 >
-                  {composerPresentation ? (
-                    <UserMessagePresentationContent presentation={composerPresentation} />
-                  ) : <UserMessageTextContent text={displayText} />}
+                  {messageTextContent}
                 </div>
                 {steeringTag && (
                   <div className={`user-message-item__steering-tag ${steeringTag.className}`} data-openbitfun-product-component="user-message-item" data-openbitfun-product-part="steeringTag">
@@ -758,8 +824,49 @@ export const UserMessageItem = React.memo<UserMessageItemProps>(
               closeOnPointerOutside={false}
               onClick={event => { if (event.target === event.currentTarget) setLightboxImage(null); }}
             >
+              {lightboxCopy.canCopy && (
+                <ImageLightboxCopyButton
+                  className="user-message-item__lightbox-copy"
+                  copied={lightboxCopy.copied}
+                  onCopy={() => { void lightboxCopy.copy(); }}
+                />
+              )}
               <DialogClose className="user-message-item__lightbox-close" icon={<Icon name="xmark" size="md" />} />
-              <img src={lightboxImage} alt="Preview" onClick={(e) => e.stopPropagation()} />
+              <img
+                src={lightboxImage}
+                alt="Preview"
+                onClick={(e) => e.stopPropagation()}
+                onContextMenu={lightboxCopy.onContextMenu}
+              />
+            </Dialog>
+          )}
+          {openLargePasteText !== null && (
+            <Dialog
+              open
+              size="md"
+              onOpenChange={(open) => { if (!open) setOpenLargePaste(null); }}
+            >
+              <DialogHeader>
+                <DialogHeading>
+                  <DialogTitle>{t('input.largePasteDialogTitle')}</DialogTitle>
+                </DialogHeading>
+                <DialogClose />
+              </DialogHeader>
+              <DialogBody>
+                <Textarea
+                  className="user-message-item__large-paste-text"
+                  label={t('input.largePasteContentLabel')}
+                  value={openLargePasteText}
+                  readOnly
+                  rows={12}
+                  spellCheck={false}
+                />
+              </DialogBody>
+              <DialogFooter>
+                <Button type="button" size="sm" variant="outline" onClick={() => void handleCopyLargePaste()}>
+                  {largePasteCopied ? t('input.largePasteCopied') : t('input.largePasteCopy')}
+                </Button>
+              </DialogFooter>
             </Dialog>
           )}
         </div>

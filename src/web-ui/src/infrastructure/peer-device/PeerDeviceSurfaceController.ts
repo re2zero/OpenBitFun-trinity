@@ -61,7 +61,7 @@ export interface PeerConnectionManagerPort {
   list(): readonly PeerConnectionState[];
   subscribe(listener: (connections: readonly PeerConnectionState[]) => void): () => void;
   dispose(deviceId: string, options?: { notifyPeer?: boolean }): Promise<void>;
-  reportPresence(onlineDeviceIds: Iterable<string>): void;
+  reportPresence(onlineDeviceIds: Iterable<string>, controllerOnly?: boolean): void;
 }
 
 export interface PeerDeviceSurfaceControllerDependencies {
@@ -69,6 +69,12 @@ export interface PeerDeviceSurfaceControllerDependencies {
   getLocalAdapter: () => Promise<ITransportAdapter>;
   resetProductSurface: (assertCurrent: () => void) => Promise<void>;
   reloadConfig: (scope: SurfaceScope) => Promise<void>;
+  /**
+   * True while a cross-device open waits for this switch: the device's config
+   * then reloads after the switch instead of holding it, since the session
+   * the user opened does not need it to show.
+   */
+  deferConfigReload?: () => boolean;
   rebootstrapWorkspaces: (scope: SurfaceScope) => Promise<void>;
   setPeerControllerActive: (active: boolean, required: boolean) => Promise<void>;
   commitSurface: (target: ResolvedSurfaceTarget) => SurfaceScope;
@@ -81,7 +87,7 @@ export interface PeerDeviceSurfaceControllerDependencies {
   discardSurfaceState: (surfaceId: DeviceSurfaceId) => void;
   clearDeviceActivity: (deviceId: string) => void;
   listenPresence: (
-    listener: (onlineDeviceIds: readonly string[]) => void,
+    listener: (onlineDeviceIds: readonly string[], controllerOnly?: boolean) => void,
   ) => () => void;
   listenLoginState: (listener: (loggedIn: boolean) => void) => () => void;
 }
@@ -144,8 +150,8 @@ export class PeerDeviceSurfaceController {
       connections => this.handleConnectionStates(connections),
     );
     this.controlPlaneUnsubscribes = [
-      this.dependencies.listenPresence(onlineDeviceIds => {
-        this.dependencies.connectionManager.reportPresence(onlineDeviceIds);
+      this.dependencies.listenPresence((onlineDeviceIds, controllerOnly) => {
+        this.dependencies.connectionManager.reportPresence(onlineDeviceIds, controllerOnly);
       }),
       this.dependencies.listenLoginState(loggedIn => {
         if (!loggedIn && this.dependencies.connectionManager.list().length > 0) {
@@ -176,6 +182,7 @@ export class PeerDeviceSurfaceController {
         deviceId: connection.deviceId,
         deviceName: connection.deviceName,
         health: connection.health,
+        hostStarting: connection.hostStarting,
         capabilities: connection.capabilities,
       })),
     };
@@ -427,18 +434,28 @@ export class PeerDeviceSurfaceController {
     // catalog is authoritative.
     this.dependencies.setPeerDeviceModeActiveFlag(true);
 
-    await this.awaitIntent(
-      intent,
-      this.dependencies.reloadConfig(activationScope),
-      activationScope,
-      'reload device surface config',
-    );
-    await this.awaitIntent(
-      intent,
-      this.dependencies.rebootstrapWorkspaces(activationScope),
-      activationScope,
-      'rebootstrap device surface workspaces',
-    );
+    // Config and the workspace catalog are independent reads of the same host;
+    // fetching them together halves the round trips a switch waits for.
+    const deferConfig = this.dependencies.deferConfigReload?.() === true;
+    if (deferConfig) {
+      void this.dependencies.reloadConfig(activationScope).catch(error => {
+        if (!isSurfaceChangedError(error)) log.warn('Deferred device config reload failed', { error });
+      });
+    }
+    await Promise.all([
+      deferConfig ? Promise.resolve() : this.awaitIntent(
+        intent,
+        this.dependencies.reloadConfig(activationScope),
+        activationScope,
+        'reload device surface config',
+      ),
+      this.awaitIntent(
+        intent,
+        this.dependencies.rebootstrapWorkspaces(activationScope),
+        activationScope,
+        'rebootstrap device surface workspaces',
+      ),
+    ]);
 
     if (target.deviceId === null) {
       await this.awaitIntent(

@@ -581,8 +581,8 @@ test('portable contract crates expose only capability-local feature slices', asy
   // Workspace byte readers expose AsyncRead/AsyncSeek without selecting a
   // process, network, scheduler, or full Tokio runtime at the contract layer.
   assert.deepEqual(new Set(runtimePortFeatures['workspace-ports']), new Set(['dep:anyhow', 'dep:tokio-util', 'dep:tokio', 'tokio/io-util']));
-  assert.deepEqual(runtimePortFeatures['terminal-port'], ['dep:tokio']);
-  assert.deepEqual(runtimePortFeatures['remote-exec-port'], ['dep:tokio']);
+  assert.deepEqual(runtimePortFeatures['terminal-port'], ['dep:tokio', 'dep:tokio-util']);
+  assert.deepEqual(runtimePortFeatures['remote-exec-port'], ['dep:tokio', 'dep:tokio-util']);
   assert.deepEqual(
     new Set(runtimePortFeatures['tool-runtime-handles']),
     new Set([
@@ -642,7 +642,7 @@ test('runtime-ports async dependencies stay behind their exact port owners', () 
   );
   assert.deepEqual(
     ownersByDependency.get('tokio-util'),
-    new Set(['workspace-ports']),
+    new Set(['permission', 'remote-exec-port', 'terminal-port', 'ts', 'workspace-ports']),
   );
   assert.deepEqual(
     ownersByDependency.get('tokio'),
@@ -732,6 +732,39 @@ test('Services Core text runtime features keep independent exact owner profiles'
   ]);
 });
 
+test('image inspection, image generation, and office documents keep independent exact feature closures', async () => {
+  const manifestPath = 'src/crates/assembly/core/Cargo.toml';
+  const manifest = await readFile(new URL(`../${manifestPath}`, import.meta.url), 'utf8');
+  const features = parseManifestFeatures(manifest);
+  for (const [name, refs] of [
+    ['tools-image-analysis', ['openbitfun-tool-packs/image-analysis']],
+    ['tools-office-documents', ['openbitfun-tool-packs/office-documents', 'dep:openbitfun-office-documents']],
+    ['tools-image-generation', [
+      'openbitfun-tool-packs/image-generation',
+      'ai-adapter-runtime',
+      'openbitfun-ai-adapters/image-generation',
+    ]],
+  ]) {
+    const rule = coreClosedFeatureProfileRules.find(candidate => candidate.manifestPath === manifestPath && candidate.featureName === name);
+    assert.equal(rule?.exact, true);
+    assert.deepEqual(rule.requiredFeatureRefs, refs);
+    assert.deepEqual(features[name], refs);
+  }
+});
+
+test('system proxy discovery owns registry access without process or storage capabilities', async () => {
+  const manifestPath = 'src/crates/services/services-core/Cargo.toml';
+  const manifest = await readFile(new URL(`../${manifestPath}`, import.meta.url), 'utf8');
+  const expected = ['dep:windows', 'windows/Win32_Foundation', 'windows/Win32_System_Registry'];
+  assert.deepEqual(parseManifestFeatures(manifest)['system-proxy'], expected);
+  const rule = coreClosedFeatureProfileRules.find(candidate => candidate.manifestPath === manifestPath && candidate.featureName === 'system-proxy');
+  assert.equal(rule?.exact, true);
+  assert.deepEqual(rule.requiredFeatureRefs, expected);
+  const windows = optionalDependencyFeatureOwnerRules.find(candidate => candidate.crateName === 'services-core')
+    .dependencies.find(dependency => dependency.depName === 'windows');
+  assert.ok(windows.ownerFeatures.includes('system-proxy'));
+});
+
 function parseManifestFeatures(manifest) {
   const section = manifest.match(/^\[features\]\s*$([\s\S]*?)(?=^\[|(?![\s\S]))/m)?.[1] ?? '';
   const features = {};
@@ -784,18 +817,19 @@ const RUNTIME_PORT_FEATURE_PROFILES = {
   'agent-api': ['dep:openbitfun-core-types'],
   'git-port': [],
   'hook-function-runtime': [],
-  permission: ['dep:openbitfun-product-domains'],
+  permission: ['dep:openbitfun-product-domains', 'dep:tokio-util'],
   'plugin-runtime': [],
   'product-search': ['dep:openbitfun-product-domains'],
   'ptc-runtime': [],
-  'remote-exec-port': ['dep:tokio'],
-  'remote-workspace-ports': [],
+  'remote-exec-port': ['dep:tokio', 'dep:tokio-util'],
+  'remote-workspace-ports': ['dep:openbitfun-core-types'],
   'runtime-event-port': [],
   'script-tool-runtime': [],
-  'terminal-port': ['dep:tokio'],
+  'terminal-port': ['dep:tokio', 'dep:tokio-util'],
   'tool-runtime-handles': ['workspace-ports', 'terminal-port', 'remote-exec-port'],
   ts: [
     'dep:ts-rs',
+    'dep:tokio-util',
     'agent-api',
     'permission',
     'openbitfun-core-types/ts',
@@ -1055,7 +1089,6 @@ test('contract and AI adapter tests keep reviewed feature and failure-domain top
       name: 'product_domain_contracts',
       path: 'tests/product_domain_contracts.rs',
       leaves: [
-        'tests/product_domain_contracts/canvas_contracts.rs',
         'tests/product_domain_contracts/tool_permission_contracts.rs',
       ],
       forbidRequiredFeatures: true,
@@ -1496,8 +1529,9 @@ test('Core product-full explicitly assembles service and tool capability owners'
     'tools-computer-use',
     'tools-creation',
     'tools-image-analysis',
+    'tools-image-generation',
+    'tools-office-documents',
     'tools-miniapp',
-    'tools-canvas',
     'tools-agent-control',
   ]) {
     assert.ok(
@@ -1869,6 +1903,8 @@ const SDK_HOST_REVIEWED_CORE_FEATURES = [
   'tools-browser-web',
   'tools-computer-use',
   'tools-image-analysis',
+  'tools-image-generation',
+  'tools-office-documents',
   'tools-agent-control',
 ];
 
@@ -1878,12 +1914,16 @@ const ACP_REVIEWED_CORE_FEATURES = [
 ];
 
 const CLI_REVIEWED_CORE_FEATURES = [
+  'workspace-icons',
   'tools-pages',
   ...ACP_REVIEWED_CORE_FEATURES,
+  'decision-model-credentials',
   'product-search',
   'remote-connect',
+  'file-watch',
   'plugin-runtime',
   'opencode-plugin-host',
+  'dispatch-store',
 ];
 
 const APP_SERVER_REVIEWED_CORE_FEATURES = [
@@ -2089,13 +2129,13 @@ test('App Server reviewed Core capability closure remains independently valid', 
   );
 });
 
-test('ACP Core capability closure rejects the Canvas product tool owner', () => {
+test('ACP Core capability closure rejects the unreviewed MiniApp tool owner', () => {
   const core = packageAt('openbitfun-core', 'src/crates/assembly/core/Cargo.toml');
   const acp = packageAt('openbitfun-acp', 'src/crates/interfaces/acp/Cargo.toml', [
     pathDependency('src/crates/assembly/core', {
       name: 'openbitfun-core',
       usesDefaultFeatures: false,
-      features: [...ACP_REVIEWED_CORE_FEATURES, 'tools-canvas'],
+      features: [...ACP_REVIEWED_CORE_FEATURES, 'tools-miniapp'],
     }),
   ]);
 
@@ -2105,7 +2145,7 @@ test('ACP Core capability closure rejects the Canvas product tool owner', () => 
   );
 
   assert.equal(violations.length, 1);
-  assert.match(violations[0].message, /must not include unreviewed feature tools-canvas/);
+  assert.match(violations[0].message, /must not include unreviewed feature tools-miniapp/);
 });
 
 test('ACP Core capability closure validation cannot be disabled by removing an owner', () => {
@@ -2184,7 +2224,7 @@ test('CLI openbitfun-core dev-dependency cannot widen the product capability clo
       name: 'openbitfun-core',
       kind: 'dev',
       usesDefaultFeatures: false,
-      features: ['test-support', 'tools-canvas'],
+      features: ['test-support', 'tools-miniapp'],
     }),
   ]);
 
@@ -2196,7 +2236,7 @@ test('CLI openbitfun-core dev-dependency cannot widen the product capability clo
   assert.equal(violations.length, 1);
   assert.match(
     violations[0].message,
-    /openbitfun-core dev-dependency may select only test-support, not \[test-support, tools-canvas\]/,
+    /openbitfun-core dev-dependency may select only test-support, not \[test-support, tools-miniapp\]/,
   );
 });
 
@@ -2880,7 +2920,7 @@ test('CLI dependency closure includes build dependencies and excluded capabiliti
   assert.match(violations[0].message, /openbitfun-core\/product-full/);
 });
 
-test('CLI dependency closure excludes the Core dispatch store', () => {
+test('only the CLI dependency closure may select the Core dispatch store', () => {
   const core = {
     ...packageAt('openbitfun-core', 'src/crates/assembly/core/Cargo.toml'),
     features: { 'dispatch-store': [] },
@@ -2892,17 +2932,30 @@ test('CLI dependency closure excludes the Core dispatch store', () => {
       features: ['dispatch-store'],
     }),
   ]);
-  const cli = packageAt('openbitfun-cli', 'src/apps/cli/Cargo.toml', [
-    pathDependency('src/crates/assembly/bridge', { name: 'bridge' }),
-  ]);
-
-  const violations = findProductEntrypointCoreFeatureViolations(
-    [cli, bridge, core],
+  const closureViolations = (rootName, manifestPath) => findProductEntrypointCoreFeatureViolations(
+    [
+      packageAt(rootName, manifestPath, [
+        pathDependency('src/crates/assembly/bridge', { name: 'bridge' }),
+      ]),
+      bridge,
+      core,
+    ],
     { root: TEST_ROOT, crateLayoutRules },
   );
 
-  assert.equal(violations.length, 1);
-  assert.match(violations[0].message, /openbitfun-core\/dispatch-store/);
+  // The CLI is the reviewed outbound dispatch controller.
+  assert.deepEqual(
+    closureViolations('openbitfun-cli', 'src/apps/cli/Cargo.toml')
+      .filter((violation) => /dispatch-store/.test(violation.message)),
+    [],
+  );
+
+  const acpViolations = closureViolations(
+    'openbitfun-acp',
+    'src/crates/interfaces/acp/Cargo.toml',
+  );
+  assert.equal(acpViolations.length, 1);
+  assert.match(acpViolations[0].message, /openbitfun-core\/dispatch-store/);
 });
 
 test('cargo layer checker rejects reverse edges across dependency kinds', () => {
@@ -2975,6 +3028,7 @@ test('services integrations Tokio owner contracts reject feature-union masking',
     'utf8',
   );
   const mutations = [
+    ['browser-control', 'tokio/rt', /browser-control missing effective Tokio capabilities: rt/],
     ['plugin-source', 'tokio/time', /plugin-source missing effective Tokio capabilities: time/],
     ['mcp', 'tokio/process', /mcp missing effective Tokio capabilities: process/],
     ['miniapp-market', 'miniapp-runtime', /miniapp-market missing effective Tokio capabilities: fs/],
@@ -2998,6 +3052,7 @@ test('services integrations Reqwest policy uses Cargo-decoded feature references
 reqwest = ["dep:reqwest"]
 browser-control = ["reqwest", "reqwest/rustls-no-provider"]
 file-watch = ["reqwest?/__native-tls"]
+remote-ssh-concrete = ["reqwest", "reqwest/stream"]
 mcp = ["reqwest", "reqwest/rustls-no-provider", "reqwest/json"]
 models-dev = ["reqwest", "reqwest/rustls-no-provider", "reqwest/system-proxy"]
 speech = ["reqwest", "reqwest/rustls-no-provider", "reqwest/http3"]
@@ -3008,6 +3063,7 @@ speech = ["reqwest", "reqwest/rustls-no-provider", "reqwest/http3"]
     .join('\n');
   assert.match(messages, /browser-control.*missing Reqwest feature reference reqwest\/json/);
   assert.match(messages, /file-watch.*outside its reviewed owner features/);
+  assert.match(messages, /remote-ssh-concrete.*outside its reviewed owner features/);
   assert.match(messages, /mcp.*missing Reqwest feature reference reqwest\/stream/);
   assert.doesNotMatch(messages, /models-dev.*system-proxy/);
   assert.match(messages, /speech.*unreviewed Reqwest feature reference reqwest\/http3/);
@@ -3172,7 +3228,7 @@ test('Reqwest consumers inherit the workspace version without duplicating featur
     rule.reason.includes('Reqwest consumers must inherit the workspace-owned compatible version')
   );
 
-  assert.equal(rules.length, 7);
+  assert.equal(rules.length, 6);
   for (const rule of rules) {
     const pattern = rule.patterns[0].regex;
     assert.match('reqwest = { workspace = true, features = ["rustls-no-provider"] }', pattern);
@@ -3972,7 +4028,7 @@ test('split core boundary check keeps self-test execution behavior', () => {
 test('Task execution boundary requires policy-aware child delegation', () => {
   const executionRule = requiredContentRules.find(
     (rule) => rule.path
-      === 'src/crates/assembly/core/src/agentic/tools/implementations/task/execution.rs'
+      === 'src/crates/assembly/core/src/agentic/tools/implementations/agent_collaboration/execution.rs'
       && rule.patterns.some((pattern) => pattern.message.includes('background launches')),
   );
   assert.ok(executionRule, 'Task execution must have a required-content rule');
@@ -4589,6 +4645,7 @@ test('capability contract consumers may inherit empty defaults but must select r
       }),
       pathDependency('src/crates/execution/tool-contracts', {
         name: 'openbitfun-agent-tools',
+        features: ['computer-use-contract'],
       }),
     ],
   );
@@ -4615,6 +4672,22 @@ test('capability contract consumers may inherit empty defaults but must select r
     );
     assert.ok(violations.some(({ message }) => /tool-runtime.*openbitfun-runtime-ports/.test(message)),
       `tool-runtime must retain exactly workspace-ports, not ${features.join(', ') || 'an empty edge'}`);
+  }
+  for (const features of [[], ['computer-use-contract', 'mcp-bridge']]) {
+    const mutatedConsumer = {
+      ...toolRuntime,
+      dependencies: [
+        toolRuntime.dependencies[0],
+        { ...toolRuntime.dependencies[1], features },
+      ],
+    };
+    const violations = findTestCapabilityViolations(
+      cargoBoundaries.findCapabilityContractConsumerViolations,
+      [runtimePorts, agentTools, mutatedConsumer],
+      ioContractRules,
+    );
+    assert.ok(violations.some(({ message }) => /tool-runtime.*openbitfun-agent-tools/.test(message)),
+      `tool-runtime must retain exactly computer-use-contract, not ${features.join(', ') || 'an empty edge'}`);
   }
 });
 
@@ -4982,6 +5055,44 @@ test('vendored Engine.IO remains in resolved feature audits without becoming a p
     'a product workspace member cannot bypass ownership checks through a vendor path');
 });
 
+test('vendored screenshots keeps its reviewed external identity and image profile', () => {
+  const owner = packageAt('owner', 'src/apps/example/Cargo.toml');
+  const vendor = {
+    ...packageAt('screenshots', 'third_party/screenshots/Cargo.toml', [{
+      name: 'image',
+      rename: null,
+      kind: null,
+      optional: false,
+      target: null,
+      features: [],
+      uses_default_features: true,
+    }]),
+    version: '0.8.10',
+  };
+  const graph = collectCargoMetadataGraph({
+    root: TEST_ROOT,
+    manifestPaths: [join(TEST_ROOT, 'Cargo.toml')],
+    loadMetadata: () => ({
+      packages: [owner, vendor],
+      workspace_members: [owner.id],
+      resolve: { nodes: [{ id: vendor.id, features: ['default'], deps: [] }] },
+    }),
+  });
+
+  assert.deepEqual(graph.packages.map(pkg => pkg.name), ['owner']);
+  assert.ok(graph.resolvedPackageFeatures.some(record => record.name === 'screenshots'));
+  assert.deepEqual(findThirdPartyCapabilityFeatureViolations([vendor]), []);
+  assert.ok(collectCargoMetadataGraph({
+    root: TEST_ROOT,
+    manifestPaths: [join(TEST_ROOT, 'Cargo.toml')],
+    loadMetadata: () => ({
+      packages: [owner, vendor],
+      workspace_members: [owner.id, vendor.id],
+      resolve: { nodes: [] },
+    }),
+  }).packages.some(pkg => pkg.name === 'screenshots'));
+});
+
 test('vendored Tao is external only at its reviewed version and stays in feature audits', () => {
   const owner = packageAt('owner', 'src/apps/example/Cargo.toml');
   const vendor = { ...packageAt('tao', 'third_party/tao/Cargo.toml'), version: '0.36.0' };
@@ -5048,5 +5159,39 @@ test('core loopback WebSocket fixture cannot broaden the runtime dependency', ()
     [runtime, development, { ...development }],
   ]) {
     assert.ok(findThirdPartyCapabilityFeatureViolations([{ ...pkg, dependencies }]).length > 0);
+  }
+});
+
+// Icon codecs must never pull animation or unrelated product features into small hosts.
+test('workspace icon image codecs remain an exact feature-owned slice', () => {
+  const pkg = {
+    ...packageAt('openbitfun-services-core', 'src/crates/services/services-core/Cargo.toml', [{
+      name: 'image', kind: null, optional: true, uses_default_features: false, features: [],
+    }]),
+    features: {
+      'pet-packages': ['dep:image', 'image/gif', 'image/jpeg', 'image/png', 'image/webp'],
+      'workspace-icons': ['dep:image', 'image/jpeg', 'image/png', 'image/webp'],
+    },
+  };
+  assert.deepEqual(findThirdPartyCapabilityFeatureViolations([pkg]), []);
+  pkg.features['workspace-icons'].push('image/gif');
+  assert.match(findThirdPartyCapabilityFeatureViolations([pkg]).map(v => v.message).join('\n'), /workspace-icons.*unexpected.*gif/);
+});
+
+
+test('Responses WebSocket adapter uses framing over the existing Reqwest upgrade', () => {
+  const pkg = packageAt('openbitfun-ai-adapters', 'src/crates/adapters/ai-adapters/Cargo.toml', [{
+    name: 'tokio-tungstenite', kind: null, optional: false, uses_default_features: false,
+    features: ['handshake'],
+  }]);
+  assert.deepEqual(findThirdPartyCapabilityFeatureViolations([pkg]), []);
+  for (const change of [
+    { features: ['handshake', 'connect'] },
+    { features: ['handshake', 'rustls-tls-native-roots'] },
+    { uses_default_features: true },
+  ]) {
+    const mutated = structuredClone(pkg);
+    Object.assign(mutated.dependencies[0], change);
+    assert.ok(findThirdPartyCapabilityFeatureViolations([mutated]).length > 0);
   }
 });

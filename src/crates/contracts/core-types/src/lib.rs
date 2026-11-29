@@ -9,32 +9,35 @@ pub mod ai;
 pub mod background_delivery;
 pub mod errors;
 pub mod installer_config_handoff;
+pub mod magpie;
 pub mod model;
 pub mod model_pool;
 pub mod product_identity;
+pub mod responses;
 pub mod session;
 pub mod session_usage;
 pub mod speech;
 pub mod subscription;
 pub mod surface;
+pub mod token_estimate;
 pub mod tool_image_attachment;
 pub mod tool_presentation;
 pub mod worktree;
 
 pub use ai::{
-    AIConfig, ConnectionTestMessageCode, ConnectionTestResult, Message, ModelAccountOrigin,
-    ModelReasoningSummaryPart, ModelRequestContext, ModelResponseReplay, ModelResponseReplayItem,
-    ModelsDevCatalogSource, ModelsDevCatalogStatus, ModelsDevReasoningCatalog,
-    ModelsDevReasoningModel, ModelsDevReasoningProvider, ModelsDevRefreshResult,
-    ModelsDevRefreshStatus, ProviderCatalog, ProviderCatalogEndpoint, ProviderCatalogModel,
-    ProviderCatalogModelCapabilities, ProviderCatalogModelLimits, ProviderCatalogModelPricing,
-    ProviderCatalogModelSource, ProviderCatalogProvider, ProviderCatalogSource,
-    ProviderCatalogUpstreamProvider, ProxyConfig, ReasoningCapabilityStatus,
+    AIConfig, ConnectionTestMessageCode, ConnectionTestResult, ImageDialect, Message,
+    ModelAccountOrigin, ModelReasoningContentPart, ModelReasoningSummaryPart, ModelRequestContext,
+    ModelResponseReplay, ModelResponseReplayItem, ModelsDevCatalogSource, ModelsDevCatalogStatus,
+    ModelsDevReasoningCatalog, ModelsDevReasoningModel, ModelsDevReasoningProvider,
+    ModelsDevRefreshResult, ModelsDevRefreshStatus, ProviderCatalog, ProviderCatalogEndpoint,
+    ProviderCatalogModel, ProviderCatalogModelCapabilities, ProviderCatalogModelLimits,
+    ProviderCatalogModelPricing, ProviderCatalogModelSource, ProviderCatalogProvider,
+    ProviderCatalogSource, ProviderCatalogUpstreamProvider, ProxyConfig, ReasoningCapabilityStatus,
     ReasoningCatalogBinding, ReasoningCatalogProjection, ReasoningCatalogProjectionRequest,
     ReasoningConfig, ReasoningContentKind, ReasoningPreset, ReasoningPresetAction,
     ReasoningPresetDescriptor, ReasoningPresetSource, RemoteModelInfo, RemoteModelRouting,
     ToolCall, ToolCallConfirmationDetails, ToolCallRequestInfo, ToolCallResponseInfo,
-    ToolDefinition,
+    ToolDefinition, MAX_IMAGES_PER_GENERATION_REQUEST,
 };
 pub use errors::{AiErrorDetail, ErrorCategory};
 pub use model::{
@@ -52,7 +55,7 @@ pub use surface::{
     RuntimeArtifactKind, RuntimeArtifactRef, SurfaceKind, ThreadEnvironment, ThreadEnvironmentKind,
 };
 pub use tool_image_attachment::ToolImageAttachment;
-pub use tool_presentation::ToolPresentationMode;
+pub use tool_presentation::{PtcLanguage, ToolPresentationMode};
 pub use worktree::{
     SessionExecutionTarget, SessionExecutionTargetKind, SessionExecutionTargetRequest,
     WorktreeError, WorktreeErrorCode, WorktreeLifecycle, WorktreeSessionSummary, WorktreeSettings,
@@ -60,4 +63,5 @@ pub use worktree::{
 };
 
 pub mod workspace;
+pub mod workspace_icon;
 pub use workspace::WorkspaceKind;

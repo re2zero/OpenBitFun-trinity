@@ -59,7 +59,6 @@ export interface SessionCustomMetadata extends Record<string, unknown> {
   titleUserEdited?: boolean;
   titleKey?: string | null;
   titleParams?: Record<string, unknown> | null;
-  workspaceSessionNumber?: number;
 }
 
 export type SessionContextUsageSource = 'model_request' | 'context_compression';
@@ -239,7 +238,11 @@ export interface SessionTurnCatalog {
   entries: SessionTurnCatalogEntry[];
 }
 
+export type FigureBindingSnapshot = Record<string, { kind: 'json' | 'file' | 'image'; value: unknown }>;
+export type PublishedFigures = Record<string, { source: string; contentBytes: number; inspectionDeferred?: boolean; bindings?: FigureBindingSnapshot } | null>;
+
 export interface DialogTurnData {
+  publishedFigures?: PublishedFigures;
   turnId: string;
   turnIndex: number;
   sessionId: string;
@@ -301,6 +304,7 @@ export interface ModelRoundData {
   providerId?: string;
   modelConfigId?: string;
   effectiveModelName?: string;
+  routing?: ModelRoutingDecision;
   firstChunkMs?: number;
   firstVisibleOutputMs?: number;
   streamDurationMs?: number;
@@ -401,3 +405,9 @@ export interface ToolResultData {
 }
 
 export type TurnStatus = 'inprogress' | 'completed' | 'error' | 'cancelled';
+
+export interface ModelRoutingDecision {
+  route: string;
+  latencyMs: number;
+  fallbackReason?: string;
+}

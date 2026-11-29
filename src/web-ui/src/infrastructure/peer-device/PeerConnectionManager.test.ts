@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  PEER_DETACH_MAX_RETRIES,
   PeerConnectionManager,
+  capabilitiesEqual,
   type PeerConnectionState,
+  type PeerHostCapabilities,
 } from './PeerConnectionManager';
 
 const KEEPALIVE_MS = 20_000;
@@ -87,6 +90,7 @@ describe('PeerConnectionManager attach', () => {
           capabilities: {
             cancel_tool: true,
             tool_catalog: true,
+            review_platform_v1: true,
             chat_mcp_catalog_v1: true,
             user_question_response: true,
             user_question_interaction_v1: true,
@@ -94,8 +98,12 @@ describe('PeerConnectionManager attach', () => {
             miniapp_agent_images_v1: true,
             wsl_workspaces_v1: true,
             whole_session_copy_v1: true,
+            session_trajectory_v1: true,
             btw_initial_model_selection_v1: true,
             btw_model_pool_selection_v1: true,
+            btw_model_defaults_v1: true,
+            magpie_discovery_v1: true,
+            subagent_model_override_policy_v1: true,
           },
         },
       }),
@@ -106,13 +114,18 @@ describe('PeerConnectionManager attach', () => {
     const caps = connection.getState().capabilities;
     expect(caps.cancelTool).toBe(true);
     expect(caps.toolCatalog).toBe(true);
+    expect(caps.reviewPlatformV1).toBe(true);
     expect(caps.chatMcpCatalogV1).toBe(true);
     expect(caps.miniAppAgentContextFilesV1).toBe(true);
     expect(caps.miniAppAgentImagesV1).toBe(true);
     expect(caps.wslWorkspacesV1).toBe(true);
     expect(caps.wholeSessionCopyV1).toBe(true);
+    expect(caps.sessionTrajectoryV1).toBe(true);
     expect(caps.btwInitialModelSelectionV1).toBe(true);
     expect(caps.btwModelPoolSelectionV1).toBe(true);
+    expect(caps.btwModelDefaultsV1).toBe(true);
+    expect(caps.subagentModelOverridePolicyV1).toBe(true);
+    expect(caps.magpieDiscoveryV1).toBe(true);
   });
 
   it('parses host_type into hostKind for desktop and cli', async () => {
@@ -139,14 +152,19 @@ describe('PeerConnectionManager attach', () => {
 
     const desktop = await makeManager('desktop').connect('peer-1', 'Studio');
     expect(desktop.getState().capabilities.hostKind).toBe('desktop');
+    expect(desktop.getState().capabilities.reviewPlatformV1).toBeNull();
     expect(desktop.getState().capabilities.inlineImageAttachmentsV1).toBe(false);
     expect(desktop.getState().capabilities.wholeSessionCopyV1).toBe(false);
+    expect(desktop.getState().capabilities.sessionTrajectoryV1).toBe(false);
     expect(desktop.getState().capabilities.btwInitialModelSelectionV1).toBe(false);
     expect(desktop.getState().capabilities.btwModelPoolSelectionV1).toBe(false);
+    expect(desktop.getState().capabilities.btwModelDefaultsV1).toBe(false);
+    expect(desktop.getState().capabilities.magpieDiscoveryV1).toBe(false);
     expect(desktop.getState().capabilities.chatMcpCatalogV1).toBe(false);
 
     const cli = await makeManager('cli').connect('peer-2', 'Studio');
     expect(cli.getState().capabilities.hostKind).toBe('cli');
+    expect(cli.getState().capabilities.reviewPlatformV1).toBeNull();
 
     const unknown = await makeManager(undefined).connect('peer-3', 'Studio');
     expect(unknown.getState().capabilities.hostKind).toBeNull();
@@ -385,6 +403,148 @@ describe('PeerConnectionManager health', () => {
 
 });
 
+describe('capabilitiesEqual', () => {
+  it('detects a change in any negotiated capability, including later additions', () => {
+    const base = {
+      idempotentDialogSubmit: true,
+      targetedSessionRollback: false,
+      tokenUsageStatistics: false,
+      miniAppAgentContextFilesV1: false,
+      miniAppAgentImagesV1: false,
+      cancelTool: null,
+      toolCatalog: null,
+      userQuestionResponse: null,
+      hostKind: 'cli',
+      terminalCursorReplayV1: true,
+      productControlV1: true,
+      productControlNativeV1: false,
+      productControlPresentationV1: false,
+      remoteConnectControlV1: false,
+    } satisfies PeerHostCapabilities;
+    expect(capabilitiesEqual(base, { ...base })).toBe(true);
+    for (const key of [
+      'terminalCursorReplayV1',
+      'productControlV1',
+      'productControlNativeV1',
+      'productControlPresentationV1',
+      'remoteConnectControlV1',
+    ] as const) {
+      expect(capabilitiesEqual(base, { ...base, [key]: !base[key] }), key).toBe(false);
+    }
+    const { remoteConnectControlV1: _omitted, ...withoutKey } = base;
+    expect(capabilitiesEqual(base, withoutKey as PeerHostCapabilities)).toBe(false);
+  });
+});
+
+describe('PeerConnectionManager host readiness and attachment status', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  function pingRpc(ping: () => Record<string, unknown>) {
+    const commands: Array<{ command: string; args: Record<string, unknown> }> = [];
+    const deviceRpc = vi.fn(async (_target: string, commandJson: string): Promise<string> => {
+      const parsed = JSON.parse(commandJson) as { command?: string; args?: Record<string, unknown> };
+      const command = parsed.command ?? 'unknown';
+      commands.push({ command, args: parsed.args ?? {} });
+      if (command === 'peer_mode_ping') {
+        return JSON.stringify({ resp: 'host_invoke_result', ok: true, value: ping() });
+      }
+      return JSON.stringify({ resp: 'host_invoke_result', ok: true, value: null });
+    });
+    return { deviceRpc, commands };
+  }
+
+  it('reports a host whose UI is starting and clears it once the ping says ready', async () => {
+    let hostUiReady = false;
+    const rpc = pingRpc(() => ({ host_type: 'desktop', capabilities: {}, host_ui_ready: hostUiReady }));
+    const manager = createManager(rpc.deviceRpc);
+    const connection = await manager.connect('peer-1', 'Studio');
+    expect(connection.getState()).toMatchObject({ health: 'ready', hostStarting: true });
+
+    // A starting host is polled sooner than the keepalive.
+    hostUiReady = true;
+    await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS);
+    expect(connection.getState().hostStarting).toBe(false);
+  });
+
+  it('treats an older host without the readiness field as ready', async () => {
+    const rpc = pingRpc(() => ({ host_type: 'desktop', capabilities: {} }));
+    const manager = createManager(rpc.deviceRpc);
+    const connection = await manager.connect('peer-1', 'Studio');
+    expect(connection.getState().hostStarting).toBe(false);
+  });
+
+  it('re-attaches when a capable host reports this controller detached', async () => {
+    let callerAttached = true;
+    const rpc = pingRpc(() => ({
+      host_type: 'cli',
+      capabilities: { peer_attachment_status_v1: true },
+      caller_attached: callerAttached,
+    }));
+    const manager = createManager(rpc.deviceRpc);
+    const reattached = vi.fn();
+    manager.onReattached(reattached);
+    await manager.connect('peer-1', 'Studio');
+    expect(rpc.commands.find(call => call.command === 'peer_mode_ping')?.args)
+      .toEqual({ controller_device_id: 'controller-1' });
+
+    await vi.advanceTimersByTimeAsync(KEEPALIVE_MS);
+    expect(rpc.commands.filter(call => call.command === 'peer_control_attach')).toHaveLength(1);
+    expect(reattached).not.toHaveBeenCalled();
+
+    callerAttached = false;
+    await vi.advanceTimersByTimeAsync(KEEPALIVE_MS);
+    expect(rpc.commands.filter(call => call.command === 'peer_control_attach')).toHaveLength(2);
+    expect(reattached).toHaveBeenCalledExactlyOnceWith('peer-1');
+    expect(manager.get('peer-1')?.getState().health).toBe('ready');
+  });
+
+  it('restores a controller-only attachment after a legacy host publishes its roster', async () => {
+    const rpc = pingRpc(() => ({ host_type: 'cli', capabilities: {} }));
+    const manager = createManager(rpc.deviceRpc);
+    await manager.connect('peer-1', 'Studio');
+    manager.reportPresence(['peer-1'], true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rpc.commands.filter(call => call.command === 'peer_control_attach')).toHaveLength(2);
+    expect(manager.list()[0].health).toBe('ready');
+  });
+
+  it('ignores caller_attached from a host that does not advertise the capability', async () => {
+    const rpc = pingRpc(() => ({ host_type: 'cli', capabilities: {}, caller_attached: false }));
+    const manager = createManager(rpc.deviceRpc);
+    await manager.connect('peer-1', 'Studio');
+    await vi.advanceTimersByTimeAsync(KEEPALIVE_MS);
+    expect(rpc.commands.filter(call => call.command === 'peer_control_attach')).toHaveLength(1);
+  });
+
+  it('marks the host starting when a product request is refused as not ready', async () => {
+    const commands: string[] = [];
+    const deviceRpc = vi.fn(async (_target: string, commandJson: string): Promise<string> => {
+      const command = (JSON.parse(commandJson) as { command?: string }).command ?? 'unknown';
+      commands.push(command);
+      if (command === 'peer_mode_ping') {
+        return JSON.stringify({ resp: 'host_invoke_result', ok: true, value: { host_type: 'desktop', capabilities: {} } });
+      }
+      if (command === 'delete_session') {
+        return JSON.stringify({
+          resp: 'host_invoke_result',
+          ok: false,
+          error: 'peer_host_ui_not_ready: OpenBitFun on this device is still starting; the request was not executed',
+        });
+      }
+      return JSON.stringify({ resp: 'host_invoke_result', ok: true, value: null });
+    });
+    const manager = createManager(deviceRpc);
+    const connection = await manager.connect('peer-1', 'Studio');
+
+    await expect(connection.adapter.request('delete_session', { request: { sessionId: 's' } }))
+      .rejects.toMatchObject({ name: 'PeerHostUiNotReadyError' });
+    expect(connection.getState().hostStarting).toBe(true);
+    await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS);
+    expect(connection.getState().hostStarting).toBe(false);
+  });
+});
+
 describe('PeerConnectionManager disposal', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
@@ -406,6 +566,135 @@ describe('PeerConnectionManager disposal', () => {
     const afterDispose = rpc.commands().length;
     await vi.advanceTimersByTimeAsync(KEEPALIVE_MS * 3);
     expect(rpc.commands().length).toBe(afterDispose);
+  });
+
+  it('completes a manual disconnect when the detach cannot reach the host', async () => {
+    const rpc = createRpc();
+    const manager = createManager(rpc.deviceRpc);
+    await manager.connect('peer-1', 'Studio');
+
+    rpc.failAll();
+    await expect(manager.dispose('peer-1')).resolves.toBeUndefined();
+    expect(rpc.commands()).toContain('peer_control_detach');
+    expect(manager.get('peer-1')).toBeUndefined();
+  });
+
+  it('retries a detach that could not reach the host in the background until it lands', async () => {
+    const rpc = createRpc();
+    const manager = createManager(rpc.deviceRpc);
+    await manager.connect('peer-1', 'Studio');
+    const detaches = () => rpc.commands().filter(command => command === 'peer_control_detach').length;
+
+    rpc.failNext(2);
+    await expect(manager.dispose('peer-1')).resolves.toBeUndefined();
+    expect(detaches()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS);
+    expect(detaches()).toBe(2);
+    await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS * 2);
+    expect(detaches()).toBe(3);
+
+    // Delivered: no further attempts, and presence no longer triggers one.
+    await vi.advanceTimersByTimeAsync(RECONNECT_MAX_MS * 4);
+    manager.reportPresence(['peer-1']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(detaches()).toBe(3);
+    expect(rpc.args('peer_control_detach')).toEqual({ controller_device_id: 'controller-1' });
+  });
+
+  it('stops retrying a detach after a bounded number of attempts', async () => {
+    const rpc = createRpc();
+    const manager = createManager(rpc.deviceRpc);
+    await manager.connect('peer-1', 'Studio');
+    const detaches = () => rpc.commands().filter(command => command === 'peer_control_detach').length;
+
+    rpc.failAll();
+    await manager.dispose('peer-1');
+    await vi.advanceTimersByTimeAsync(RECONNECT_MAX_MS * (PEER_DETACH_MAX_RETRIES + 2));
+    expect(detaches()).toBe(1 + PEER_DETACH_MAX_RETRIES);
+    manager.reportPresence(['peer-1']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(detaches()).toBe(1 + PEER_DETACH_MAX_RETRIES);
+  });
+
+  it('retries a missed detach as soon as the host is seen online again', async () => {
+    const rpc = createRpc();
+    const manager = createManager(rpc.deviceRpc);
+    await manager.connect('peer-1', 'Studio');
+    const detaches = () => rpc.commands().filter(command => command === 'peer_control_detach').length;
+
+    rpc.failNext(1);
+    await manager.dispose('peer-1');
+    manager.reportPresence([]);
+    expect(detaches()).toBe(1);
+
+    manager.reportPresence(['peer-1']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(detaches()).toBe(2);
+    // The scheduled retry was replaced by the delivered one.
+    await vi.advanceTimersByTimeAsync(RECONNECT_MAX_MS * 4);
+    expect(detaches()).toBe(2);
+  });
+
+  it('does not let a retried detach drop a reconnected controller', async () => {
+    const rpc = createRpc();
+    const manager = createManager(rpc.deviceRpc);
+    await manager.connect('peer-1', 'Studio');
+
+    rpc.failNext(1);
+    await manager.dispose('peer-1');
+    await manager.connect('peer-1', 'Studio');
+    await vi.advanceTimersByTimeAsync(RECONNECT_MAX_MS * (PEER_DETACH_MAX_RETRIES + 2));
+
+    const commands = rpc.commands();
+    expect(commands.filter(command => command === 'peer_control_detach')).toHaveLength(1);
+    expect(commands.lastIndexOf('peer_control_attach')).toBeGreaterThan(commands.lastIndexOf('peer_control_detach'));
+    expect(manager.get('peer-1')?.getState().health).toBe('ready');
+  });
+
+  it('orders a reconnect after a retried detach already in flight', async () => {
+    const retry = deferred<string>();
+    const commands: string[] = [];
+    let detachCount = 0;
+    const deviceRpc = vi.fn(async (_target: string, commandJson: string): Promise<string> => {
+      const command = (JSON.parse(commandJson) as { command?: string }).command ?? 'unknown';
+      commands.push(command);
+      if (command === 'peer_control_detach') {
+        detachCount += 1;
+        if (detachCount === 1) throw new Error('relay unavailable');
+        return retry.promise;
+      }
+      if (command === 'peer_mode_ping') {
+        return JSON.stringify({ resp: 'host_invoke_result', ok: true, value: { capabilities: {} } });
+      }
+      return JSON.stringify({ resp: 'host_invoke_result', ok: true, value: null });
+    });
+    const manager = createManager(deviceRpc);
+    await manager.connect('peer-1', 'Studio');
+    await manager.dispose('peer-1');
+    await vi.advanceTimersByTimeAsync(RECONNECT_BASE_MS);
+    expect(detachCount).toBe(2);
+
+    const reconnect = manager.connect('peer-1', 'Studio');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(commands.at(-1)).not.toBe('peer_control_attach');
+
+    retry.resolve(JSON.stringify({ resp: 'host_invoke_result', ok: true, value: null }));
+    await reconnect;
+    expect(commands.at(-1)).toBe('peer_control_attach');
+  });
+
+  it('surfaces a detach the host answered with a refusal', async () => {
+    const rpc = createRpc();
+    const manager = createManager(async (target, commandJson, timeoutMs) => {
+      if (commandJson.includes('peer_control_detach')) {
+        return JSON.stringify({ resp: 'host_invoke_result', ok: false, error: 'Failed to cancel Peer permission requests' });
+      }
+      return rpc.deviceRpc(target, commandJson, timeoutMs);
+    });
+    await manager.connect('peer-1', 'Studio');
+
+    await expect(manager.dispose('peer-1')).rejects.toThrow('Failed to cancel Peer permission requests');
   });
 
   it('skips the detach RPC for a peer that is already gone', async () => {
@@ -518,6 +807,31 @@ describe('PeerConnectionManager disposal', () => {
     expect(snapshots.length).toBeGreaterThan(0);
   });
 
+  it('publishes PR capability changes and preserves missing legacy fields', async () => {
+    let capabilities: Record<string, boolean> = { review_platform_v1: true };
+    const manager = createManager(async (_target: string, commandJson: string) => {
+      const parsed = JSON.parse(commandJson) as { command?: string };
+      return JSON.stringify({ resp: 'host_invoke_result', ok: true, value:
+        parsed.command === 'peer_mode_ping' ? { host_type: 'desktop', capabilities } : null,
+      });
+    });
+    const connection = await manager.connect('peer-1', 'Studio');
+    expect(connection.getState().capabilities.reviewPlatformV1).toBe(true);
+    const listener = vi.fn();
+    manager.subscribe(listener);
+
+    capabilities = { review_platform_v1: false };
+    await vi.advanceTimersByTimeAsync(KEEPALIVE_MS);
+    expect(connection.getState().capabilities.reviewPlatformV1).toBe(false);
+    expect(listener).toHaveBeenCalled();
+
+    listener.mockClear();
+    capabilities = {};
+    await vi.advanceTimersByTimeAsync(KEEPALIVE_MS);
+    expect(connection.getState().capabilities.reviewPlatformV1).toBeNull();
+    expect(listener).toHaveBeenCalled();
+  });
+
   it('withdraws session copying from UI and transport when a ready host downgrades', async () => {
     let capabilities: Record<string, boolean> = { whole_session_copy_v1: true, tool_catalog: true };
     const deviceRpc = vi.fn(async (_target: string, commandJson: string) => {
@@ -608,7 +922,7 @@ describe('PeerConnectionManager disposal', () => {
 });
 
 function createManager(
-  deviceRpc: ReturnType<typeof createRpc>['deviceRpc'],
+  deviceRpc: (target: string, commandJson: string, timeoutMs?: number) => Promise<string>,
 ): PeerConnectionManager {
   return new PeerConnectionManager({
     deviceRpc,
@@ -805,7 +1119,10 @@ describe('PeerConnectionManager recovery races', () => {
     expect(connection.getState().health).toBe('ready');
   });
 
-  it('re-attaches when presence drops during an already running keepalive', async () => {
+  it.each([
+    { name: 'the peer drops offline', online: [] as string[], controllerOnly: false },
+    { name: 'a legacy peer refreshes a controller-only roster', online: ['peer-1'], controllerOnly: true },
+  ])('re-attaches when $name during an already running keepalive', async ({ online, controllerOnly }) => {
     const rpc = createRpc();
     const ping = deferred<string>();
     let pingCount = 0;
@@ -815,7 +1132,7 @@ describe('PeerConnectionManager recovery races', () => {
     }));
     const connection = await manager.connect('peer-1', 'Studio');
     await vi.advanceTimersByTimeAsync(KEEPALIVE_MS);
-    manager.reportPresence([]);
+    manager.reportPresence(online, controllerOnly);
     ping.resolve(JSON.stringify({ resp: 'host_invoke_result', ok: true, value: { host_type: 'desktop', capabilities: {} } }));
     await vi.advanceTimersByTimeAsync(0);
     expect(connection.getState().health).toBe('ready');

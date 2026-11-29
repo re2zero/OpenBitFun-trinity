@@ -124,7 +124,19 @@ class BoundedFormatterCache<T> {
   }
 }
 
-const lazyLocaleModules = import.meta.glob('../../../locales/**/*.json', {
+// Bootstrap namespaces are already eager imports below. Exclude them from the
+// lazy graph so Rollup does not emit a second, ineffective dynamic import edge.
+const lazyLocaleModules = import.meta.glob([
+  '../../../locales/**/*.json',
+  '!../../../locales/*/common.json',
+  '!../../../locales/*/components.json',
+  '!../../../locales/*/errors.json',
+  '!../../../locales/*/flow-chat.json',
+  '!../../../locales/*/panels/files.json',
+  '!../../../locales/*/panels/git.json',
+  '!../../../locales/*/settings/models.json',
+  '!../../../locales/*/tools.json',
+], {
   import: 'default',
 }) as Record<string, () => Promise<Record<string, unknown>>>;
 
@@ -189,6 +201,9 @@ async function loadLocaleNamespace(locale: string, namespace: string): Promise<R
     return SHARED_TERMS_BY_LOCALE[locale as LocaleId] ?? {};
   }
 
+  const bootstrapResource = bootstrapLocaleModules[`../../../locales/${locale}/${namespace}.json`];
+  if (bootstrapResource) return bootstrapResource;
+
   const resourceModule = localeNamespaceLoaders[`../../../locales/${locale}/${namespace}.json`];
   if (!resourceModule) {
     return {};
@@ -230,6 +245,9 @@ export class I18nService {
   private localeChangeSeq: number = 0;
   private readonly dateFormatterCache = new BoundedFormatterCache<Intl.DateTimeFormat>();
   private readonly numberFormatterCache = new BoundedFormatterCache<Intl.NumberFormat>();
+  // Reuse the resolved zone for the lifetime of its formatter so a new
+  // formatter can pick up changes to the host's default time zone.
+  private readonly resolvedTimeZones = new WeakMap<Intl.DateTimeFormat, string>();
 
   constructor() {
     this.i18nInstance = i18next.createInstance();
@@ -595,7 +613,15 @@ export class I18nService {
   }
 
   getResolvedTimeZone(): string {
-    return this.createDateTimeFormatter().resolvedOptions().timeZone || 'UTC';
+    const formatter = this.createDateTimeFormatter();
+    const cached = this.resolvedTimeZones.get(formatter);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    const value = formatter.resolvedOptions().timeZone || 'UTC';
+    this.resolvedTimeZones.set(formatter, value);
+    return value;
   }
 
    

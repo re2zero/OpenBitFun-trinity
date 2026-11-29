@@ -11,9 +11,7 @@
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  container-type: inline-size;
   background: var(--openbitfun-color-surface-scene);
-  animation: welcome-scene-reveal var(--openbitfun-motion-duration-normal) var(--openbitfun-motion-easing-enter) both;
 
   &__content {
     display: flex;
@@ -24,6 +22,20 @@
     min-height: 0;
     padding: var(--openbitfun-space-6);
     padding-block-end: max(var(--openbitfun-space-6), 12vh);
+    // Fade only transparent content. Animating the opaque scene background can
+    // clear the sidebar material outside the shell's rounded clip in WebView2.
+    animation: welcome-scene-reveal var(--openbitfun-motion-duration-normal) var(--openbitfun-motion-easing-enter) both;
+  }
+
+  // The startup overlay owns this entrance, including the logo and text timing.
+  // Keep this for the mount lifetime so removing the overlay cannot replay it.
+  &[data-startup-entry] &__content {
+    animation: none;
+  }
+
+  &[data-startup-pending] &__cursor {
+    visibility: hidden;
+    animation: none;
   }
 
   &__greeting {
@@ -120,32 +132,35 @@
   50% { opacity: 0; }
 }
 
-@container (max-width: 560px) {
-  .welcome-scene {
-    &__content {
+// Width tiers come from `data-density` (set by WelcomeScene from a
+// ResizeObserver), not container queries; see the component for why.
+.welcome-scene {
+  &[data-density='compact'],
+  &[data-density='tiny'] {
+    .welcome-scene__content {
       padding-inline: var(--openbitfun-space-4);
     }
+  }
 
-    &__brand,
-    &__tagline {
+  &[data-density='compact'] {
+    .welcome-scene__brand,
+    .welcome-scene__tagline {
       font-size: var(--openbitfun-type-heading-display-font-size);
     }
 
-    &__logo {
+    .welcome-scene__logo {
       width: 48px;
       height: 48px;
     }
   }
-}
 
-@container (max-width: 400px) {
-  .welcome-scene {
-    &__brand,
-    &__tagline {
+  &[data-density='tiny'] {
+    .welcome-scene__brand,
+    .welcome-scene__tagline {
       font-size: var(--openbitfun-type-flow-title-font-size);
     }
 
-    &__logo {
+    .welcome-scene__logo {
       width: 36px;
       height: 36px;
     }
@@ -154,7 +169,9 @@
 
 @media (prefers-reduced-motion: reduce) {
   .welcome-scene {
-    animation: none;
+    &__content {
+      animation: none;
+    }
 
     &__cursor {
       animation: none;

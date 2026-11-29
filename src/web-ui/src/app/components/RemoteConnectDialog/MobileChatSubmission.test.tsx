@@ -8,8 +8,11 @@ import type ChatTranscript from '../../../../../mobile-web/src/components/ChatTr
 import type ChatMessageActions from '../../../../../mobile-web/src/components/ChatMessageActions';
 import type { RemoteSessionManager } from '../../../../../mobile-web/src/services/RemoteSessionManager';
 
+const mobileI18n = vi.hoisted(() => ({
+  t: (key: string) => key,
+}));
 vi.mock('../../../../../mobile-web/src/i18n', () => ({
-  useI18n: () => ({ lang: 'en', t: (key: string) => key }),
+  useI18n: () => ({ lang: 'en', t: mobileI18n.t }),
 }));
 vi.mock('../../../../../mobile-web/src/components/ChatHeader', () => ({ default: () => null }));
 vi.mock('../../../../../mobile-web/src/components/ChatTranscript', () => ({
@@ -69,6 +72,13 @@ describe('mobile chat submission acknowledgement', () => {
       get controlTargetEpoch() { return epoch; },
       get controlTargetDeviceId() { return epoch === 0 ? 'device-a' : 'device-b'; },
       onControlTargetChange: (fn: () => void) => { listeners.add(fn); return () => listeners.delete(fn); },
+      hostCapabilityRevision: 0,
+      hostCapabilitiesKnown: true,
+      hostCapabilityProbing: false,
+      onHostCapabilitiesChange: () => () => {},
+      probeHostCapabilities: vi.fn().mockResolvedValue(undefined),
+      payloadUploadsInFlight: 0,
+      onPayloadUploadActivity: () => () => {},
       invokeHost: vi.fn().mockResolvedValue({ sessionId: 'fixture', permissions: { revision: 0, requests: [] }, userQuestions: { revision: 0, questions: [] } }),
       subscribeSessionStream: vi.fn().mockResolvedValue({ close() {}, wake() {}, async loadOlder() {} }),
       getSessionMessages: vi.fn().mockResolvedValue({ messages: [], has_more: false }),

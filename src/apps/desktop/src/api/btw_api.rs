@@ -16,6 +16,7 @@ use openbitfun_core::agentic::coordination::{
     ConversationCoordinator, DialogSubmissionPolicy, DialogTriggerSource,
 };
 use openbitfun_core::agentic::image_analysis::ImageContextData;
+use openbitfun_core::agentic::side_question::{BtwTurnWatch, BTW_TURN_POLL_INTERVAL};
 
 fn desktop_btw_submission_policy() -> DialogSubmissionPolicy {
     DialogSubmissionPolicy::for_source(DialogTriggerSource::DesktopUi)
@@ -40,15 +41,17 @@ pub struct BtwAskStreamRequest {
     pub user_message_metadata: Option<serde_json::Value>,
     #[serde(default)]
     pub initial_model_selection: Option<openbitfun_runtime_ports::AgentSessionModelSelection>,
-    /// Requires btw_model_pool_selection_v1; omitted means inherit the parent binding.
+    /// Requires btw_model_pool_selection_v1; omitted uses the host BTW default.
     #[serde(default)]
     pub initial_model_target: Option<openbitfun_runtime_ports::AgentSessionModelTargetSelection>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BtwAskStreamResponse {
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_target: Option<openbitfun_core_types::model_pool::SessionModelTarget>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,6 +134,10 @@ pub async fn btw_ask_stream(
         .await
         .map_err(|e| e.to_string())?;
 
+    let model_target = coordinator
+        .get_session_manager()
+        .get_session(&child_session_id)
+        .map(openbitfun_core::agentic::session::session_model_target);
     state
         .side_question_runtime
         .register_btw_turn(
@@ -143,36 +150,53 @@ pub async fn btw_ask_stream(
     let request_id = request.request_id.clone();
     let coordinator = coordinator.inner().clone();
     tokio::spawn(async move {
+        let mut watch = BtwTurnWatch::new();
         loop {
-            let Some(session) = coordinator
-                .get_session_manager()
-                .get_session(&child_session_id)
-            else {
-                runtime.remove(&request_id).await;
-                break;
-            };
-
-            match session.state {
-                openbitfun_core::agentic::core::SessionState::Processing {
+            let processing = matches!(
+                coordinator.get_session_manager().get_session_state(&child_session_id),
+                Some(openbitfun_core::agentic::core::SessionState::Processing {
                     current_turn_id,
                     ..
-                } if current_turn_id == turn_id => {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                }
-                _ => {
-                    runtime.remove(&request_id).await;
-                    break;
-                }
+                }) if current_turn_id == turn_id
+            );
+            if watch.should_release(processing) {
+                runtime.remove(&request_id).await;
+                break;
             }
+            tokio::time::sleep(BTW_TURN_POLL_INTERVAL).await;
         }
     });
 
-    Ok(BtwAskStreamResponse { ok: true })
+    Ok(BtwAskStreamResponse {
+        ok: true,
+        model_target,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn btw_admission_response_reads_legacy_and_keeps_new_target_optional_for_old_readers() {
+        let legacy: BtwAskStreamResponse =
+            serde_json::from_value(serde_json::json!({"ok":true})).unwrap();
+        assert!(legacy.model_target.is_none());
+        assert_eq!(
+            serde_json::to_value(legacy).unwrap(),
+            serde_json::json!({"ok":true})
+        );
+        let current: BtwAskStreamResponse = serde_json::from_value(serde_json::json!({
+            "ok":true, "modelTarget": { "sessionId":"child", "selection":{"kind":"model","model_ref":"side-model"}, "reasoningPreset":null },
+        })).unwrap();
+        #[derive(Deserialize)]
+        struct LegacyResponse {
+            ok: bool,
+        }
+        let old_reader: LegacyResponse =
+            serde_json::from_value(serde_json::to_value(current).unwrap()).unwrap();
+        assert!(old_reader.ok);
+    }
 
     #[test]
     fn btw_request_reads_legacy_payloads_and_round_trips_optional_metadata() {

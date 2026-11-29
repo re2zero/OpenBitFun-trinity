@@ -192,6 +192,7 @@ beforeEach(() => {
   documents = [];
   mocks.read.mockReset().mockResolvedValue('disk');
   mocks.metadata.mockReset().mockResolvedValue(fileMetadata);
+  mocks.write.mockReset().mockResolvedValue(undefined);
   const runtime = createRuntime();
   setMonacoRuntime(runtime);
   mocks.initialize.mockResolvedValue(runtime);
@@ -208,7 +209,86 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
+describe('CodeEditor initialization lifecycle', () => {
+  it('closes safely before the first Monaco initialization completes', async () => {
+    const runtime = createRuntime();
+    const pending = deferred<typeof Monaco>();
+    const createEditor = vi.spyOn(runtime.editor, 'create');
+    const createModel = vi.spyOn(runtime.editor, 'createModel');
+    setMonacoRuntime(null);
+    mocks.initialize.mockReturnValueOnce(pending.promise);
+
+    await act(async () => root.render(<EditorTab session={session} filePath={path} />));
+    expect(mocks.initialize).toHaveBeenCalledTimes(1);
+    await act(async () => root.render(null));
+    await act(async () => {
+      setMonacoRuntime(runtime);
+      pending.resolve(runtime);
+    });
+
+    expect(createEditor).not.toHaveBeenCalled();
+    expect(createModel).not.toHaveBeenCalled();
+    expect(mocks.logError).not.toHaveBeenCalled();
+  });
+
+  it('does not release another view model when closed before acquiring it', async () => {
+    const runtime = createRuntime();
+    const pending = deferred<typeof Monaco>();
+    setMonacoRuntime(runtime);
+    const retainedModel = monacoModelManager.getOrCreateModel(path, 'plaintext', 'disk', undefined, session.modelKey);
+    mocks.initialize.mockReturnValueOnce(pending.promise);
+
+    try {
+      await act(async () => root.render(<EditorTab session={session} filePath={path} />));
+      expect(mocks.initialize).toHaveBeenCalledTimes(1);
+      await act(async () => root.render(null));
+      await act(async () => pending.resolve(runtime));
+
+      expect(model()).toBe(retainedModel);
+      expect(metadata().referenceCount).toBe(1);
+    } finally {
+      monacoModelManager.releaseModel(session.modelKey);
+    }
+  });
+});
+
 describe('CodeEditor disk synchronization', () => {
+  it('keeps remote external edits responsive and immediately checks again on window focus', async () => {
+    session.scope.remoteConnectionId = 'ssh-a';
+    await render();
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    mocks.metadata.mockClear();
+    mocks.metadata.mockResolvedValue({ ...fileMetadata, modified: 2 });
+    mocks.read.mockResolvedValue('external change');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1400); });
+    expect(model().getValue()).toBe('external change');
+    mocks.metadata.mockClear();
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(mocks.metadata).toHaveBeenCalledTimes(1);
+    expect(model().getValue()).toBe('external change');
+  });
+
+  it('pauses hidden polling and reloads external edits immediately on return', async () => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    try {
+      await render();
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      visibility.mockReturnValue('hidden');
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+      mocks.metadata.mockClear();
+      mocks.metadata.mockResolvedValue({ ...fileMetadata, modified: 2 });
+      mocks.read.mockResolvedValue('edited while hidden');
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(mocks.metadata).not.toHaveBeenCalled();
+      expect(model().getValue()).toBe('disk');
+      visibility.mockReturnValue('visible');
+      await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+      expect(model().getValue()).toBe('edited while hidden');
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
   it('retains find/replace interaction across inactivity and releases only after the query is cleared', async () => {
     await render();
     const originalModel = model();
@@ -261,6 +341,60 @@ describe('CodeEditor disk synchronization', () => {
     expect(model()).toBe(originalModel);
     expect(metadata().referenceCount).toBe(1);
     expect(model().getValue()).toBe('unsaved edit');
+  });
+
+  // "Save then compile" awaits document.save(), so a save request that lands
+  // while a write is in flight must still end with the newest buffer on disk
+  // instead of being dropped as a duplicate of the earlier write.
+  it('re-runs a save requested during an in-flight write and settles the newest edit', async () => {
+    await render();
+    const pendingWrite = deferred<void>();
+    const queuedWrite = deferred<void>();
+    mocks.write.mockReturnValueOnce(pendingWrite.promise).mockReturnValueOnce(queuedWrite.promise);
+    await act(async () => model().setValue('first edit'));
+    let firstSave: Promise<unknown> | undefined;
+    await act(async () => { firstSave = session.save?.(); });
+    await act(async () => model().setValue('second edit'));
+    const secondSave = session.save?.();
+    const secondSaveFinished = vi.fn();
+    void secondSave?.then(secondSaveFinished);
+    await act(async () => pendingWrite.resolve(undefined));
+    expect(mocks.write.mock.calls.map(call => call[2])).toEqual(['first edit', 'second edit']);
+    expect(secondSaveFinished).not.toHaveBeenCalled();
+    await act(async () => {
+      queuedWrite.resolve(undefined);
+      await Promise.all([firstSave, secondSave]);
+    });
+    expect(secondSaveFinished).toHaveBeenCalledOnce();
+    expect(session.snapshot).toMatchObject({ content: 'second edit', savedContent: 'second edit', isDirty: false });
+  });
+
+  it('saves each edit to its own file when the view switches during a write', async () => {
+    await render();
+    const pendingWrite = deferred<void>();
+    mocks.write.mockReturnValueOnce(pendingWrite.promise);
+    await act(async () => model().setValue('edit A'));
+    let firstSave: Promise<unknown> | undefined;
+    await act(async () => { firstSave = session.save?.(); });
+    expect(mocks.write).toHaveBeenCalledWith('test-workspace', path, 'edit A');
+
+    const nextPath = '/repo/b.txt';
+    const next = newDocument(nextPath);
+    await render(next, nextPath);
+    await act(async () => model(next).setValue('edit B'));
+    let secondSave: Promise<unknown> | undefined;
+    await act(async () => { secondSave = next.save?.(); });
+    await act(async () => {
+      pendingWrite.resolve(undefined);
+      await Promise.all([firstSave, secondSave]);
+    });
+
+    expect(mocks.write.mock.calls).toEqual([
+      ['test-workspace', path, 'edit A'],
+      ['test-workspace', nextPath, 'edit B'],
+    ]);
+    expect(session.snapshot?.content).toBe('edit A');
+    expect(next.snapshot).toMatchObject({ content: 'edit B', savedContent: 'edit B', isDirty: false });
   });
 
   it.each(['success', 'failure'])('keeps edits dirty after a delayed metadata %s', async outcome => {

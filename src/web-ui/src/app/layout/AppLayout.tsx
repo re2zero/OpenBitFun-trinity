@@ -1,3 +1,4 @@
+import { VisualSkinSurfacePaint } from '@/infrastructure/visual-skin/VisualSkinSurfacePaint';
 import { lazyWithRecovery } from '@/shared/utils/lazyWithRecovery';
 import { OverflowText } from '@openbitfun/ui';
 /**
@@ -20,8 +21,10 @@ import { useApp } from '../hooks/useApp';
 import { useShortcut } from '@/infrastructure/hooks/useShortcut';
 import { configManager } from '@/infrastructure/config/services/ConfigManager';
 import { FlowChatManager } from '../../flow_chat/services/FlowChatManager';
-import { isSurfaceChangedError } from '@/infrastructure/peer-device/deviceSurface';
+import { getActiveSurfaceId, isSurfaceChangedError } from '@/infrastructure/peer-device/deviceSurface';
+import { getDeviceOpenIntent, selectsDeviceSession } from '@/infrastructure/peer-device/deviceOpenIntent';
 import WorkspaceBody from './WorkspaceBody';
+import { WindowResizeLayout } from './WindowResizeLayout';
 import { useToolbarModeContext } from '../../flow_chat/components/toolbar-mode/ToolbarModeContext';
 import { MCPInteractionDialog } from '../components/MCPInteractionDialog/MCPInteractionDialog';
 import { systemAPI } from '@/infrastructure/api/service-api/SystemAPI';
@@ -37,14 +40,22 @@ import { shortcutManager, parseStoredKeybindings } from '@/infrastructure/servic
 import { isMacOSDesktopRuntime } from '@/infrastructure/runtime';
 import { flowChatSessionConfigForWorkspace } from '../utils/projectSessionWorkspace';
 import { startSessionSceneLifecycle } from '../services/sessionSceneLifecycle';
+import { clearTransientGenerativeWidgetResources } from '@/shared/services/workbenchContentService';
 import { openMainSession } from '@/flow_chat/services/sessionActivation';
-import { notificationService } from '@/shared/notification-system';
+import { AcpSessionNotifications } from './AcpSessionNotifications';
 import { api } from '@/infrastructure/api/service-api/ApiClient';
 import { AppearanceBackgroundMediaLayer, appearanceRuntime, useAppearance } from '@/infrastructure/appearance';
 import { PeerConnectionStatus } from '@/infrastructure/peer-device/PeerConnectionStatus';
-import './AppLayout.scss';
+import { useSceneStore } from '../stores/sceneStore';
+import { standaloneSettingsPane } from '../workbench/scenePaneModel';
+import { selectWorkbenchPaneHasSession, workbenchPaneLayoutStore } from '../workbench/workbenchPaneLayoutStore';
 
 type TransitionDirection = 'entering' | 'returning' | null;
+
+function isStandaloneSettingsActive(): boolean {
+  const { paneSelections } = useSceneStore.getState();
+  return standaloneSettingsPane(paneSelections, selectWorkbenchPaneHasSession(workbenchPaneLayoutStore.getState())) !== null;
+}
 
 const log = createLogger('AppLayout');
 const ToolbarMode = lazyWithRecovery(() =>
@@ -64,14 +75,6 @@ interface AppLayoutProps {
   className?: string;
 }
 
-interface AcpSessionCreationEventDetail {
-  phase?: 'start' | 'finish';
-  clientId?: string;
-  action?: 'create' | 'restore';
-  requestId?: string;
-  succeeded?: boolean;
-}
-
 interface WindowModeHint {
   id: number;
   title: string;
@@ -80,6 +83,9 @@ interface WindowModeHint {
 
 const AppLayout: React.FC<AppLayoutProps> = ({ className = '' }) => {
   useLayoutEffect(startSessionSceneLifecycle, []);
+  useLayoutEffect(() => {
+    clearTransientGenerativeWidgetResources();
+  }, []);
   const { t } = useI18n('components');
   const { t: tCommon } = useI18n('common');
   const currentAppearance = useAppearance().current;
@@ -118,6 +124,9 @@ const AppLayout: React.FC<AppLayoutProps> = ({ className = '' }) => {
   const { isFullscreenChrome } = useFullscreenChrome(isFullscreen);
 
   const { state, switchLeftPanelTab, toggleLeftPanel, toggleRightPanel } = useApp();
+  const toggleAvailableRightPanel = useCallback(() => {
+    if (!isStandaloneSettingsActive()) toggleRightPanel();
+  }, [toggleRightPanel]);
   const [windowModeHint, setWindowModeHint] = useState<WindowModeHint | null>(null);
   const windowModeHintTimerRef = useRef<number | null>(null);
 
@@ -276,6 +285,7 @@ const AppLayout: React.FC<AppLayoutProps> = ({ className = '' }) => {
     let cancelled = false;
     const initializeFlowChat = async () => {
       if (!currentWorkspace?.rootPath) return;
+      const explicitOpen = getDeviceOpenIntent();
 
       // Remote session index and turns live under ~/.openbitfun/remote_ssh/... (local disk).
       // Always initialize FlowChat so historical sessions list even when SSH is not connected yet.
@@ -297,6 +307,10 @@ const AppLayout: React.FC<AppLayoutProps> = ({ className = '' }) => {
         if (cancelled) {
           return;
         }
+        // The explicit device action opens or creates its own session, even
+        // when this workspace's metadata page is empty.
+        if (selectsDeviceSession(explicitOpen, getActiveSurfaceId())
+          || selectsDeviceSession(getDeviceOpenIntent(), getActiveSurfaceId())) return;
 
         let sessionId: string | undefined;
         const { flowChatStore } = await import('@/flow_chat/store/FlowChatStore');
@@ -491,14 +505,14 @@ const AppLayout: React.FC<AppLayoutProps> = ({ className = '' }) => {
     const handleSwitchToFilesPanel = () => {
       switchLeftPanelTab('files');
       if (state.layout.leftPanelCollapsed) toggleLeftPanel();
-      if (state.layout.rightPanelCollapsed) {
-        setTimeout(() => toggleRightPanel(), 100);
+      if (state.layout.rightPanelCollapsed && !isStandaloneSettingsActive()) {
+        setTimeout(toggleAvailableRightPanel, 100);
       }
     };
 
     window.addEventListener('switch-to-files-panel', handleSwitchToFilesPanel);
     return () => window.removeEventListener('switch-to-files-panel', handleSwitchToFilesPanel);
-  }, [state.layout.leftPanelCollapsed, state.layout.rightPanelCollapsed, switchLeftPanelTab, toggleLeftPanel, toggleRightPanel]);
+  }, [state.layout.leftPanelCollapsed, state.layout.rightPanelCollapsed, switchLeftPanelTab, toggleLeftPanel, toggleAvailableRightPanel]);
 
   // Toolbar send message
   React.useEffect(() => {
@@ -531,13 +545,17 @@ const AppLayout: React.FC<AppLayoutProps> = ({ className = '' }) => {
     'panel.toggleBoth',
     { key: 'B', ctrl: true, shift: true, scope: 'app' },
     () => {
+      if (isStandaloneSettingsActive()) {
+        toggleLeftPanel();
+        return;
+      }
       const bothCollapsed = state.layout.leftPanelCollapsed && state.layout.rightPanelCollapsed;
       if (bothCollapsed) {
         toggleLeftPanel();
-        setTimeout(() => toggleRightPanel(), 50);
+        setTimeout(toggleAvailableRightPanel, 50);
       } else {
         if (!state.layout.leftPanelCollapsed) toggleLeftPanel();
-        if (!state.layout.rightPanelCollapsed) toggleRightPanel();
+        if (!state.layout.rightPanelCollapsed) toggleAvailableRightPanel();
       }
     },
     { priority: 5, description: 'keyboard.shortcuts.panel.toggleBoth' }
@@ -595,35 +613,6 @@ const AppLayout: React.FC<AppLayoutProps> = ({ className = '' }) => {
     return () => window.removeEventListener('openbitfun:create-acp-session', handler);
   }, [currentWorkspace]);
 
-  React.useEffect(() => {
-    const handler = (event: Event) => {
-      const detail = (event as CustomEvent<AcpSessionCreationEventDetail>).detail;
-      const clientId = detail?.clientId?.trim() || 'ACP';
-      const action = detail?.action === 'restore' ? 'restore' : 'create';
-      const id = detail?.requestId?.trim() || `${action}:${clientId}`;
-      if (detail?.phase === 'start') {
-        notificationService.silent({
-          title: clientId,
-          message: tCommon('nav.workspaces.startingAcpSession'),
-          type: 'info',
-          metadata: { source: 'acp-session', clientId, action, requestId: id, phase: 'start' },
-        });
-      } else if (detail?.phase === 'finish') {
-        const succeeded = detail.succeeded !== false;
-        notificationService.silent({
-          title: clientId,
-          message: succeeded
-            ? tCommon('nav.workspaces.acpSessionStarted')
-            : tCommon('nav.workspaces.acpSessionStartFailed'),
-          type: succeeded ? 'success' : 'error',
-          metadata: { source: 'acp-session', clientId, action, requestId: id, phase: 'finish', succeeded },
-        });
-      }
-    };
-    window.addEventListener('openbitfun:acp-session-creation', handler);
-    return () => window.removeEventListener('openbitfun:acp-session-creation', handler);
-  }, [tCommon]);
-
   // Global drag-and-drop
   React.useEffect(() => {
     const handleDragStart = (e: DragEvent) => {
@@ -673,15 +662,19 @@ const AppLayout: React.FC<AppLayoutProps> = ({ className = '' }) => {
     return (
       <>
         <DailyAppUpdateGate />
+        <AcpSessionNotifications />
         {aboutDialog}
         <div
           className={`${containerClassName} openbitfun-app-layout--toolbar-mode`}
           data-testid="app-layout"
           data-openbitfun-component="app-layout"
           data-openbitfun-part="root"
+          data-openbitfun-surface="shell"
+          data-openbitfun-skin-slot="shell-background"
           data-openbitfun-state="toolbar"
           data-openbitfun-background-media={backgroundMedia?.url ? 'video' : undefined}
         >
+          <VisualSkinSurfacePaint />
           <AppearanceBackgroundMediaLayer
             media={backgroundMedia}
             revision={currentAppearance?.revision}
@@ -699,14 +692,19 @@ const AppLayout: React.FC<AppLayoutProps> = ({ className = '' }) => {
   return (
     <>
       <DailyAppUpdateGate />
+      <AcpSessionNotifications />
+      <WindowResizeLayout />
       <div
         className={containerClassName}
         data-testid="app-layout"
         data-openbitfun-component="app-layout"
         data-openbitfun-part="root"
+        data-openbitfun-surface="shell"
+        data-openbitfun-skin-slot="shell-background"
         data-openbitfun-state={isFullscreen ? 'fullscreen' : undefined}
         data-openbitfun-background-media={backgroundMedia?.url ? 'video' : undefined}
       >
+        <VisualSkinSurfacePaint />
         <AppearanceBackgroundMediaLayer
           media={backgroundMedia}
           revision={currentAppearance?.revision}

@@ -2,10 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { activateSurface, getActiveSurfaceId } from '@/infrastructure/peer-device/deviceSurface';
 import type { DialogTurn, ModelRound } from '../../types/flow-chat';
 import {
+  calculateTurnHash,
   convertDialogTurnToBackendFormat,
   debouncedSaveDialogTurn,
   immediateSaveDialogTurn,
   saveDialogTurnToDisk,
+  saveDialogTurnConfirmed,
   updateSessionMetadata,
 } from './PersistenceModule';
 
@@ -119,6 +121,17 @@ describe('PersistenceModule', () => {
     },
   );
 
+  it('lets the ACP host persist its own turn and checkpoints turns from older hosts', async () => {
+    const turn = createDialogTurn('completed');
+    const context = createContext(turn, { workspaceId: 'workspace-local', config: { agentType: 'acp:codex' } });
+    turn.userMessage.metadata = { acpRuntimeOwnsHistory: true };
+    await saveDialogTurnToDisk(context, SESSION_ID, TURN_ID);
+    expect(mockSaveSessionTurn).not.toHaveBeenCalled();
+    delete turn.userMessage.metadata.acpRuntimeOwnsHistory;
+    await saveDialogTurnToDisk(context, SESSION_ID, TURN_ID);
+    expect(mockSaveSessionTurn).toHaveBeenCalledOnce();
+  });
+
   it('saves a visible result receipt with its retained generation and no metadata read', async () => {
     const turn = createDialogTurn('completed');
     turn.recoveryEpoch = 2;
@@ -127,6 +140,35 @@ describe('PersistenceModule', () => {
     expect(mockSaveSessionMetadata).toHaveBeenCalledWith(expect.objectContaining({
       unreadCompletion: undefined,
       lastTurn: expect.objectContaining({ turnId: TURN_ID, status: 'completed', executionGeneration: 2 }),
+    }), 'workspace-local', ['unreadCompletion', 'needsUserAttention']);
+  });
+
+  it('keeps peer turn saves and explicit UI patches while avoiding automatic metadata round trips', async () => {
+    const original = getActiveSurfaceId();
+    activateSurface('legacy-cli');
+    try {
+      const context = createContext(createDialogTurn('completed'));
+      await saveDialogTurnToDisk(context, SESSION_ID, TURN_ID);
+      expect(mockSaveSessionTurn).toHaveBeenCalledTimes(1);
+      expect(mockLoadSessionMetadata).not.toHaveBeenCalled();
+      expect(mockSaveSessionMetadata).not.toHaveBeenCalled();
+
+      await updateSessionMetadata(context, SESSION_ID, ['titleMetadata']);
+      expect(mockSaveSessionMetadata).toHaveBeenCalledWith(
+        expect.any(Object), 'workspace-local', ['titleMetadata'],
+      );
+    } finally {
+      activateSurface(original);
+    }
+  });
+
+  it('names the host receipt when the transcript was never loaded', async () => {
+    const receipt = { turnId: 'host-turn', turnIndex: 4, status: 'cancelled' as const, executionGeneration: 3, recoveryPending: true };
+    await updateSessionMetadata(createContext(createDialogTurn('completed')), SESSION_ID,
+      ['unreadCompletion', 'needsUserAttention'], { unreadReceipt: receipt });
+    expect(mockSaveSessionMetadata).toHaveBeenCalledWith(expect.objectContaining({
+      lastTurn: receipt,
+      customMetadata: expect.objectContaining({ unreadCompletionTarget: receipt }),
     }), 'workspace-local', ['unreadCompletion', 'needsUserAttention']);
   });
 
@@ -164,6 +206,36 @@ describe('PersistenceModule', () => {
     } finally {
       activateSurface(original);
     }
+  });
+
+  it('skips a full checkpoint when the stored record cannot be read', async () => {
+    mockSaveSessionMetadata.mockClear();
+    mockLoadSessionMetadata.mockReset().mockRejectedValue(new Error('SSH channel closed'));
+    await updateSessionMetadata(createContext(createDialogTurn('completed')), SESSION_ID);
+    expect(mockSaveSessionMetadata).not.toHaveBeenCalled();
+  });
+
+  it('never writes a remote placeholder title over the persisted session name', async () => {
+    mockSaveSessionMetadata.mockClear();
+    mockLoadSessionMetadata.mockReset().mockResolvedValue({ sessionId: SESSION_ID, sessionName: 'Fuse gate kernels' });
+    await updateSessionMetadata(
+      createContext(createDialogTurn('completed'), { title: 'Remote Session', externalPlaceholder: true }),
+      SESSION_ID,
+    );
+    expect(mockSaveSessionMetadata).toHaveBeenCalledTimes(1);
+    const fields = mockSaveSessionMetadata.mock.calls[0][2] as string[];
+    expect(fields).not.toContain('sessionName');
+    expect(fields).not.toContain('titleMetadata');
+    expect(fields).toContain('needsUserAttention');
+  });
+
+  it('preserves actual routing facts in frontend checkpoints', () => {
+    const turn = createDialogTurn('completed');
+    turn.modelRounds = [{ id: 'r', index: 0, items: [], isStreaming: false, isComplete: true, startTime: 1,
+      modelConfigId: 'economy-id', effectiveModelName: 'economy-name', routing: { route: 'economy', latencyMs: 12 } }];
+    expect(convertDialogTurnToBackendFormat(turn, 0).modelRounds[0]).toMatchObject({
+      modelConfigId: 'economy-id', effectiveModelName: 'economy-name', routing: { route: 'economy', latencyMs: 12 },
+    });
   });
 
   it('persists dialog turn token usage metadata when available', () => {
@@ -415,6 +487,21 @@ describe('PersistenceModule', () => {
     expect(mockSaveSessionTurn).toHaveBeenCalledTimes(1);
   });
 
+  it('confirmed saves await IO and propagate persistence failures', async () => {
+    const context = createContext(createDialogTurn('completed'));
+    mockSaveSessionTurn.mockRejectedValueOnce(new Error('disk unavailable'));
+    await expect(saveDialogTurnConfirmed(context, SESSION_ID, TURN_ID)).rejects.toThrow('disk unavailable');
+    await expect(saveDialogTurnConfirmed(context, SESSION_ID, TURN_ID)).resolves.toBeUndefined();
+  });
+
+  it('confirmed saves reject unsupported owners instead of reporting success', async () => {
+    await expect(saveDialogTurnConfirmed(createContext(createDialogTurn('completed'), { isTransient: true }), SESSION_ID, TURN_ID)).rejects.toThrow('does not support');
+    const turn = createDialogTurn('completed');
+    turn.recovery = { status: 'recovering', executionGeneration: 1, resumeCount: 1 };
+    await expect(saveDialogTurnConfirmed(createContext(turn), SESSION_ID, TURN_ID)).rejects.toThrow('Runtime-owned');
+    expect(mockSaveSessionTurn).not.toHaveBeenCalled();
+  });
+
   it('does not overwrite Runtime-owned interrupted or recovering turns', async () => {
     const turn = createDialogTurn('processing');
     turn.recovery = {
@@ -468,5 +555,25 @@ describe('PersistenceModule', () => {
       expect.objectContaining({ turnIndex: 140 }),
       'workspace-local',
     );
+  });
+
+  it('computes deterministic structural turn hashes without JSON.stringify', () => {
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    const base = createDialogTurn('processing');
+    base.modelRounds[0].items = [
+      { id: 't1', type: 'text', content: 'hello world', isStreaming: true, timestamp: 1001 } as any,
+    ];
+    const clone = structuredClone(base);
+    expect(calculateTurnHash(base)).toBe(calculateTurnHash(clone));
+    expect(stringifySpy).not.toHaveBeenCalled();
+
+    const changedText = structuredClone(base);
+    (changedText.modelRounds[0].items[0] as any).content = 'hello world!';
+    expect(calculateTurnHash(changedText)).not.toBe(calculateTurnHash(base));
+
+    const completed = structuredClone(base);
+    completed.status = 'completed';
+    expect(calculateTurnHash(completed)).not.toBe(calculateTurnHash(base));
+    stringifySpy.mockRestore();
   });
 });

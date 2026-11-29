@@ -36,13 +36,24 @@ provider-neutral contracts owned by `openbitfun-agent-stream`.
   `cargo test --locked -p openbitfun-ai-adapters --lib providers::openai::chat::tests`.
 - Do not move provider-neutral stream DTOs, replay policy, or tool-call
   accumulation ownership back into this crate.
+- Project images on the outgoing message copy at the shared AIClient send
+  boundary, including single-attempt Responses calls. Once the assistant has
+  answered, historical uploads and tool images carry text and available
+  references. Preserve tool-result identities, opaque tool text, non-image
+  media and durable attachments. New uploads, parallel tool results and images
+  produced by an explicit reread share the selected model's optional image count
+  limit. With `vision-input`, fit these pending images to the context remaining
+  after text, tools, reserved output and the safety margin.
+  A gateway HTTP 413 stops retries of the same body. An explicit model context
+  error keeps its token-overflow classification.
+  Verify with `cargo test --locked -p openbitfun-ai-adapters --features vision-input --lib -- client::image_budget vision_tokens oversized_http_body`.
 - Normalize explicitly reported response models into the typed stream
   `response_model` observation. Responses/Codex lifecycle metadata is emitted
   before an associated error, and Chat Completions model identifiers remain
   separate from the configured request model. Never infer an observation from
   URLs, model selection or error text. Inline-think buffering must not hide it,
   and metadata alone must not satisfy TTFT or become effective output.
-- Subscription auth (Codex/Antigravity codex CLI user-agent probing) may reuse
+- Subscription auth (Codex and legacy Antigravity codex CLI user-agent probing) may reuse
   lower-layer service command helpers for PATH and process-platform behavior; do
   not introduce host framework calls.
 - Keep `subscription-auth` optional so standalone protocol adapters do not pull
@@ -71,7 +82,7 @@ Compared on 2026-09-08 against [OpenCode v1.18.29](https://github.com/anomalyco/
 - Subscription credentials own authentication and account headers regardless
   of saved replace mode or header casing. Use OpenBitFun attribution for Codex;
   retain provider-required compatibility headers for xAI and
-  Antigravity. Public API-key configurations retain their authentication policy.
+  legacy Antigravity. Public API-key configurations retain their authentication policy.
 - `prepare_account_request_route` exposes credential-free provider protocol/model facts
   without credential IO or subscription identity. It shares the route definition
   with real credential resolution for static routes; OpenCode's final route
@@ -120,7 +131,7 @@ Compared on 2026-09-08 against [OpenCode v1.18.29](https://github.com/anomalyco/
 
 - Explicit account slots use `<provider>-account-<canonical UUID v4>` in the
   existing v2 credential store; each provider key remains its legacy default.
-  Codex, Antigravity, OpenCode Zen, Grok and Hermes share slot validation,
+  Codex, legacy Antigravity, OpenCode Zen, Grok and Hermes share slot validation,
   conditional identity commits and resolved-client binding through `accounts`;
   each provider owns authorization, refresh and trusted routing. Named-slot
   reauthentication must preserve its upstream account identity. Resolve,
@@ -209,9 +220,9 @@ business-session token for inference or silently switch Coding Plan requests ont
 Start/gift plans. Region and project endpoints are adapter-owned. Catalog
 failures remain errors.
 
-WorkBuddy (`workbuddy`, `workbuddy_ai`) is retired. The vendor stopped allowing
-subscription-token access, so its sign-in, refresh, catalog, request-dialect and
-billing protocols were deleted. `SubscriptionProvider::{Workbuddy, WorkbuddyAi}`
+Antigravity and WorkBuddy (`workbuddy`, `workbuddy_ai`) are retired. Their
+subscription import and access paths were removed. `SubscriptionProvider::{Antigravity,
+Workbuddy, WorkbuddyAi}`
 stay deserializable, keep their store keys, and are absent from
 `SubscriptionProvider::ALL` so nothing offers them; every login, resolve,
 catalog, quota and route path returns `SubscriptionProvider::retired_error()`.
@@ -248,7 +259,54 @@ public Zen/Go API-key routes. Legacy accounts lazily refresh missing routing
 metadata with credential revision checks, preserving their tokens and models.
 A failed account request (including 404) must not fall back to public OAuth
 inference. Account route metadata must not contain keys or token material.
-Antigravity uses `v1internal:fetchAvailableModels`; preserve returned wire IDs
+
+HTTP proxy policy (legacy disabled settings stay direct; Windows bypass rules
+retain wildcard and `<local>` semantics):
+
+```bash
+cargo test --locked -p openbitfun-ai-adapters --lib client::http::tests
+cargo test --locked -p openbitfun-ai-adapters --features subscription-auth --lib client::http::tests::router_proxy_policy_preserves_environment_explicit_and_disabled_routes
+```
+
+The second command uses the auth feature's hidden-process helper for an isolated
+environment-proxy fixture, including on Windows. Fixtures do not change the OS
+proxy, access provider accounts, or verify remote-host behavior.
+
+Router HTTP serialization, classifier parsing, authentication, and failures:
+
+```bash
+cargo test --locked -p openbitfun-ai-adapters --lib round_router
+```
+
+`round_router` owns the OpenAI-compatible wire protocol and returns classifier
+facts. Core retains thresholds, model-slot selection, context lifecycle, traces,
+and fallback; the adapter must not depend on Core config or Agent sessions.
+
+The explicit `OpenAiRouterExtension` profile reads classifier probabilities from
+`router.probabilities.simple_type`, validates them against the content prediction,
+and sends only the supported non-streaming classification request. Legacy
+`OpenAiLogprobs` requests remain unchanged. Loopback extension services connect
+directly; other endpoints retain the configured proxy policy.
+
+For an opt-in live classifier check, set `ROUTER_EXTENSION_TEST_URL`,
+`ROUTER_EXTENSION_TEST_MODEL`, and `ROUTER_EXTENSION_TEST_SYSTEM_PROMPT` (the path
+to the complete classifier system prompt), then run:
+
+```bash
+cargo test --locked -p openbitfun-ai-adapters --lib live_router_extension_profile_returns_real_classifier_usage -- --ignored
+```
+
+The normal fixtures exercise loopback HTTP and proxy behavior, not a deployed
+provider, SSH, Peer Device Mode, relay, or detached dispatch.
+
+Local Router token counting (optional `local-tokenizer`, no model downloads):
+
+```bash
+cargo test --locked -p openbitfun-ai-adapters --features local-tokenizer --lib local_tokenizer
+```
+
+Subscription model discovery must use the authenticated account catalog.
+Legacy Antigravity uses `v1internal:fetchAvailableModels`; preserve returned wire IDs
 and restrict alias translation to known legacy names. Codex's `supported_in_api`
 flag describes the public API, not subscription availability. OpenCode public catalog
 models must stay grouped by plan and wire format. Never mask a failed account
@@ -273,9 +331,12 @@ run the subscription-auth command below after changing those interpretations.
 ```bash
 cargo test -p openbitfun-agent-stream
 cargo test -p openbitfun-ai-adapters
+cargo test --locked -p openbitfun-ai-adapters --lib client::healthcheck::tests
+cargo test --locked -p openbitfun-ai-adapters --lib providers::anthropic::request::tests
 cargo test -p openbitfun-ai-adapters --lib opencode_catalog
 cargo test --locked -p openbitfun-ai-adapters --lib providers::opencode::tests
 cargo test -p openbitfun-ai-adapters --lib models_dev::tests
+cargo test -p openbitfun-ai-adapters --features image-generation --lib client::image_generation::tests
 cargo test -p openbitfun-ai-adapters --features subscription-auth subscription_auth
 cargo test --locked -p openbitfun-ai-adapters --features subscription-auth --lib subscription_auth::request_identity::tests::
 cargo test --locked -p openbitfun-ai-adapters --features subscription-auth --lib client::sse::tests::
@@ -328,3 +389,34 @@ a query failure or inventing zero usage. The ignored
 to verify billing and the production quota read for that exact in-app slot. It
 may refresh credentials and quota cache, prints only response field names/status,
 and sends no inference request. This does not verify remote-host behavior.
+
+The image-generation filter uses synthetic HTTP credentials. The ignored Codex
+probe requires a real in-app subscription login and generates a billed image;
+run it explicitly only when live provider validation is needed.
+Set `PROBE_CODEX_IMAGE_OUTPUT_DIR` to save the generated image for visual review.
+Set `PROBE_CODEX_IMAGE_OUTPUT_FORMAT=gif` to request GIF output and
+`PROBE_CODEX_IMAGE_PROMPT` to describe the subject and looping motion. The probe
+checks the GIF signature; inspect frame count and timing in the saved file to
+confirm animation.
+The probe uses the production standalone subscription Images route and built-in
+image model. It does not discover or invoke a chat model. Saved legacy
+`/responses` endpoints are translated in memory to `/images/generations`.
+
+```bash
+cargo test --locked -p openbitfun-ai-adapters --features image-generation,subscription-auth --lib client::image_generation::tests::probe_codex_subscription_image_generation -- --ignored --exact --nocapture
+```
+
+## Magpie gateway discovery
+
+Magpie discovery is identity plus catalog IO only, never inference or credential
+file discovery. Preserve gateway-prefixed URLs, bounded reads, redirect refusal,
+and distinct offline/authentication/catalog states. Hosts supply proxy settings.
+Loopback discovery and model requests connect directly on the inference host;
+remote URLs retain configured proxy policy. Match the effective request URL,
+including custom overrides, and do not follow redirects with a direct client.
+Verify with `cargo test --locked -p openbitfun-ai-adapters --lib magpie::tests`
+and `cargo test --locked -p openbitfun-ai-adapters --lib client::http::tests`.
+The ignored `magpie::tests::live_local_gateway_catalog` reads only the default
+loopback gateway, without inference. Set `OPENBITFUN_LIVE_MAGPIE_PROXY` to verify
+discovery while an explicit outbound proxy is configured. It proves local catalog access, not remote
+transport or model generation.

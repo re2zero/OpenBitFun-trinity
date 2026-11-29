@@ -5,6 +5,7 @@ import type { MiniAppMeta } from '@/infrastructure/api/service-api/MiniAppAPI';
 import { useI18n } from '@/infrastructure/i18n';
 import { renderMiniAppIcon } from '../utils/miniAppIcons';
 import { pickLocalizedString } from '../utils/pickLocalizedString';
+import { useMiniAppNavigation } from '../miniAppNavigationStore';
 import type { MiniAppLibraryStatus } from './MiniAppLibraryRow';
 import './MiniAppInstalledCard.scss';
 
@@ -13,9 +14,9 @@ interface MiniAppInstalledCardProps {
   itemKey: string;
   statuses: MiniAppLibraryStatus[];
   onOpenDetails: () => void;
-  onLaunch: () => void;
+  onLaunch: (trigger?: HTMLElement) => void;
   onAddToSystem: () => Promise<void>;
-  onDelete: () => void;
+  onDelete: (trigger?: HTMLElement) => void;
   systemAppSupported: boolean;
   launchDisabled?: boolean;
   launchDisabledReason?: string;
@@ -27,6 +28,8 @@ export default function MiniAppInstalledCard({
   launchDisabled, launchDisabledReason, busy,
 }: MiniAppInstalledCardProps) {
   const { t, currentLanguage } = useI18n('scenes/miniapp');
+  const { pinnedAppIds, setPinned } = useMiniAppNavigation();
+  const pinned = pinnedAppIds.includes(app.id);
   const menuId = useId();
   const moreTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -61,7 +64,7 @@ export default function MiniAppInstalledCard({
         leading={renderMiniAppIcon(app.icon || 'box', 32)}
         actions={[
           { id: 'launch', label: t('card.start'), tooltip: launchDisabledReason ?? t('card.start'),
-            icon: <Icon className="miniapp-installed-card__launch-icon" glyph={Play} size="sm" />, disabled: launchDisabled || actionsDisabled, loading: busy, onClick: onLaunch },
+            icon: <Icon className="miniapp-installed-card__launch-icon" glyph={Play} size="sm" />, disabled: launchDisabled || actionsDisabled, loading: busy, onClick: event => onLaunch(event.currentTarget) },
           { id: 'more', label: t('presentation.moreActions'), tooltip: t('presentation.moreActions'),
             icon: <Icon name="more" size="sm" />, disabled: actionsDisabled, loading: addingToSystem,
             'aria-haspopup': 'menu', 'aria-expanded': menuOpen, 'aria-controls': menuOpen ? menuId : undefined,
@@ -87,6 +90,8 @@ export default function MiniAppInstalledCard({
         title={systemAppSupported ? undefined : t('presentation.unsupported')}
         aria-description={systemAppSupported ? undefined : t('presentation.unsupported')}
         items={[
+          { id: 'navigation', label: t(pinned ? 'navigation.remove' : 'navigation.add'), icon: <Icon name="pin" size="sm" />,
+            onSelect: () => setPinned(app.id, !pinned) },
           { id: 'install', label: t('presentation.install'), icon: <Icon glyph={MonitorDown} size="sm" />,
             disabled: !systemAppSupported || actionsDisabled, onSelect: () => void addToSystem() },
           { id: 'delete', label: t('card.delete'), icon: <Icon name="delete" size="sm" />,

@@ -2,16 +2,19 @@ import { MobileHostQueue } from '../components/MobileHostQueue';
 import { downloadRuntimeFile } from '../services/RuntimeFileDownload';
 import { PermissionMailbox } from '../components/PermissionMailbox';
 import { QuestionInteractionContext } from "../components/ChatAskQuestionCard";
+import { InteractionVerifyContext, MailboxQuestionOwnerContext } from '../components/InteractionVerification';
 import { ChevronDown as LucideChevronDown } from 'lucide-react';
-import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from 'react';
-import { MobileConfirmSheet, MobileIconButton, MobileStatus, MobileTextarea } from '@openbitfun/ui/mobile';
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo, useSyncExternalStore } from 'react';
+import { MobileBanner, MobileButton, MobileConfirmSheet, MobileIconButton, MobileStatus, MobileTextarea } from '@openbitfun/ui/mobile';
 import { useI18n } from '../i18n';
 import { useControlTargetEpoch } from '../hooks/useControlTargetEpoch';
+import { useHostCapabilityRevision } from '../hooks/useHostCapabilityRevision';
 import {
   isRemoteControlTargetChangedError,
   RemoteControlTargetChangedError,
   RemoteSessionManager,
   SessionSynchronizer,
+  type SessionSyncState,
   type PollResponse,
   type ChatMessage,
   type RemoteModelCatalog,
@@ -22,28 +25,33 @@ import {
   type PendingChatImage,
 } from '../services/chatImageAttachments';
 import { useMobileStore } from '../services/store';
+import {
+  isRemoteSessionWorkspace,
+  resolveChatHeaderContext,
+  sessionWorkspaceContext,
+  type SessionWorkspaceContext,
+} from '../services/workspaceIdentity';
 import { createRemoteCacheScope, remoteCache } from '../services/RemoteCache';
 import ChatHeader from '../components/ChatHeader';
 import ChatComposerBar from '../components/ChatComposerBar';
 import {
-  loadLastSelectedModelId,
   ModelSelectorPill,
   normalizeSelectedModelId,
-  persistLastSelectedModelId,
-  resolvePreferredModelSelection,
 } from '../components/ChatModelControls';
 import ChatMessageActions from '../components/ChatMessageActions';
 import ChatFeedback from '../components/ChatFeedback';
 import { copyToClipboard } from '../components/ChatMarkdown';
 import { ArtifactImageReader } from '../components/RemoteArtifactImage';
 import ChatTranscript from '../components/ChatTranscript';
+import { describeChatError, sessionStreamNotice } from '../services/chatErrorPresentation';
 
 function reportRemoteSessionError(
   error: unknown,
   setError: (message: string) => void,
+  t: (key: string, params?: Record<string, string | number>) => string,
 ): void {
   if (isRemoteControlTargetChangedError(error)) return;
-  setError(error instanceof Error ? error.message : String(error));
+  setError(describeChatError(error, t));
 }
 
 interface ChatPageProps {
@@ -51,6 +59,7 @@ interface ChatPageProps {
   sessionId: string;
   sessionName?: string;
   agentType?: string;
+  workspace?: SessionWorkspaceContext;
   onBack: () => void;
   autoFocus?: boolean;
   wideLayout?: boolean;
@@ -74,11 +83,15 @@ const ChatPage: React.FC<ChatPageProps> = ({
   sessionId,
   sessionName,
   agentType: sessionAgentType = 'Standard',
+  workspace: sessionWorkspace,
   onBack,
   autoFocus,
   wideLayout = false,
 }) => {
   const { t } = useI18n();
+  // Long-lived subscriptions read the current language without resubscribing.
+  const translateRef = useRef(t);
+  translateRef.current = t;
   const {
     getMessages,
     setMessages,
@@ -88,6 +101,9 @@ const ChatPage: React.FC<ChatPageProps> = ({
     error,
     setError,
     currentWorkspace,
+    currentAssistant,
+    knownWorkspaces,
+    sessions,
     authenticatedUserId,
     controlTarget,
     connectionHealth,
@@ -101,13 +117,15 @@ const ChatPage: React.FC<ChatPageProps> = ({
   const [modelCatalog, setModelCatalog] = useState<RemoteModelCatalog | null>(null);
   const [selectedModelId, setSelectedModelId] = useState<string>('auto');
   const [modelUpdating, setModelUpdating] = useState(false);
+  const [modelCatalogLoading, setModelCatalogLoading] = useState(false);
+  const [modelCatalogFailed, setModelCatalogFailed] = useState(false);
   const [pendingImages, setPendingImages] = useState<PendingChatImage[]>([]);
   const [imageAnalyzing, setImageAnalyzing] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const sendInFlightRef = useRef<symbol | null>(null);
   const [isCancelling, setIsCancelling] = useState(false);
   const [optimisticMsg, setOptimisticMsg] = useState<{
-    id: string; text: string; images: { name: string; data_url: string }[];
+    id: string; timestamp: string; text: string; images: { name: string; data_url: string }[];
   } | null>(null);
   const [inputExpanded, setInputExpanded] = useState(!!autoFocus);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -143,10 +161,23 @@ const ChatPage: React.FC<ChatPageProps> = ({
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
   const [transcriptHydrating, setTranscriptHydrating] = useState(true);
+  const [streamState, setStreamState] = useState<SessionSyncState>('loading');
+  const [streamIssue, setStreamIssue] = useState<unknown>(null);
   const isLoadingMoreRef = useRef(false);
   const hasMoreRef = useRef(true);
   const controlTargetEpoch = useControlTargetEpoch(sessionMgr);
+  useHostCapabilityRevision(sessionMgr);
   const queueSupported = sessionMgr.supportsHostCapability('dialog_queue_v1');
+  // The send path (idempotent queue vs legacy command) depends on the host's
+  // capabilities. While they are being learned, sending waits instead of
+  // guessing; a failed probe re-enables sending, which probes again first.
+  const checkingHost = !sessionMgr.hostCapabilitiesKnown && sessionMgr.hostCapabilityProbing;
+  const subscribeUploads = useCallback((listener: () => void) => sessionMgr.onPayloadUploadActivity(listener), [sessionMgr]);
+  const readUploads = useCallback(() => sessionMgr.payloadUploadsInFlight, [sessionMgr]);
+  const payloadUploads = useSyncExternalStore(subscribeUploads, readUploads, readUploads);
+  useEffect(() => {
+    if (!sessionMgr.hostCapabilitiesKnown) void sessionMgr.probeHostCapabilities();
+  }, [sessionMgr, controlTargetEpoch]);
   const hostQueue = useMemo(() => queueSupported ? sessionMgr.dialogQueue(sessionId) : null,
     [sessionMgr, sessionId, controlTargetEpoch, queueSupported]);
   const cacheScope = useMemo(() => createRemoteCacheScope(
@@ -196,7 +227,7 @@ const ChatPage: React.FC<ChatPageProps> = ({
       && sessionMgr.controlTargetEpoch === epoch;
   }, [controlTargetEpoch, sessionId, sessionMgr]);
 
-  const modelSelectionInitializedRef = useRef(false);
+  const modelSelectionInFlightRef = useRef<symbol | null>(null);
   const modelCatalogRequestSeqRef = useRef(0);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
@@ -236,16 +267,20 @@ const ChatPage: React.FC<ChatPageProps> = ({
       setIsLoadingMore(false);
       setHasMore(true);
       setModelUpdating(false);
+      setModelCatalogLoading(false);
+      setModelCatalogFailed(false);
       setImageAnalyzing(false);
       setIsSending(false);
       sendInFlightRef.current = null;
       setIsCancelling(false);
       setOptimisticMsg(null);
-      modelSelectionInitializedRef.current = false;
+      modelSelectionInFlightRef.current = null;
       setModelCatalog(null);
       setSelectedModelId('auto');
       setMessages(sessionId, []);
       setTranscriptHydrating(true);
+      setStreamState('loading');
+      setStreamIssue(null);
       setMenuMessage(null);
       setDeletingMsg(false);
       setRollbackTarget(null);
@@ -299,14 +334,18 @@ const ChatPage: React.FC<ChatPageProps> = ({
   const handleAnswerQuestion = useCallback(async (toolId: string, answers: any) => {
     const targetEpoch = captureChatTargetEpoch();
     if (targetEpoch === null) throw new RemoteControlTargetChangedError();
-    try {
-      await sessionMgr.answerQuestion(toolId, answers);
-      if (!isChatTargetCurrent(targetEpoch)) throw new RemoteControlTargetChangedError();
-    } catch (err) {
-      reportRemoteSessionError(err, setError);
-      throw err;
-    }
-  }, [captureChatTargetEpoch, isChatTargetCurrent, sessionMgr, setError]);
+    // The question card owns the failure: it states it inline, re-reads the
+    // host, and offers Retry while the question is still pending.
+    await sessionMgr.answerQuestion(toolId, answers);
+    if (!isChatTargetCurrent(targetEpoch)) throw new RemoteControlTargetChangedError();
+    streamRef.current?.nudge();
+  }, [captureChatTargetEpoch, isChatTargetCurrent, sessionMgr]);
+
+  const [mailboxQuestionIds, setMailboxQuestionIds] = useState<ReadonlySet<string>>(() => new Set());
+  const verifyInteractions = useCallback(async () => {
+    setMailboxInvalidation(value => value + 1);
+    await streamRef.current?.refreshed();
+  }, []);
 
   const handleApproveTool = useCallback(async (toolId: string, updatedInput?: Record<string, unknown>) => {
     const targetEpoch = captureChatTargetEpoch();
@@ -335,7 +374,7 @@ const ChatPage: React.FC<ChatPageProps> = ({
   const handleCancelTool = useCallback((toolId: string, reason = t('common.cancel')) => {
     if (captureChatTargetEpoch() === null) return;
     sessionMgr.cancelTool(toolId, reason).catch((error) => {
-      reportRemoteSessionError(error, setError);
+      reportRemoteSessionError(error, setError, t);
     });
   }, [captureChatTargetEpoch, sessionMgr, setError, t]);
 
@@ -388,70 +427,54 @@ const ChatPage: React.FC<ChatPageProps> = ({
         sessionId, isCurrent: () => isChatTargetCurrent(targetEpoch), onProgress,
       });
     } catch (err) {
-      if (isChatTargetCurrent(targetEpoch)) reportRemoteSessionError(err, setError);
+      if (isChatTargetCurrent(targetEpoch)) reportRemoteSessionError(err, setError, t);
       throw err;
     }
-  }, [captureChatTargetEpoch, isChatTargetCurrent, sessionId, sessionMgr, setError]);
+  }, [captureChatTargetEpoch, isChatTargetCurrent, sessionId, sessionMgr, setError, t]);
 
   const loadModelCatalog = useCallback(async () => {
     const targetEpoch = captureChatTargetEpoch();
     if (targetEpoch === null) return null;
     const requestSeq = ++modelCatalogRequestSeqRef.current;
+    setModelCatalogLoading(true);
     try {
       const catalog = await sessionMgr.getModelCatalog(sessionId);
       if (
         requestSeq !== modelCatalogRequestSeqRef.current
         || !isChatTargetCurrent(targetEpoch)
       ) return null;
+      // Opening a session reads its selection; only explicit choices may change it.
       setModelCatalog(catalog);
-      if (!modelSelectionInitializedRef.current) {
-        const preferredSelection = resolvePreferredModelSelection(loadLastSelectedModelId(), catalog);
-        const sessionModelId = normalizeSelectedModelId(catalog.session_model_id || 'auto', catalog);
-        const nextModelId = preferredSelection.modelId || sessionModelId;
-
-        if (preferredSelection.modelId && preferredSelection.modelId !== sessionModelId) {
-          const selection = catalog.reasoning_preset_selection_supported === true
-            ? await sessionMgr.setSessionModelSelection(sessionId, preferredSelection.modelId, null)
-            : {
-                model_id: await sessionMgr.setSessionModel(sessionId, preferredSelection.modelId),
-                reasoning_preset: null,
-              };
-          if (
-            requestSeq !== modelCatalogRequestSeqRef.current
-            || !isChatTargetCurrent(targetEpoch)
-          ) return null;
-          const normalizedModelId = selection.model_id;
-          setSelectedModelId(normalizedModelId || 'auto');
-          setModelCatalog(current => current ? {
-            ...current,
-            session_model_id: normalizedModelId,
-            session_reasoning_preset: selection.reasoning_preset,
-          } : current);
-          if (preferredSelection.fellBackToAuto && (!normalizedModelId || normalizedModelId === 'auto')) {
-            persistLastSelectedModelId('auto');
-          }
-        } else {
-          setSelectedModelId(nextModelId || 'auto');
-          if (preferredSelection.fellBackToAuto && nextModelId === 'auto') {
-            persistLastSelectedModelId('auto');
-          }
-        }
-        modelSelectionInitializedRef.current = true;
-      }
+      setModelCatalogFailed(false);
+      setSelectedModelId(normalizeSelectedModelId(catalog.session_model_id));
       return catalog;
     } catch (err) {
       if (
         requestSeq === modelCatalogRequestSeqRef.current
         && isChatTargetCurrent(targetEpoch)
-      ) reportRemoteSessionError(err, setError);
+      ) {
+        setModelCatalog(null);
+        setModelCatalogFailed(true);
+        reportRemoteSessionError(err, setError, t);
+      }
       return null;
+    } finally {
+      if (requestSeq === modelCatalogRequestSeqRef.current && isChatTargetCurrent(targetEpoch)) {
+        setModelCatalogLoading(false);
+      }
     }
-  }, [captureChatTargetEpoch, isChatTargetCurrent, sessionId, sessionMgr, setError]);
+  }, [captureChatTargetEpoch, isChatTargetCurrent, sessionId, sessionMgr, setError, t]);
 
   const handleSelectModel = useCallback(async (modelId: string) => {
-    if (modelUpdating || isStreaming || imageAnalyzing) return;
+    if (modelSelectionInFlightRef.current || modelUpdating || isStreaming || imageAnalyzing) return;
     const targetEpoch = captureChatTargetEpoch();
     if (targetEpoch === null) return;
+    const attempt = Symbol('model selection');
+    modelSelectionInFlightRef.current = attempt;
+    modelCatalogRequestSeqRef.current += 1;
+    const isSelectionCurrent = () => (
+      modelSelectionInFlightRef.current === attempt && isChatTargetCurrent(targetEpoch)
+    );
     setModelUpdating(true);
     try {
       const selection = modelCatalog?.reasoning_preset_selection_supported === true
@@ -460,7 +483,7 @@ const ChatPage: React.FC<ChatPageProps> = ({
             model_id: await sessionMgr.setSessionModel(sessionId, modelId),
             reasoning_preset: null,
           };
-      if (!isChatTargetCurrent(targetEpoch)) return;
+      if (!isSelectionCurrent()) return;
       const normalizedModelId = selection.model_id;
       setSelectedModelId(normalizedModelId || 'auto');
       setModelCatalog(current => current ? {
@@ -468,24 +491,37 @@ const ChatPage: React.FC<ChatPageProps> = ({
         session_model_id: normalizedModelId,
         session_reasoning_preset: selection.reasoning_preset,
       } : current);
-      persistLastSelectedModelId(normalizedModelId || 'auto');
     } catch (err) {
-      reportRemoteSessionError(err, setError);
+      if (isSelectionCurrent()) {
+        reportRemoteSessionError(err, setError, t);
+        setModelCatalog(null);
+        await loadModelCatalog();
+      }
     } finally {
-      if (isChatTargetCurrent(targetEpoch)) setModelUpdating(false);
+      if (isSelectionCurrent()) {
+        modelSelectionInFlightRef.current = null;
+        setModelUpdating(false);
+      }
     }
-  }, [captureChatTargetEpoch, imageAnalyzing, isChatTargetCurrent, isStreaming, modelCatalog?.reasoning_preset_selection_supported, modelUpdating, sessionId, sessionMgr, setError]);
+  }, [captureChatTargetEpoch, imageAnalyzing, isChatTargetCurrent, isStreaming, loadModelCatalog, modelCatalog?.reasoning_preset_selection_supported, modelUpdating, sessionId, sessionMgr, setError, t]);
 
   const handleSelectReasoningPreset = useCallback(async (reasoningPreset: string | null) => {
     if (
-      modelUpdating
+      modelSelectionInFlightRef.current
+      || modelUpdating
       || isStreaming
       || imageAnalyzing
       || modelCatalog?.reasoning_preset_selection_supported !== true
     ) return;
     const targetEpoch = captureChatTargetEpoch();
     if (targetEpoch === null) return;
-    const previousReasoningPreset = modelCatalog.session_reasoning_preset ?? null;
+    const attempt = Symbol('reasoning selection');
+    modelSelectionInFlightRef.current = attempt;
+    modelCatalogRequestSeqRef.current += 1;
+    const isSelectionCurrent = () => (
+      modelSelectionInFlightRef.current === attempt && isChatTargetCurrent(targetEpoch)
+    );
+    const previousReasoningPreset = modelCatalog?.session_reasoning_preset ?? null;
     setModelUpdating(true);
     setModelCatalog(current => current ? {
       ...current,
@@ -497,7 +533,7 @@ const ChatPage: React.FC<ChatPageProps> = ({
         selectedModelId,
         reasoningPreset,
       );
-      if (!isChatTargetCurrent(targetEpoch)) return;
+      if (!isSelectionCurrent()) return;
       setSelectedModelId(selection.model_id || 'auto');
       setModelCatalog(current => current ? {
         ...current,
@@ -505,17 +541,21 @@ const ChatPage: React.FC<ChatPageProps> = ({
         session_reasoning_preset: selection.reasoning_preset,
       } : current);
     } catch (err) {
-      if (isChatTargetCurrent(targetEpoch)) {
+      if (isSelectionCurrent()) {
+        reportRemoteSessionError(err, setError, t);
         setModelCatalog(current => current ? {
           ...current,
           session_reasoning_preset: previousReasoningPreset,
         } : current);
-        reportRemoteSessionError(err, setError);
+        await loadModelCatalog();
       }
     } finally {
-      if (isChatTargetCurrent(targetEpoch)) setModelUpdating(false);
+      if (isSelectionCurrent()) {
+        modelSelectionInFlightRef.current = null;
+        setModelUpdating(false);
+      }
     }
-  }, [captureChatTargetEpoch, imageAnalyzing, isChatTargetCurrent, isStreaming, modelCatalog?.reasoning_preset_selection_supported, modelUpdating, selectedModelId, sessionId, sessionMgr, setError]);
+  }, [captureChatTargetEpoch, imageAnalyzing, isChatTargetCurrent, isStreaming, loadModelCatalog, modelCatalog?.reasoning_preset_selection_supported, modelUpdating, selectedModelId, sessionId, sessionMgr, setError, t]);
 
   useEffect(() => {
     if (!isStreaming) return;
@@ -542,7 +582,7 @@ const ChatPage: React.FC<ChatPageProps> = ({
       if (
         requestSeq === messagesRequestSeqRef.current
         && isChatTargetCurrent(targetEpoch)
-      ) reportRemoteSessionError(e, setError);
+      ) reportRemoteSessionError(e, setError, t);
     } finally {
       if (
         requestSeq === messagesRequestSeqRef.current
@@ -552,7 +592,7 @@ const ChatPage: React.FC<ChatPageProps> = ({
         setIsLoadingMore(false);
       }
     }
-  }, [cacheScope, captureChatTargetEpoch, getMessages, isChatTargetCurrent, sessionId, sessionMgr, setError, setMessages]);
+  }, [cacheScope, captureChatTargetEpoch, getMessages, isChatTargetCurrent, sessionId, sessionMgr, setError, setMessages, t]);
 
   // ── Message long-press context menu ──────────────────────────────
   const clearMsgLongPressTimer = () => {
@@ -613,9 +653,9 @@ const ChatPage: React.FC<ChatPageProps> = ({
       if (!isChatTargetCurrent(targetEpoch)) return;
       streamRef.current?.nudge();
     } catch (e: any) {
-      if (isChatTargetCurrent(targetEpoch)) reportRemoteSessionError(e, setError);
+      if (isChatTargetCurrent(targetEpoch)) reportRemoteSessionError(e, setError, t);
     }
-  }, [captureChatTargetEpoch, isChatTargetCurrent, menuMessage, sessionAgentType, sessionId, sessionMgr, setError]);
+  }, [captureChatTargetEpoch, isChatTargetCurrent, menuMessage, sessionAgentType, sessionId, sessionMgr, setError, t]);
 
   const handleDeleteMessage = useCallback(async () => {
     if (!menuMessage) return;
@@ -726,7 +766,7 @@ const ChatPage: React.FC<ChatPageProps> = ({
       if (isCurrentAttempt()) {
         streamRef.current?.nudge();
       }
-      if (isCurrentAttempt()) reportRemoteSessionError(e, setError);
+      if (isCurrentAttempt()) reportRemoteSessionError(e, setError, t);
     } finally {
       if (rollbackInFlightRef.current === attempt) {
         rollbackInFlightRef.current = null;
@@ -801,7 +841,6 @@ const ChatPage: React.FC<ChatPageProps> = ({
   const pendingInitialScroll = useRef(false);
   const chatInitSeqRef = useRef(0);
   useEffect(() => {
-    modelSelectionInitializedRef.current = false;
     hasMoreRef.current = true;
     isLoadingMoreRef.current = false;
     setHasMore(true);
@@ -827,7 +866,7 @@ const ChatPage: React.FC<ChatPageProps> = ({
         if (isInitCurrent()) setTranscriptHydrating(false);
       };
       try {
-        const catalogPromise = loadModelCatalog();
+        void loadModelCatalog();
         const cached = await remoteCache.loadTranscript(cacheScope, sessionId);
         if (!isInitCurrent()) return;
         if (cached) {
@@ -841,8 +880,6 @@ const ChatPage: React.FC<ChatPageProps> = ({
         // Always reconcile with the authoritative host. The cached transcript is
         // only an immediate paint and remains isolated to this account/device.
         // Durable records reconcile the cached view through the same stream.
-        const initialCatalog = await catalogPromise;
-        if (!isInitCurrent()) return;
         const initialMsgCount = useMobileStore.getState().getMessages(sessionId).length;
         pendingInitialScroll.current = true;
 
@@ -878,23 +915,32 @@ const ChatPage: React.FC<ChatPageProps> = ({
           }
           if (resp.model_catalog) {
             setModelCatalog(resp.model_catalog);
-            setSelectedModelId(normalizeSelectedModelId(
-              resp.model_catalog.session_model_id || 'auto',
-              resp.model_catalog,
-            ));
+            setSelectedModelId(normalizeSelectedModelId(resp.model_catalog.session_model_id));
           }
           if (resp.prompt_suggestion !== undefined) setPromptSuggestion(resp.prompt_suggestion);
           setActiveTurn(resp.active_turn ?? null);
-        }, initialCatalog?.version || 0, history => { if(isInitCurrent()){setHasMore(history.hasMore);hasMoreRef.current=history.hasMore;} }, () => { if(isInitCurrent())setMailboxInvalidation(value=>value+1); },
-        // Stream failures are stated, not hidden: an older host or a lost
-        // connection shows up in the same banner as any other remote error.
-        error => { if (isInitCurrent()) { reportRemoteSessionError(error, setError); setTranscriptHydrating(false); } });
+        }, 0, history => { if(isInitCurrent()){setHasMore(history.hasMore);hasMoreRef.current=history.hasMore;} }, () => { if(isInitCurrent())setMailboxInvalidation(value=>value+1); },
+        // Stream failures are stated, not hidden, but they belong to the
+        // reader: the notice says the transcript is catching up (never a
+        // send failure) and clears itself once the host has been read again.
+        error => {
+          if (!isInitCurrent() || isRemoteControlTargetChangedError(error)) return;
+          setStreamIssue(error);
+          setTranscriptHydrating(false);
+        },
+        {
+          onSyncState: state => {
+            if (!isInitCurrent()) return;
+            setStreamState(state);
+            if (state === 'live') setStreamIssue(null);
+          },
+        });
 
         synchronizer.start(initialMsgCount);
         streamRef.current = synchronizer;
       } catch (error) {
         if (isInitCurrent()) {
-          reportRemoteSessionError(error, setError);
+          reportRemoteSessionError(error, setError, translateRef.current);
           setTranscriptHydrating(false);
         }
       }
@@ -906,7 +952,7 @@ const ChatPage: React.FC<ChatPageProps> = ({
       if (chatInitSeqRef.current === initSeq) chatInitSeqRef.current += 1;
       streamRef.current?.stop();
       streamRef.current = null;
-      setActiveTurn(null);
+      if (useMobileStore.getState().activeTurn !== null) setActiveTurn(null);
       setPromptSuggestion(null);
     };
   }, [
@@ -980,11 +1026,17 @@ const ChatPage: React.FC<ChatPageProps> = ({
     return () => clearInterval(tid);
   }, [isStreaming]);
 
-  const handleSend = useCallback(async () => {
+  const handleSend = useCallback(async (overrideText?: string) => {
     if (useMobileStore.getState().connectionHealth === 'unreachable') return;
-    const text = input.trim();
-    const imgs = pendingImages;
+    // `onClick` passes the click event here; only a string means "submit this
+    // text instead of the current draft", which is how a suggested prompt is
+    // sent in one tap.
+    const explicitText = typeof overrideText === 'string' ? overrideText : null;
+    const text = (explicitText ?? input).trim();
+    // Attachments belong to the draft, which a suggestion leaves untouched.
+    const imgs = explicitText === null ? pendingImages : [];
     if ((!text && imgs.length === 0) || imageAnalyzing || sendInFlightRef.current) return;
+    if (!sessionMgr.hostCapabilitiesKnown && sessionMgr.hostCapabilityProbing) return;
     const targetEpoch = captureChatTargetEpoch();
     if (targetEpoch === null) return;
     const wasStreaming = isStreaming;
@@ -1009,6 +1061,7 @@ const ChatPage: React.FC<ChatPageProps> = ({
     if (hasImages) {
       setOptimisticMsg({
         id: `opt_${Date.now()}`,
+        timestamp: new Date().toISOString(),
         text: text || '',
         images: imgs.map(i => ({ name: i.name, data_url: i.dataUrl })),
       });
@@ -1025,11 +1078,15 @@ const ChatPage: React.FC<ChatPageProps> = ({
       if (!isChatTargetCurrent(targetEpoch)) return;
       // Keep the draft until the host acknowledges it. A failed request must
       // remain retryable, and an acknowledgement must not erase newer typing.
-      const draftUnchanged = inputRef.current?.value === input;
-      setInput(current => current === input ? '' : current);
+      // A suggestion sent in one tap never touched the draft, so it must leave
+      // whatever the user had typed alone.
       setPromptSuggestion(null);
+      if (explicitText === null) {
+        const draftUnchanged = inputRef.current?.value === input;
+        setInput(current => current === input ? '' : current);
+        if (!wasStreaming && draftUnchanged) setInputExpanded(false);
+      }
       setPendingImages(current => current.filter(image => !imgs.includes(image)));
-      if (!wasStreaming && draftUnchanged) setInputExpanded(false);
       streamRef.current?.nudge();
       if (hostQueue?.getSnapshot().snapshot?.receipt?.status === 'queued') {
         setInfoToast(t('chat.messageQueued'));
@@ -1038,7 +1095,7 @@ const ChatPage: React.FC<ChatPageProps> = ({
       }
     } catch (e: any) {
       if (!isChatTargetCurrent(targetEpoch)) return;
-      reportRemoteSessionError(e, setError);
+      reportRemoteSessionError(e, setError, t);
     } finally {
       if (isChatTargetCurrent(targetEpoch) && sendInFlightRef.current === attempt) {
         sendInFlightRef.current = null;
@@ -1151,12 +1208,19 @@ const ChatPage: React.FC<ChatPageProps> = ({
     }
   };
 
-  const workspaceName = currentWorkspace?.project_name || currentWorkspace?.path?.split('/').pop() || '';
-  const gitBranch = currentWorkspace?.git_branch;
+  // Restored navigation from an older build has no workspace; the loaded session row may.
+  const listedSession = sessionWorkspace ? undefined : sessions.find((session) => session.session_id === sessionId);
+  const sessionContext = sessionWorkspace ?? (listedSession && sessionWorkspaceContext(listedSession));
+  const { workspaceName, gitBranch } = resolveChatHeaderContext({
+    agentType: sessionAgentType,
+    session: sessionContext,
+    currentWorkspace,
+    currentAssistant,
+    assistantLabel: t('shared.agents.Claw'),
+  });
   const displayName = liveTitle || sessionName || t('chat.session');
-  const isRemoteWorkspace = currentWorkspace?.workspace_kind === 'remote'
-    || Boolean(currentWorkspace?.remote_connection_id)
-    || Boolean(currentWorkspace?.remote_ssh_host);
+  const isRemoteWorkspace = isRemoteSessionWorkspace(sessionAgentType, sessionContext, currentWorkspace, knownWorkspaces);
+  const streamNotice = sessionStreamNotice(streamState, streamIssue, connectionHealth);
 
   return (
     <div className={`chat-page${wideLayout ? ' chat-page--wide' : ''}`} style={{ '--chat-composer-height': `${composerHeight}px` } as React.CSSProperties}>
@@ -1172,7 +1236,17 @@ const ChatPage: React.FC<ChatPageProps> = ({
         workspaceName={workspaceName}
       />
 
-      <PermissionMailbox key={`${sessionId}:${controlTargetEpoch}`} manager={sessionMgr} sessionId={sessionId} invalidation={mailboxInvalidation} />
+      <PermissionMailbox key={`${sessionId}:${controlTargetEpoch}`} manager={sessionMgr} sessionId={sessionId} invalidation={mailboxInvalidation} onQuestionIds={setMailboxQuestionIds} />
+      {streamNotice && (
+        <MobileBanner
+          className="chat-page__stream-notice"
+          data-stream-state={streamState}
+          role="status"
+          tone={streamNotice === 'unsupported' ? 'danger' : 'warning'}
+        >
+          {t(streamNotice === 'unsupported' ? 'chat.hostStreamUnsupported' : 'chat.catchingUp')}
+        </MobileBanner>
+      )}
       {/* Messages */}
       <div className="chat-page__messages" ref={messagesContainerRef} onScroll={handleScroll}>
         {transcriptHydrating && messages.length === 0 ? (
@@ -1184,6 +1258,8 @@ const ChatPage: React.FC<ChatPageProps> = ({
         )}
 
         <QuestionInteractionContext.Provider value={handleQuestionInteraction}>
+        <InteractionVerifyContext.Provider value={verifyInteractions}>
+        <MailboxQuestionOwnerContext.Provider value={mailboxQuestionIds}>
         <ArtifactImageReader.Provider value={readArtifactImage}>
           <ChatTranscript
             key={`${sessionId}:${controlTargetEpoch}`}
@@ -1218,6 +1294,8 @@ const ChatPage: React.FC<ChatPageProps> = ({
             }}
           />
         </ArtifactImageReader.Provider>
+        </MailboxQuestionOwnerContext.Provider>
+        </InteractionVerifyContext.Provider>
         </QuestionInteractionContext.Provider>
           </>
         )}
@@ -1307,8 +1385,27 @@ const ChatPage: React.FC<ChatPageProps> = ({
         input={input}
         inputRef={inputRef}
         remoteUnavailable={connectionHealth === 'unreachable'}
+        sendBlocked={checkingHost}
+        composerStatus={checkingHost
+          ? t('chat.checkingHost')
+          : isSending && imageAnalyzing
+            // Images first travel to the Relay; afterwards the desktop has to
+            // take the message. The two waits fail and recover differently.
+            ? t(payloadUploads > 0 ? 'chat.uploadingImages' : 'chat.waitingForDesktop')
+            : null}
         modelControls={(
           <>
+            {modelCatalogFailed && !modelCatalog && (
+              <MobileButton
+                appearance="secondary"
+                className="chat-model-selector__retry"
+                disabled={modelCatalogLoading || modelUpdating || connectionHealth === 'unreachable'}
+                aria-busy={modelCatalogLoading}
+                onClick={() => void loadModelCatalog()}
+              >
+                {t('chat.reloadSessionModel')}
+              </MobileButton>
+            )}
             <ModelSelectorPill catalog={modelCatalog} selectedModelId={selectedModelId} disabled={connectionHealth === 'unreachable' || imageAnalyzing || isStreaming || modelUpdating} onSelect={handleSelectModel} onSelectReasoning={handleSelectReasoningPreset} />
           </>
         )}
@@ -1320,10 +1417,11 @@ const ChatPage: React.FC<ChatPageProps> = ({
         onCompositionStart={handleCompositionStart}
         onKeyDown={handleKeyDown}
         onRemoveImage={removeImage}
-        onSend={handleSend}
+        onSend={() => void handleSend()}
         pendingImages={pendingImages}
         promptSuggestion={promptSuggestion}
         onAcceptPromptSuggestion={acceptPromptSuggestion}
+        onSendPromptSuggestion={suggestion => void handleSend(suggestion)}
         streaming={isStreaming}
       />
 

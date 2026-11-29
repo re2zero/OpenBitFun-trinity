@@ -8,7 +8,7 @@
 
 1. 先阅读仓库根 `AGENTS.md`、上级 `src/crates/services/AGENTS.md`、
    [Server README](../../../apps/miniapp-market-server/README.md) 和
-   [生产部署手册](../../../../deploy/miniapp-market/README.md)。
+   [部署手册](../../../../deploy/miniapp-market/README.md)。
 2. 本 crate 负责具体 SQLite、文件存储、GitHub OAuth、包校验和市场 HTTP
    路由。纯 DTO、状态机和策略属于
    `../../contracts/product-domains/src/miniapp/market.rs`。
@@ -55,10 +55,9 @@
   link、重复/大小写冲突路径和超限解压。
 - GitHub token 只用于读取公开 `{id,login,avatar_url}`，随后丢弃，不能下发给
   Web 或桌面客户端。
-- 本服务是 MiniApp、Skin 和远控共用的 GitHub 身份权威，通过 `auth.openbitfun.com`
-  提供统一入口。Web 和桌面 OAuth 完成都为
-  `/miniapp` 与 `/skin` 签发同一服务端 session 的独立 Path-scoped Cookie；Skin
-  不保存 OAuth secret，退出登录必须撤销 session 并清除两组 Cookie。
+- 本服务是 MiniApp 和远控共用的 GitHub 身份权威，通过 `auth.openbitfun.com`
+  提供统一入口。Web 和桌面 OAuth 完成后为 `/miniapp` 签发服务端 session 的
+  Path-scoped Cookie；退出登录必须撤销 session 并清除 Cookie。
 - 管理员身份每次请求按 GitHub 数字 ID 计算，不能依赖客户端声明。
 - `MARKET_WEB_SUBMISSIONS_ENABLED=false` 时，所有投稿写路由会在读取请求体前
   拒绝 Web Cookie 会话；Desktop Bearer 投稿、投稿历史读取和 Web 管理员审核
@@ -135,7 +134,7 @@ yank、上传和 migration 变化不能只测试成功路径。
 此 crate 被 `openbitfun-miniapp-market-server` 编译进与网页相同的 Docker 镜像。
 不要在生产服务器直接执行 `cargo run`，不要手工替换 binary，也不要直接编辑
 SQLite/artifacts。完整流程见
-[生产部署手册](../../../../deploy/miniapp-market/README.md)。
+[部署手册](../../../../deploy/miniapp-market/README.md)。
 
 ## 邮箱验证码登录
 
@@ -151,8 +150,9 @@ URL。Relay 的旧命名 `/api/auth/github/start` 同样仅在 `methods=all` 时
 `POST /auth/login/start` 创建浏览器授权票据；`POST /auth/login/github` 选择 GitHub；
 `POST /auth/email/send` 发码，`POST /auth/email/verify` 验码。邮箱地址按 ASCII 小写
 规范化，不删除加号标签或点。固定八位随机数字验证码十分钟有效，单次最多五次尝试，只存
-基于 session secret 的 HMAC 摘要。每个邮箱一分钟一次、一天二十次；服务器整体
-一分钟三百封、不设每日总量上限，发送失败也计入配额。发送记录保留一天，配额跨重启有效。
+基于 session secret 的 HMAC 摘要。每个邮箱滚动六十秒最多两次、滚动二十四小时最多二十次，
+跨设备共享；服务器整体一分钟三百封、不设每日总量上限，发送失败也计入配额。
+发送记录保留一天，配额跨重启有效。
 只接受八位数字，不兼容旧六位验证码；部署后旧验证码需重新获取。
 SMTP 错误不得包含地址、凭据或验证码。认证接口保留 body、并发、期限和全局限流。
 
@@ -174,7 +174,7 @@ SMTP 错误不得包含地址、凭据或验证码。认证接口保留 body、�
 
 The verification email uses `src/email/sign-in.html` as a multipart/alternative
 HTML body with a complete UTF-8 plain-text fallback. Layout uses presentation
-tables, inline styles and system fonts; the six digits stay selectable text.
+tables, inline styles and system fonts; the eight digits stay selectable text.
 Media queries add compact spacing and dark-mode colors without being required
 for readability. There are no scripts, forms, tracking pixels or recipient data
 in image URLs. The HTML branch is multipart/related with the original application
@@ -196,6 +196,6 @@ Marketplace author labels are public: email accounts display their full verified
 email address in listing owners and moderation submitters. The authenticated
 `/me` profile keeps its legacy `user.login` protocol handle and exposes the
 verified address separately as `email`; older relays require that handle format.
-Skin uses the separate email for its public author projection. GitHub
+Email accounts use the separate email for their public author projection. GitHub
 accounts retain their GitHub login. Ownership and authorization use internal IDs,
 never the displayed label; this does not link email and GitHub accounts.

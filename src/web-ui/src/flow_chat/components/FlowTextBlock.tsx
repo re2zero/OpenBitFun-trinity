@@ -16,7 +16,13 @@ import { DeepResearchProtocolGroup } from '../deep-research/DeepResearchProtocol
 import { parseDeepResearchContent } from '../deep-research/deepResearchProtocol';
 import { hasSessionFileProvider, readImageThroughSession, downloadFileThroughSession } from '../session-drivers/sessionFileNavigation';
 import { resolveSessionDriverId } from '../session-drivers/resolve';
+import { markdownSections } from '@/infrastructure/markdown/markdownSections';
+import { visualReplyParts, visualArtifactRoot, visualArtifactUri } from '@/tools/visualize/reference';
+import { missingInlineFigures } from '@/tools/visualize/writeSnapshot';
+import { flowChatStore } from '../store/FlowChatStore';
 import './FlowTextBlock.scss';
+
+const VisualAnswer = React.lazy(() => import('@/tools/visualize/VisualAnswer'));
 
 // Idle timeout (ms) after content stops growing.
 const CONTENT_IDLE_TIMEOUT = 500;
@@ -25,6 +31,7 @@ interface FlowTextBlockProps {
   textItem: FlowTextItem;
   className?: string;
   hidden?: boolean;
+  markdownSection?: { start: number; end: number };
   /**
    * Replay the whole text through the typewriter on mount. Off by default: the
    * message list is virtualized, so a streaming block that scrolls out and back
@@ -45,6 +52,7 @@ export const FlowTextBlock = React.memo<FlowTextBlockProps>(({
   textItem,
   className = '',
   hidden,
+  markdownSection,
   replayStreamingOnMount = false,
   traceContext,
   testId,
@@ -76,6 +84,20 @@ export const FlowTextBlock = React.memo<FlowTextBlockProps>(({
     ? resolveSessionDriverId(activeSessionOverride.sessionId, activeSessionOverride) === 'dispatch'
     : hasSessionFileProvider(sessionId);
   const fileSessionId = activeSessionOverride?.sessionId || sessionId;
+  const mayRecoverFigures = textItem.status === 'completed' && !textItem.isStreaming && !markdownSection?.start;
+  const subscribeToTurn = useCallback((notify: () => void) =>
+    mayRecoverFigures && fileSessionId && !activeSessionOverride
+      ? flowChatStore.subscribeSelector(state => state.sessions.get(fileSessionId), notify)
+      : () => {}, [mayRecoverFigures, fileSessionId, activeSessionOverride]);
+  const getMissingFigures = useCallback(() => {
+    if (!mayRecoverFigures || !fileSessionId) return '';
+    const session = activeSessionOverride ?? flowChatStore.getState().sessions.get(fileSessionId);
+    const turn = traceContext?.turnId
+      ? session?.dialogTurns.find(t => t.id === traceContext.turnId)
+      : session?.dialogTurns.find(t => t.modelRounds[t.modelRounds.length - 1]?.items.some(i => i.id === textItem.id));
+    return missingInlineFigures(turn, textItem).join('\n');
+  }, [mayRecoverFigures, fileSessionId, activeSessionOverride, textItem, traceContext?.turnId]);
+  const missingFigures = React.useSyncExternalStore(subscribeToTurn, getMissingFigures, getMissingFigures);
   const readImage = useCallback((path: string, refresh?: boolean) => readImageThroughSession(fileSessionId, path, refresh), [fileSessionId]);
   const downloadFile = useCallback((path: string) => downloadFileThroughSession(fileSessionId, path), [fileSessionId]);
   // Stable callback so the memoized Markdown component is not re-rendered
@@ -85,14 +107,17 @@ export const FlowTextBlock = React.memo<FlowTextBlockProps>(({
   }, [onOpenVisualization]);
 
   // Normalize content to a string.
-  const content = typeof textItem.content === 'string'
+  const fullContent = typeof textItem.content === 'string'
     ? textItem.content
     : String(textItem.content || '');
+  const content = markdownSection ? fullContent.slice(markdownSection.start, markdownSection.end) : fullContent;
 
   const isStreaming = textItem.isStreaming &&
-    (textItem.status === 'streaming' || textItem.status === 'running');
+    (textItem.status === 'streaming' || textItem.status === 'running')
+    && (!markdownSection || markdownSection.end === fullContent.length);
   const { displayText: displayContent, isRevealing } = useTypewriter(content, isStreaming, {
     replayOnMount: replayStreamingOnMount,
+    revealImmediately: Boolean(markdownSection && markdownSection.end < fullContent.length),
   });
   useReportTypewriterReveal(textItem.id, isRevealing);
   // Keep streaming render mode until the typewriter finishes draining so the
@@ -161,18 +186,32 @@ export const FlowTextBlock = React.memo<FlowTextBlockProps>(({
     () => parseDeepResearchContent(displayContent),
     [displayContent],
   );
+  // A live message stays one selection/reveal owner. Only its changing suffix
+  // enters ReactMarkdown; sealed semantic prefixes keep memoized renderers.
+  const sections = useMemo(() => markdownSection || parsedContent.hasProtocol || !textItem.isMarkdown
+    ? [{ start: 0, end: displayContent.length }] : markdownSections(displayContent, { streaming: isVisuallyStreaming }),
+  [displayContent, isVisuallyStreaming, markdownSection, parsedContent.hasProtocol, textItem.isMarkdown]);
 
-  const renderMarkdown = (markdownContent: string, key?: React.Key) => (
+  const renderArtifactLink = useCallback((uri: string, summary: string, wide = false) => {
+    if (!visualArtifactUri.test(uri)) return null;
+    if (textItem.status !== 'completed' || textItem.isStreaming) return <p>{summary}</p>;
+    return <React.Suspense fallback={<p>{summary}</p>}><VisualAnswer uri={uri} textId={textItem.id} turnId={traceContext?.turnId} summary={summary} wide={wide} /></React.Suspense>;
+  }, [textItem.id, textItem.status, textItem.isStreaming, traceContext?.turnId]);
+
+  const renderMarkdown = (markdownContent: string, key?: React.Key, streaming = markdownStreaming, continuation = false) => (
     <MarkdownRenderer
       key={key}
       content={markdownContent}
+      imageThumbnails
+      deferCodeHighlighting
+      className={continuation ? 'flow-text-block__section' : undefined}
       workspaceId={markdownWorkspaceId}
       basePath={markdownBasePath}
       remoteConnectionId={markdownRemoteConnectionId}
       remoteSshHost={markdownRemoteSshHost}
       // Prefer deferred visual streaming so Prism upgrade does not share a
       // frame with footer insertion / list scroll settlement.
-      isStreaming={markdownStreaming}
+      isStreaming={streaming}
       onFileViewRequest={onFileViewRequest}
       fileActionsViaCallbackOnly={isDispatchSession}
       onImageRead={isDispatchSession ? readImage : undefined}
@@ -180,9 +219,18 @@ export const FlowTextBlock = React.memo<FlowTextBlockProps>(({
       onTabOpen={onTabOpen}
       onHttpLinkClick={onHttpLinkClick}
       onOpenVisualization={handleOpenVisualization}
+      renderArtifactLink={markdownContent.includes(visualArtifactRoot) ? renderArtifactLink : undefined}
       traceContext={markdownTraceContext}
     />
   );
+
+  const renderReply = (source: string, key?: React.Key, streaming = markdownStreaming, continuation = false) =>
+    visualReplyParts(source).map((part, index) => {
+      const partKey = `${key ?? 'text'}:${index}`;
+      if (typeof part !== 'string') return <React.Fragment key={partKey}>{renderArtifactLink(part.path, part.title, part.wide)}</React.Fragment>;
+      if (!part) return null;
+      return textItem.isMarkdown ? renderMarkdown(part, partKey, streaming, continuation) : part;
+    });
 
   const renderStructuredContent = () => (
     <div className="deep-research-protocol" data-openbitfun-component="flow-text-block" data-openbitfun-part="protocol">
@@ -196,7 +244,7 @@ export const FlowTextBlock = React.memo<FlowTextBlockProps>(({
               />
             )
           : textItem.isMarkdown
-            ? renderMarkdown(segment.content, `markdown:${index}`)
+            ? renderReply(segment.content, `markdown:${index}`)
             : (
                 <div
                   className="text-content"
@@ -204,7 +252,7 @@ export const FlowTextBlock = React.memo<FlowTextBlockProps>(({
                   data-openbitfun-part="protocolTextContent"
                   key={`text:${index}`}
                 >
-                  {segment.content}
+                  {renderReply(segment.content)}
                 </div>
               )
       ))}
@@ -218,19 +266,24 @@ export const FlowTextBlock = React.memo<FlowTextBlockProps>(({
       className={`flow-text-block ${className} ${isActivelyStreaming ? 'streaming flow-text-block--streaming' : ''}`}
       data-testid={testId}
       data-flow-item-id={textItem.id}
+      data-source-markdown-start={markdownSection?.start}
       data-thinking-continuation=""
       hidden={hidden}
       data-status={textItem.status}
       data-streaming={isVisuallyStreaming ? 'true' : 'false'}
       {...testAttributes}
     >
+      {missingFigures && missingFigures.split('\n').map(uri => (
+        <React.Fragment key={uri}>{renderArtifactLink(uri, uri.split('/').pop()!.slice(0, -5))}</React.Fragment>
+      ))}
       {parsedContent.hasProtocol ? (
         renderStructuredContent()
       ) : textItem.isMarkdown ? (
-        renderMarkdown(displayContent)
+        sections.map((section, index) => renderReply(displayContent.slice(section.start, section.end),
+          `markdown:${section.start}`, markdownStreaming && index === sections.length - 1, index > 0))
       ) : (
         <div data-openbitfun-component="flow-text-block" data-openbitfun-part="textContent" className="text-content">
-          {displayContent}
+          {renderReply(displayContent)}
         </div>
       )}
     </div>
@@ -240,14 +293,20 @@ export const FlowTextBlock = React.memo<FlowTextBlockProps>(({
   const next = nextProps.textItem;
   return (
     prev.id === next.id &&
-    prev.content === next.content &&
+    (prev.content === next.content || Boolean(prevProps.markdownSection && nextProps.markdownSection
+      && prevProps.markdownSection.end < prev.content.length && nextProps.markdownSection.end < next.content.length
+      && prev.content.slice(prevProps.markdownSection.start, prevProps.markdownSection.end)
+        === next.content.slice(nextProps.markdownSection.start, nextProps.markdownSection.end))) &&
     prev.isStreaming === next.isStreaming &&
+    prev.isMarkdown === next.isMarkdown &&
     prev.status === next.status &&
     prevProps.className === nextProps.className &&
     prevProps.replayStreamingOnMount === nextProps.replayStreamingOnMount &&
     prevProps.traceContext === nextProps.traceContext &&
     prevProps.testId === nextProps.testId &&
     prevProps.hidden === nextProps.hidden &&
+    prevProps.markdownSection?.start === nextProps.markdownSection?.start &&
+    prevProps.markdownSection?.end === nextProps.markdownSection?.end &&
     prevProps.testAttributes === nextProps.testAttributes
   );
 });

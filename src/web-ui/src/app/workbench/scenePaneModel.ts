@@ -1,3 +1,4 @@
+import { getActiveSurfaceId } from '@/infrastructure/peer-device/deviceSurface';
 import { getSceneViewId, type SceneTab, type SceneTabId } from '../components/SceneBar/types';
 
 export type WorkbenchPane = 'primary' | 'secondary';
@@ -9,6 +10,13 @@ export const otherPane = (pane: WorkbenchPane): WorkbenchPane => pane === 'prima
 export const sceneSelection = (tabId: SceneTabId): PaneSelection => ({ kind: 'scene', tabId });
 export const selectedScene = (selection: PaneSelection): SceneTabId | null => selection.kind === 'scene' ? selection.tabId : null;
 
+/** Settings fills its pane when the only other selection is the session canvas. */
+export function standaloneSettingsPane(selections: PaneSelections, hasSession: boolean): WorkbenchPane | null {
+  if (!hasSession) return null;
+  return workbenchPanes.find(pane => selectedScene(selections[pane]) === 'settings'
+    && selections[otherPane(pane)].kind === 'canvas') ?? null;
+}
+
 export interface ScenePaneState {
   openTabs: SceneTab[];
   paneSelections: PaneSelections;
@@ -16,8 +24,14 @@ export interface ScenePaneState {
   canvasPane: WorkbenchPane;
 }
 
+/**
+ * The tab a pane falls back to. Another device's session tab is never one:
+ * showing it means rendering that device, which only its own activation does.
+ */
 export function paneFallback(tabs: SceneTab[], pane: WorkbenchPane, excludedView?: SceneTabId): SceneTabId | null {
-  return tabs.filter(tab => tabPane(tab) === pane && getSceneViewId(tab.id) !== excludedView)
+  const surfaceId = getActiveSurfaceId();
+  return tabs.filter(tab => tabPane(tab) === pane && getSceneViewId(tab.id) !== excludedView
+    && (!tab.session || tab.session.surfaceId === surfaceId))
     .sort((a, b) => b.lastUsed - a.lastUsed)[0]?.id ?? null;
 }
 

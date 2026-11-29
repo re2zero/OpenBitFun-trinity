@@ -2,6 +2,20 @@ import { describe, expect, it } from 'vitest';
 import { getModelEditorRequestSettings, prepareModelEditorRequestSettingsForSave, updateModelEditorRequestSettings } from './modelEditorRequestSettings';
 
 describe('model editor request drafts', () => {
+  it('keeps image limits per model and clears the optional value without changing legacy defaults', () => {
+    const drafts = [
+      { key: 'limited', requestSettings: getModelEditorRequestSettings({ max_images_per_request: 3 }) },
+      { key: 'legacy', requestSettings: getModelEditorRequestSettings() },
+    ];
+    expect(prepareModelEditorRequestSettingsForSave(drafts[0].requestSettings).max_images_per_request).toBe(3);
+    const edited = updateModelEditorRequestSettings(drafts, { max_images_per_request: 2 }, 'legacy');
+    expect(edited[0].requestSettings.max_images_per_request).toBe(3);
+    expect(edited[1].requestSettings.max_images_per_request).toBe(2);
+    const cleared = updateModelEditorRequestSettings(edited, { max_images_per_request: undefined }, 'limited');
+    expect(JSON.parse(JSON.stringify(prepareModelEditorRequestSettingsForSave(cleared[0].requestSettings))))
+      .not.toHaveProperty('max_images_per_request');
+    expect(drafts[1].requestSettings.max_images_per_request).toBeUndefined();
+  });
   it.each(['', ' \n\t '])('clears a previously saved custom body when the editor contains %j', body => {
     const persisted = { custom_request_body: '{"temperature":0.2}', custom_request_body_mode: 'trim' as const };
     const drafts = [{ key: 'model', requestSettings: getModelEditorRequestSettings(persisted) }];
@@ -54,5 +68,32 @@ describe('model editor request drafts', () => {
     const updated = updateModelEditorRequestSettings(drafts, { inline_think_in_text: false, custom_headers: undefined });
     expect(updated.map(draft => draft.requestSettings.inline_think_in_text)).toEqual([false, false]);
     expect(updated.map(draft => draft.requestSettings.custom_request_body)).toEqual(['{"temperature":0.2}', '{"temperature":0.8}']);
+  });
+});
+
+
+describe('Responses provider defaults and model overrides', () => {
+  it('keeps explicit model overrides while updating provider defaults and supports reset', () => {
+    const defaults = { transport: 'websocket', context: 'incremental' } as const;
+    const override = { transport: 'http', context: 'full' } as const;
+    const drafts = [
+      { key: 'inherited', requestSettings: getModelEditorRequestSettings() },
+      { key: 'overridden', requestSettings: getModelEditorRequestSettings({ responses: override }) },
+    ];
+    const changed = updateModelEditorRequestSettings(drafts, { responses_defaults: defaults });
+    expect(changed[0].requestSettings.responses).toBeUndefined();
+    expect(changed[1].requestSettings.responses).toEqual(override);
+    expect(changed.every(draft => draft.requestSettings.responses_defaults === defaults)).toBe(true);
+    const reset = updateModelEditorRequestSettings(changed, { responses: undefined }, 'overridden');
+    const saved = JSON.parse(JSON.stringify(prepareModelEditorRequestSettingsForSave(reset[1].requestSettings)));
+    expect(saved.responses).toBeUndefined();
+    expect(saved.responses_defaults).toEqual(defaults);
+    expect(changed[1].requestSettings.responses).toEqual(override);
+  });
+
+  it('round trips old request preferences without opting into a new transport', () => {
+    const saved = JSON.parse(JSON.stringify(prepareModelEditorRequestSettingsForSave(getModelEditorRequestSettings())));
+    expect(saved).not.toHaveProperty('responses');
+    expect(saved).not.toHaveProperty('responses_defaults');
   });
 });

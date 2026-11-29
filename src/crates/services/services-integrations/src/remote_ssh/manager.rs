@@ -2,7 +2,13 @@
 //!
 //! This module manages SSH connections using the pure-Russ SSH implementation
 
-use super::sftp_file::ManagedSftpSession;
+use super::proxy_command::{expand_tokens, ProxyCommandChild};
+use super::sftp_file::{ManagedSftpFile, ManagedSftpSession};
+#[cfg(feature = "ssh_config")]
+use super::ssh_config_loader::{
+    is_host_pattern, load_merged_config_async, resolve_host_settings, split_directive,
+    strip_trailing_comment, ResolvedHostSettings,
+};
 use crate::remote_ssh::password_vault::SSHPasswordVault;
 use crate::remote_ssh::types::{
     ConnectionTestReport, ConnectionTestStage, ContainerAccess, ContainerWorkspaceConfig,
@@ -19,11 +25,11 @@ use russh_keys::PublicKeyBase64;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::protocol::{File as SftpFile, StatusCode as SftpStatusCode};
-#[cfg(feature = "ssh_config")]
-use ssh_config::SSHConfig;
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::Once;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -33,6 +39,9 @@ use tokio::time::{Duration, Instant};
 const SSH_COMMAND_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const SSH_COMMAND_INTERRUPT_DRAIN_GRACE: Duration = Duration::from_millis(500);
 const SSH_COMMAND_OWNER_DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// How often a displaced ProxyCommand process checks whether its old transport
+/// has drained after a reconnect.
+const STALE_PROXY_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The caller owns cancellation, while the spawned transport task owns the
 /// channel until interruption and draining have finished. The caller may stop
@@ -368,7 +377,7 @@ mtime=$(stat -c %Y \"$item\" 2>/dev/null || stat -f %m \"$item\" 2>/dev/null || 
 mode=$(stat -c %a \"$item\" 2>/dev/null || stat -f %Lp \"$item\" 2>/dev/null || true); \
 printf '%s\\0%s\\0%s\\0%s\\0%s\\0%s\\0' \"$name\" \"$item\" \"$kind\" \"$size\" \"$mtime\" \"$mode\";";
 
-fn sftp_error_may_be_stale_transport(error: &SftpError) -> bool {
+pub(super) fn sftp_error_may_be_stale_transport(error: &SftpError) -> bool {
     match error {
         SftpError::Status(status) => matches!(
             status.status_code,
@@ -419,24 +428,64 @@ fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// OpenSSH keyword matching is case-insensitive, but `ssh_config` stores keys as written in the file
-/// (e.g. `HostName` vs `Hostname`). Resolve by ASCII case-insensitive compare.
+/// Single-argument value of a resolved directive (see
+/// [`resolve_host_settings`], which keys by lowercase keyword).
 #[cfg(feature = "ssh_config")]
-fn ssh_cfg_get<'a>(
-    settings: &std::collections::HashMap<&'a str, &'a str>,
-    canonical_key: &str,
-) -> Option<&'a str> {
+fn resolved_value<'a>(settings: &'a ResolvedHostSettings, key: &str) -> Option<&'a str> {
     settings
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(canonical_key))
-        .map(|(_, v)| *v)
+        .get(key)
+        .and_then(|value| parse_ssh_config_value(value))
 }
 
+/// Resolve the competing `ProxyJump` / `ProxyCommand` pair the way OpenSSH
+/// does: whichever is obtained first wins and the later one is dropped
+/// (`none` counts as obtained). Returns `(proxy_jump, proxy_command)`.
 #[cfg(feature = "ssh_config")]
-fn ssh_cfg_has(settings: &std::collections::HashMap<&str, &str>, canonical_key: &str) -> bool {
-    settings
-        .keys()
-        .any(|k| k.eq_ignore_ascii_case(canonical_key))
+fn resolved_proxy_pair(settings: &ResolvedHostSettings) -> (Option<String>, Option<String>) {
+    let jump = settings.first("proxyjump");
+    let command = settings.first("proxycommand");
+    let (jump, command) = match (jump, command) {
+        (Some(jump), Some(command)) if jump.order < command.order => (Some(jump), None),
+        (Some(_), Some(command)) => (None, Some(command)),
+        pair => pair,
+    };
+    let jump = jump
+        .and_then(|jump| parse_ssh_config_value(&jump.value))
+        .filter(|jump| !jump.eq_ignore_ascii_case("none"))
+        .map(ToOwned::to_owned);
+    let command = command
+        .and_then(|command| parse_ssh_config_command_value(&command.value))
+        .filter(|command| !command.eq_ignore_ascii_case("none"));
+    (jump, command)
+}
+
+/// Build an [`SSHConfigEntry`] from resolved settings for `host`.
+#[cfg(feature = "ssh_config")]
+fn ssh_config_entry_from_settings(host: &str, settings: &ResolvedHostSettings) -> SSHConfigEntry {
+    let (proxy_jump, proxy_command) = resolved_proxy_pair(settings);
+    // IdentityFile/CertificateFile accumulate in OpenSSH; the entry carries
+    // one, so prefer the block that names this host over `Host *` defaults.
+    let preferred_file = |key: &str| {
+        settings
+            .preferred(key)
+            .and_then(|value| parse_ssh_config_value(value))
+            .map(|file| shellexpand::tilde(file).to_string())
+    };
+    SSHConfigEntry {
+        host: host.to_string(),
+        hostname: resolved_value(settings, "hostname").map(ToOwned::to_owned),
+        port: resolved_value(settings, "port").and_then(|port| port.parse::<u16>().ok()),
+        user: resolved_value(settings, "user").map(ToOwned::to_owned),
+        identity_file: preferred_file("identityfile"),
+        agent: if proxy_command.is_some() {
+            None
+        } else {
+            Some(true)
+        },
+        certificate_file: preferred_file("certificatefile"),
+        proxy_jump,
+        proxy_command,
+    }
 }
 
 /// Extract the first value from an SSH config directive line, handling double-quoted strings.
@@ -455,25 +504,33 @@ fn parse_ssh_config_value(value: &str) -> Option<&str> {
     value.split_whitespace().next()
 }
 
+/// Extract a whole-line command value such as `ProxyCommand`'s.
+///
+/// Unlike [`parse_ssh_config_value`], the value spans every remaining token of
+/// the line and is kept verbatim, quotes included, as OpenSSH does: stripping
+/// an outer quote pair would corrupt `"a b" ssh "%h"`. POSIX `sh` treats an
+/// inline ` # comment` as a comment itself; `cmd.exe` does not, so it is
+/// removed on Windows.
 #[cfg(feature = "ssh_config")]
-fn strip_utf8_bom(content: String) -> String {
-    content
-        .strip_prefix('\u{feff}')
-        .unwrap_or(&content)
-        .to_string()
+fn parse_ssh_config_command_value(value: &str) -> Option<String> {
+    let value = if cfg!(windows) {
+        super::ssh_config_loader::strip_trailing_comment(value)
+    } else {
+        value
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some(value.to_string())
 }
 
 /// Manually parse `~/.ssh/config` content into Host blocks with their direct settings.
 ///
-/// This is a fallback for when `SSHConfig::parse_str` fails — which happens when the
-/// config contains directives (e.g. `Include`, `Match`) before the first `Host` block,
-/// because `ssh_config` 0.1's `EntryParser` returns `InvalidHostEntry` for any key-value
-/// pair without a preceding `Host` directive, and `parse_str` fails the entire operation
-/// on the first parser error.
-///
-/// Only direct settings within each `Host` block are captured; pattern-matched settings
-/// from wildcard blocks (e.g. `Host *`) are not applied. Use `SSHConfig::query()` as a
-/// supplementary source when `parse_str` succeeds.
+/// This enumerates the connectable aliases (`ssh_config` 0.1 cannot list
+/// hosts). Only direct settings within each `Host` block are captured;
+/// [`resolve_host_settings`] supplies the OpenSSH-resolved values that callers
+/// layer on top. A `Match` line closes the current Host block.
 #[cfg(feature = "ssh_config")]
 fn parse_ssh_config_manually(content: &str) -> Vec<SSHConfigEntry> {
     let mut hosts = Vec::new();
@@ -484,6 +541,7 @@ fn parse_ssh_config_manually(content: &str) -> Vec<SSHConfigEntry> {
     let mut block_identity_file: Option<String> = None;
     let mut block_certificate_file: Option<String> = None;
     let mut block_proxy_jump: Option<String> = None;
+    let mut block_proxy_command: Option<String> = None;
 
     for line in content.lines() {
         let line = line.trim();
@@ -491,12 +549,12 @@ fn parse_ssh_config_manually(content: &str) -> Vec<SSHConfigEntry> {
             continue;
         }
 
-        let (keyword, value) = match line.split_once(char::is_whitespace) {
-            Some((k, v)) => (k, v.trim()),
+        let (keyword, value) = match split_directive(line) {
+            Some((k, v)) => (k, v),
             None => continue,
         };
 
-        if keyword.eq_ignore_ascii_case("Host") {
+        if keyword.eq_ignore_ascii_case("Host") || keyword.eq_ignore_ascii_case("Match") {
             // Save previous host block
             if let Some(host) = current_host.take() {
                 hosts.push(SSHConfigEntry {
@@ -508,17 +566,29 @@ fn parse_ssh_config_manually(content: &str) -> Vec<SSHConfigEntry> {
                     agent: Some(true),
                     certificate_file: block_certificate_file.take(),
                     proxy_jump: block_proxy_jump.take(),
+                    proxy_command: block_proxy_command.take(),
                 });
             }
 
-            // Start new host block — take the first alias
-            current_host = value.split_whitespace().next().map(|s| s.to_string());
+            // Start new host block — take the first connectable alias. Pure
+            // pattern blocks (`Host *`, `Host !x *.corp`) and `Match` blocks
+            // name no host, so their settings are not attributed to anyone.
+            current_host = if keyword.eq_ignore_ascii_case("Host") {
+                strip_trailing_comment(value)
+                    .split(|c: char| c.is_whitespace() || c == ',')
+                    .map(|alias| alias.trim_matches('"'))
+                    .find(|alias| !alias.is_empty() && !is_host_pattern(alias))
+                    .map(|s| s.to_string())
+            } else {
+                None
+            };
             block_hostname = None;
             block_port = None;
             block_user = None;
             block_identity_file = None;
             block_certificate_file = None;
             block_proxy_jump = None;
+            block_proxy_command = None;
         } else if current_host.is_some() {
             // Track details within the current Host block
             if keyword.eq_ignore_ascii_case("HostName") {
@@ -535,6 +605,12 @@ fn parse_ssh_config_manually(content: &str) -> Vec<SSHConfigEntry> {
                     parse_ssh_config_value(value).map(|s| shellexpand::tilde(s).to_string());
             } else if keyword.eq_ignore_ascii_case("ProxyJump") {
                 block_proxy_jump = parse_ssh_config_value(value).map(ToOwned::to_owned);
+            } else if keyword.eq_ignore_ascii_case("ProxyCommand") {
+                // Keep the raw command text: `%h`/`%p`/`%r` tokens are expanded
+                // at connect time, and shell quoting must survive intact —
+                // unlike single-token directives, the whole remainder of the
+                // line is the value.
+                block_proxy_command = parse_ssh_config_command_value(value);
             }
         }
     }
@@ -550,6 +626,7 @@ fn parse_ssh_config_manually(content: &str) -> Vec<SSHConfigEntry> {
             agent: Some(true),
             certificate_file: block_certificate_file,
             proxy_jump: block_proxy_jump,
+            proxy_command: block_proxy_command,
         });
     }
 
@@ -582,16 +659,117 @@ struct ActiveConnection {
     bounded_sftp_session: Arc<BoundedSftpCache>,
     #[allow(dead_code)]
     server_key: Option<PublicKey>,
+    /// ProxyCommand process carrying the SSH transport; dropping it kills the
+    /// proxy. Absent for every non-proxy transport.
+    proxy_child: Option<ProxyCommandChild>,
     /// Liveness flag; flipped to false from `SSHHandler::disconnected`.
     /// Allows `is_connected` and SFTP/exec entry points to detect a dead session
     /// without waiting for the next failed I/O.
     alive: Arc<AtomicBool>,
+    /// When the SSH transport last answered a request. The `alive` flag only
+    /// flips once russh notices the disconnect, which after a sleep or network
+    /// change can take minutes of keepalive timeouts; `is_connected` uses this
+    /// to decide when a cheap active probe is due instead.
+    liveness: Arc<ConnectionLiveness>,
+}
+
+/// Re-probe the SSH transport when it has not been confirmed for this long.
+/// Shorter than the 30-second UI heartbeat, so every heartbeat is an active
+/// check rather than a read of a flag that may be minutes stale.
+const LIVENESS_PROBE_AFTER_MS: u64 = 20_000;
+/// A probe is one channel open and close. A server that cannot confirm a
+/// channel in this window is not usable by any interactive feature either.
+const LIVENESS_PROBE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(5)
+};
+/// Second, patient probe after a timeout. Long enough for a channel request
+/// queued behind a full window of transfer data on a slow link; a half-open
+/// link is still declared dead within about 25 seconds instead of minutes.
+const LIVENESS_PROBE_RETRY_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(20)
+};
+
+fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Confirmation state for one connection's SSH transport.
+///
+/// Wall-clock time on purpose: the monotonic clock on macOS does not advance
+/// while the machine sleeps, and the gap across a sleep is exactly what must
+/// force a fresh probe.
+struct ConnectionLiveness {
+    confirmed_at_ms: AtomicU64,
+    /// Set after an operation timed out on this connection.
+    suspect: AtomicBool,
+    /// Concurrent `is_connected` callers share one probe.
+    probe_lock: tokio::sync::Mutex<()>,
+}
+
+impl ConnectionLiveness {
+    fn confirmed_now() -> Self {
+        Self {
+            confirmed_at_ms: AtomicU64::new(wall_clock_ms()),
+            suspect: AtomicBool::new(false),
+            probe_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn confirm(&self, now_ms: u64) {
+        self.confirmed_at_ms.store(now_ms, Ordering::SeqCst);
+        self.suspect.store(false, Ordering::SeqCst);
+    }
+
+    fn mark_suspect(&self) {
+        self.suspect.store(true, Ordering::SeqCst);
+    }
+
+    fn probe_due(&self, now_ms: u64) -> bool {
+        let confirmed = self.confirmed_at_ms.load(Ordering::SeqCst);
+        self.suspect.load(Ordering::SeqCst)
+            // A clock moved backwards cannot vouch for the last confirmation.
+            || now_ms < confirmed
+            || now_ms - confirmed >= LIVENESS_PROBE_AFTER_MS
+    }
+}
+
+/// Outcome of one active transport probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportProbe {
+    /// The server answered (a refused channel still proves the link works).
+    Answered,
+    /// The transport is closed or failed.
+    Unresponsive,
+    /// No answer within the probe window: dead, or only busy.
+    TimedOut,
+}
+
+fn classify_probe_result<T>(
+    result: Result<Result<T, russh::Error>, tokio::time::error::Elapsed>,
+) -> TransportProbe {
+    match result {
+        Ok(Ok(_)) => TransportProbe::Answered,
+        // MaxSessions and similar refusals are answers from a live server.
+        Ok(Err(russh::Error::ChannelOpenFailure(_))) => TransportProbe::Answered,
+        Ok(Err(_)) => TransportProbe::Unresponsive,
+        Err(_) => TransportProbe::TimedOut,
+    }
 }
 
 struct SftpCache {
     session: tokio::sync::RwLock<Option<Arc<ManagedSftpSession>>>,
     init_lock: tokio::sync::Mutex<()>,
 }
+
+/// One replayable request issued against a cached SFTP subsystem.
+type SftpRequest<T> = Pin<Box<dyn Future<Output = Result<T, SftpError>> + Send>>;
 
 impl SftpCache {
     fn new() -> Self {
@@ -662,6 +840,9 @@ struct EstablishedSession {
     server_info: Option<ServerInfo>,
     effective_config: SSHConnectionConfig,
     unpublished: UnpublishedSshSession,
+    /// ProxyCommand process carrying the SSH transport, kept alive exactly as
+    /// long as the session. `None` for every non-proxy transport.
+    proxy_child: Option<ProxyCommandChild>,
 }
 
 /// Owns authenticated transports until the complete chain is published. A
@@ -672,6 +853,9 @@ struct UnpublishedSshSession {
     // Creation order is first jump through final target. One guard owns the
     // whole chain so cancellation cannot race independent hop cleanups.
     handles: Vec<Arc<Handle<SSHHandler>>>,
+    // ProxyCommand children spawned for transports that have not been
+    // published yet; the guard's Drop tears them down with the handles.
+    proxy_children: Vec<ProxyCommandChild>,
 }
 
 impl UnpublishedSshSession {
@@ -681,6 +865,11 @@ impl UnpublishedSshSession {
 
     fn disarm(&mut self) {
         self.handles.clear();
+        self.proxy_children.clear();
+    }
+
+    fn take_proxy_child(&mut self) -> Option<ProxyCommandChild> {
+        self.proxy_children.pop()
     }
 }
 
@@ -690,11 +879,18 @@ impl Drop for UnpublishedSshSession {
             return;
         }
         let handles = std::mem::take(&mut self.handles);
+        // The proxy processes carry the transports being told goodbye, so
+        // they move into the task and are torn down only after it; dropping
+        // them here would cut the pipe before the disconnect message is sent.
+        let proxy_children = std::mem::take(&mut self.proxy_children);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn(async move {
                     let chain = handles.iter().rev().map(Arc::as_ref).collect();
                     SSHConnectionManager::shutdown_handle_chain(chain).await;
+                    for child in proxy_children {
+                        child.shutdown().await;
+                    }
                 });
             }
             Err(error) => log::warn!(
@@ -1363,6 +1559,13 @@ async fn authenticate_handle(
             SSHAuthMethod::KeyboardInteractive { responses } => {
                 authenticate_keyboard_interactive(handle, config, stage, responses).await?
             }
+            // Endpoints whose transport is already authenticated (Coder workspace
+            // agents) advertise only `none` and disconnect clients that send
+            // credentials, so this must be an explicit choice rather than a fallback.
+            SSHAuthMethod::None => handle
+                .authenticate_none(&config.username)
+                .await
+                .map_err(|error| anyhow!("{} none authentication failed: {:?}", stage, error))?,
         })
     };
     let authenticated = tokio::time::timeout(
@@ -2144,6 +2347,7 @@ pub struct SSHConnectionManager {
     reconnect_locks: Arc<tokio::sync::RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     saved_connections: Arc<tokio::sync::RwLock<Vec<SavedConnection>>>,
     config_path: std::path::PathBuf,
+    extended_config_path: std::path::PathBuf,
     /// Known hosts storage
     known_hosts: Arc<tokio::sync::RwLock<HashMap<String, KnownHostEntry>>>,
     known_hosts_path: std::path::PathBuf,
@@ -2153,10 +2357,18 @@ pub struct SSHConnectionManager {
     password_vault: std::sync::Arc<SSHPasswordVault>,
 }
 
+/// Saved profiles that released builds cannot read; see `save_connections`.
+const EXTENDED_SAVED_CONNECTIONS_FILE: &str = "ssh_connections_extended.json";
+
+fn requires_extended_store(auth_type: &crate::remote_ssh::types::SavedAuthType) -> bool {
+    matches!(auth_type, crate::remote_ssh::types::SavedAuthType::None)
+}
+
 impl SSHConnectionManager {
     /// Create a new SSH connection manager
     pub fn new(data_dir: std::path::PathBuf) -> Self {
         let config_path = data_dir.join("ssh_connections.json");
+        let extended_config_path = data_dir.join(EXTENDED_SAVED_CONNECTIONS_FILE);
         let known_hosts_path = data_dir.join("known_hosts");
         let remote_workspace_path = data_dir.join("remote_workspace.json");
         let password_vault = std::sync::Arc::new(SSHPasswordVault::new(data_dir));
@@ -2165,6 +2377,7 @@ impl SSHConnectionManager {
             reconnect_locks: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             saved_connections: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             config_path,
+            extended_config_path,
             known_hosts: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             known_hosts_path,
             remote_workspaces: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -2410,82 +2623,43 @@ impl SSHConnectionManager {
             .map(|p| p.join(".ssh").join("config"))
             .unwrap_or_default();
 
-        if !ssh_config_path.exists() {
+        // Load the user config merged with its `Include` tree; ecosystem
+        // tooling (Coder, AtomGit, devenv) writes Host blocks into included
+        // files, and `ssh_config` 0.1 cannot expand them itself.
+        let Some(config_content) = load_merged_config_async(ssh_config_path.clone()).await else {
             log::debug!("SSH config not found at {:?}", ssh_config_path);
             return SSHConfigLookupResult {
                 found: false,
                 config: None,
             };
-        }
-
-        let config_content = match tokio::fs::read_to_string(&ssh_config_path).await {
-            Ok(c) => strip_utf8_bom(c),
-            Err(e) => {
-                log::warn!("Failed to read SSH config: {:?}", e);
-                return SSHConfigLookupResult {
-                    found: false,
-                    config: None,
-                };
-            }
         };
+        Self::lookup_ssh_config_in(&config_content, host)
+    }
 
-        // Try to parse with the ssh_config crate for pattern-matching query support.
-        // If parsing fails, fall back to manual parsing.
-        let parsed_config = SSHConfig::parse_str(&config_content).ok();
-        if parsed_config.is_none() {
-            log::debug!("SSHConfig::parse_str failed, using manual fallback");
-        }
-
-        // Try pattern-matched query first (handles Host wildcards like `Host *.example.com`)
-        if let Some(ref config) = parsed_config {
-            let host_settings = config.query(host);
-            if !host_settings.is_empty() {
-                log::debug!(
-                    "Found SSH config for host: {} with {} settings",
-                    host,
-                    host_settings.len()
-                );
-
-                let hostname = ssh_cfg_get(&host_settings, "HostName").map(|s| s.to_string());
-                let user = ssh_cfg_get(&host_settings, "User").map(|s| s.to_string());
-                let port = ssh_cfg_get(&host_settings, "Port").and_then(|s| s.parse::<u16>().ok());
-                let identity_file = ssh_cfg_get(&host_settings, "IdentityFile")
-                    .map(|f| shellexpand::tilde(f).to_string());
-                let certificate_file = ssh_cfg_get(&host_settings, "CertificateFile")
-                    .map(|f| shellexpand::tilde(f).to_string());
-                let has_proxy_command = ssh_cfg_has(&host_settings, "ProxyCommand");
-                let proxy_jump = ssh_cfg_get(&host_settings, "ProxyJump").map(ToOwned::to_owned);
-
-                return SSHConfigLookupResult {
-                    found: true,
-                    config: Some(SSHConfigEntry {
-                        host: host.to_string(),
-                        hostname,
-                        port,
-                        user,
-                        identity_file,
-                        agent: if has_proxy_command { None } else { Some(true) },
-                        certificate_file,
-                        proxy_jump,
-                    }),
-                };
-            }
-        }
-
-        // Fallback: manual lookup for exact host name match
-        let hosts = parse_ssh_config_manually(&config_content);
-        if let Some(entry) = hosts.into_iter().find(|e| e.host == host) {
-            log::debug!("Found SSH config for host: {} (manual fallback)", host);
-            return SSHConfigLookupResult {
+    /// Resolve `host` against already-merged config text with OpenSSH
+    /// semantics (pattern matching, first value wins, whole-line values).
+    #[cfg(feature = "ssh_config")]
+    fn lookup_ssh_config_in(config_content: &str, host: &str) -> SSHConfigLookupResult {
+        let settings = resolve_host_settings(config_content, host);
+        let entry = ssh_config_entry_from_settings(host, &settings);
+        // Any matched setting counts, even only `Host *` defaults such as
+        // `AddKeysToAgent`: callers use `found` to pick agent authentication.
+        if !settings.is_empty() {
+            log::debug!(
+                "Found SSH config for host: {} with {} settings",
+                host,
+                settings.len()
+            );
+            SSHConfigLookupResult {
                 found: true,
                 config: Some(entry),
-            };
-        }
-
-        log::debug!("No SSH config found for host: {}", host);
-        SSHConfigLookupResult {
-            found: false,
-            config: None,
+            }
+        } else {
+            log::debug!("No SSH config found for host: {}", host);
+            SSHConfigLookupResult {
+                found: false,
+                config: None,
+            }
         }
     }
 
@@ -2504,63 +2678,43 @@ impl SSHConnectionManager {
             .map(|p| p.join(".ssh").join("config"))
             .unwrap_or_default();
 
-        if !ssh_config_path.exists() {
+        // Merged view including the `Include` tree; see `get_ssh_config`.
+        let Some(config_content) = load_merged_config_async(ssh_config_path.clone()).await else {
             log::debug!("SSH config not found at {:?}", ssh_config_path);
             return Vec::new();
-        }
-
-        let config_content = match tokio::fs::read_to_string(&ssh_config_path).await {
-            Ok(c) => strip_utf8_bom(c),
-            Err(e) => {
-                log::warn!("Failed to read SSH config: {:?}", e);
-                return Vec::new();
-            }
         };
-
-        // Try to parse with the ssh_config crate for pattern-matching query support.
-        // If parsing fails (e.g. `Include`/`Match` directives before the first `Host`
-        // block cause ssh_config 0.1 to return InvalidHostEntry), fall back to manual
-        // line-by-line parsing.
-        let parsed_config = SSHConfig::parse_str(&config_content).ok();
-        if parsed_config.is_none() {
-            log::debug!("SSHConfig::parse_str failed, using manual fallback");
-        }
-
-        // Always do manual parsing to get the host list (SSHConfig doesn't expose all hosts).
-        let mut hosts = parse_ssh_config_manually(&config_content);
-
-        // When the ssh_config crate parsed successfully, override with pattern-matched
-        // details (e.g. settings from `Host *` blocks that apply to all hosts).
-        if let Some(ref config) = parsed_config {
-            for entry in &mut hosts {
-                let settings = config.query(&entry.host);
-                if !settings.is_empty() {
-                    if let Some(h) = ssh_cfg_get(&settings, "HostName") {
-                        entry.hostname = Some(h.to_string());
-                    }
-                    if let Some(p) =
-                        ssh_cfg_get(&settings, "Port").and_then(|s| s.parse::<u16>().ok())
-                    {
-                        entry.port = Some(p);
-                    }
-                    if let Some(u) = ssh_cfg_get(&settings, "User") {
-                        entry.user = Some(u.to_string());
-                    }
-                    if let Some(f) = ssh_cfg_get(&settings, "IdentityFile") {
-                        entry.identity_file = Some(shellexpand::tilde(f).to_string());
-                    }
-                    if let Some(f) = ssh_cfg_get(&settings, "CertificateFile") {
-                        entry.certificate_file = Some(shellexpand::tilde(f).to_string());
-                    }
-                    if let Some(proxy_jump) = ssh_cfg_get(&settings, "ProxyJump") {
-                        entry.proxy_jump = Some(proxy_jump.to_string());
-                    }
-                }
-            }
-        }
-
+        let hosts = Self::list_ssh_config_hosts_in(&config_content);
         log::debug!("Found {} hosts in SSH config", hosts.len());
         hosts
+    }
+
+    /// Enumerate connectable aliases from merged config text, each resolved
+    /// with OpenSSH semantics. Aliases repeated across blocks (or re-emitted
+    /// after an `Include`) are listed once.
+    #[cfg(feature = "ssh_config")]
+    fn list_ssh_config_hosts_in(config_content: &str) -> Vec<SSHConfigEntry> {
+        let mut seen = std::collections::HashSet::new();
+        parse_ssh_config_manually(config_content)
+            .into_iter()
+            .filter(|entry| seen.insert(entry.host.clone()))
+            .map(|entry| {
+                let settings = resolve_host_settings(config_content, &entry.host);
+                let resolved = ssh_config_entry_from_settings(&entry.host, &settings);
+                SSHConfigEntry {
+                    hostname: resolved.hostname.or(entry.hostname),
+                    port: resolved.port.or(entry.port),
+                    user: resolved.user.or(entry.user),
+                    identity_file: resolved.identity_file.or(entry.identity_file),
+                    certificate_file: resolved.certificate_file.or(entry.certificate_file),
+                    proxy_jump: resolved.proxy_jump,
+                    // The resolver is authoritative for ProxyCommand: it honors
+                    // `ProxyCommand none` and first-value-wins across blocks.
+                    agent: resolved.agent,
+                    proxy_command: resolved.proxy_command,
+                    host: entry.host,
+                }
+            })
+            .collect()
     }
 
     #[cfg(not(feature = "ssh_config"))]
@@ -2785,17 +2939,43 @@ impl SSHConnectionManager {
             self.config_path.exists()
         );
 
-        if !self.config_path.exists() {
-            return Ok(());
+        // Read the extended store first: a damaged primary file must not leave
+        // an empty list behind that the next save writes over these profiles.
+        let extended = self.read_extended_saved_connections().await;
+        let saved = match self.read_primary_saved_connections().await {
+            Ok(saved) => saved,
+            Err(error) => {
+                *self.saved_connections.write().await = extended;
+                return Err(error);
+            }
+        };
+
+        // An older build may have recreated an id while it could not see the
+        // extended store; that later explicit save wins.
+        let mut merged = saved;
+        for connection in extended {
+            // Same rule as `save_connection`: an equal id, or a legacy
+            // `:port` alias of the same endpoint.
+            if merged.iter().any(|existing| {
+                existing.id == connection.id
+                    || (existing.host == connection.host
+                        && existing.username == connection.username
+                        && existing.port == connection.port
+                        && existing.container == connection.container
+                        && existing.wsl == connection.wsl
+                        && Self::connection_ids_are_aliases(&existing.id, &connection.id))
+            }) {
+                log::warn!(
+                    "Ignoring extended SSH profile shadowed by the primary store: id={}",
+                    connection.id
+                );
+            } else {
+                merged.push(connection);
+            }
         }
 
-        let content = tokio::fs::read_to_string(&self.config_path).await?;
-        log::info!("load_saved_connections: content={}", content);
-        let saved: Vec<SavedConnection> =
-            serde_json::from_str(&content).context("Failed to parse saved SSH connections")?;
-
         let mut guard = self.saved_connections.write().await;
-        *guard = saved;
+        *guard = merged;
         drop(guard);
 
         let unavailable = self.saved_connections_without_credentials().await;
@@ -2811,11 +2991,57 @@ impl SSHConnectionManager {
         Ok(())
     }
 
+    async fn read_primary_saved_connections(&self) -> anyhow::Result<Vec<SavedConnection>> {
+        if !self.config_path.exists() {
+            return Ok(Vec::new());
+        }
+        let content = tokio::fs::read_to_string(&self.config_path).await?;
+        log::info!("load_saved_connections: content={}", content);
+        serde_json::from_str(&content).context("Failed to parse saved SSH connections")
+    }
+
+    /// Read the extended store, setting an unreadable file aside so it stays
+    /// recoverable and a later save cannot overwrite it.
+    async fn read_extended_saved_connections(&self) -> Vec<SavedConnection> {
+        let path = &self.extended_config_path;
+        if !path.exists() {
+            return Vec::new();
+        }
+        let parsed = tokio::fs::read_to_string(path)
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|content| serde_json::from_str(&content).map_err(anyhow::Error::from));
+        let error = match parsed {
+            Ok(saved) => return saved,
+            Err(error) => error,
+        };
+        let backup = path.with_extension("json.unreadable");
+        log::warn!(
+            "Failed to read extended SSH connections; keeping the file at {:?}: error={}",
+            backup,
+            error
+        );
+        if let Err(error) = tokio::fs::rename(path, &backup).await {
+            log::warn!(
+                "Failed to set aside extended SSH connections: error={}",
+                error
+            );
+        }
+        Vec::new()
+    }
+
     /// Save connections to disk
+    ///
+    /// Released builds parse the primary file as one list and rewrite it from
+    /// memory, so a profile they cannot deserialize would cost them every
+    /// profile. Such profiles go to the extended store, which they never touch.
     async fn save_connections(&self) -> anyhow::Result<()> {
         log::info!("save_connections: saving to {:?}", self.config_path);
         let guard = self.saved_connections.read().await;
-        let content = serde_json::to_string_pretty(&*guard)?;
+        let (extended, primary): (Vec<&SavedConnection>, Vec<&SavedConnection>) = guard
+            .iter()
+            .partition(|connection| requires_extended_store(&connection.auth_type));
+        let content = serde_json::to_string_pretty(&primary)?;
         log::info!("save_connections: content={}", content);
 
         // Ensure parent directory exists
@@ -2823,6 +3049,10 @@ impl SSHConnectionManager {
             tokio::fs::create_dir_all(parent).await?;
         }
 
+        if !extended.is_empty() || self.extended_config_path.exists() {
+            let extended_content = serde_json::to_string_pretty(&extended)?;
+            tokio::fs::write(&self.extended_config_path, extended_content).await?;
+        }
         tokio::fs::write(&self.config_path, content).await?;
         log::info!(
             "save_connections: saved {} connections to {:?}",
@@ -2910,22 +3140,34 @@ impl SSHConnectionManager {
             (SSHAuthMethod::PrivateKey { .. }, false) => {
                 self.password_vault.remove(&config.id).await?;
             }
-            (SSHAuthMethod::Agent { .. } | SSHAuthMethod::KeyboardInteractive { .. }, false) => {
+            (
+                SSHAuthMethod::Agent { .. }
+                | SSHAuthMethod::KeyboardInteractive { .. }
+                | SSHAuthMethod::None,
+                false,
+            ) => {
                 self.password_vault.remove(&config.id).await?;
             }
         }
 
         let mut guard = self.saved_connections.write().await;
 
-        // Remove existing entry with same id OR same host+username (dedup).
-        // Using host+username (without port) so that changing the port replaces
-        // the old entry instead of creating a duplicate.
+        // Remove the existing entry with the same id (an edit keeps its id, so
+        // changing the port of a saved profile still replaces it in place) OR a
+        // legacy alias of it (`ssh-user@host:port`, which workspace records
+        // already treat as the same connection) for the exact same endpoint.
+        // The port is part of the endpoint: servers behind one address that
+        // differ only by port are distinct profiles and never overwrite each
+        // other. A different, non-alias id for the same endpoint is kept, since
+        // workspace and session records may still reference it.
         guard.retain(|c| {
             c.id != config.id
                 && !(c.host == config.host
+                    && c.port == config.port
                     && c.username == config.username
                     && c.container == config.container
-                    && c.wsl == config.wsl)
+                    && c.wsl == config.wsl
+                    && Self::connection_ids_are_aliases(&c.id, &config.id))
         });
 
         // Add new entry
@@ -2955,10 +3197,12 @@ impl SSHConnectionManager {
                 SSHAuthMethod::KeyboardInteractive { .. } => {
                     crate::remote_ssh::types::SavedAuthType::KeyboardInteractive
                 }
+                SSHAuthMethod::None => crate::remote_ssh::types::SavedAuthType::None,
             },
             default_workspace: config.default_workspace.clone(),
             last_connected: Some(chrono::Utc::now().timestamp() as u64),
             proxy_jump: config.proxy_jump.clone(),
+            proxy_command: config.proxy_command.clone(),
             container: config.container.clone(),
             wsl: config.wsl.clone(),
             options: config.options.clone(),
@@ -2967,6 +3211,15 @@ impl SSHConnectionManager {
         drop(guard);
 
         self.save_connections().await
+    }
+
+    /// Whether two saved-profile ids name the same connection through the
+    /// legacy `ssh-user@host:port` spelling.
+    fn connection_ids_are_aliases(left: &str, right: &str) -> bool {
+        use openbitfun_services_core::workspace_identity::canonical_ssh_connection_id;
+        left == right
+            || canonical_ssh_connection_id(left) == right
+            || canonical_ssh_connection_id(right) == left
     }
 
     /// Decrypt stored password for password-based saved connections (auto-reconnect).
@@ -3089,7 +3342,9 @@ impl SSHConnectionManager {
                     sftp_session: Arc::new(SftpCache::new()),
                     bounded_sftp_session: Arc::new(BoundedSftpCache::new()),
                     server_key: None,
+                    proxy_child: established.proxy_child,
                     alive: established.alive,
+                    liveness: Arc::new(ConnectionLiveness::confirmed_now()),
                 },
             )
         };
@@ -3120,8 +3375,14 @@ impl SSHConnectionManager {
                     .proxy_jump
                     .as_deref()
                     .is_some_and(|jump| !jump.trim().is_empty())
+                || config
+                    .proxy_command
+                    .as_deref()
+                    .is_some_and(|command| !command.trim().is_empty())
             {
-                anyhow::bail!("WSL cannot be combined with Docker or SSH jump hosts");
+                anyhow::bail!(
+                    "WSL cannot be combined with Docker, SSH jump hosts, or ProxyCommand"
+                );
             }
             let server_info = super::wsl::probe(wsl, Duration::from_secs(timeout_secs)).await?;
             return Ok(EstablishedSession {
@@ -3131,6 +3392,7 @@ impl SSHConnectionManager {
                 server_info: Some(server_info),
                 effective_config: config.clone(),
                 unpublished: UnpublishedSshSession::default(),
+                proxy_child: None,
             });
         }
         if config.uses_local_docker() {
@@ -3158,7 +3420,34 @@ impl SSHConnectionManager {
                 server_info: Some(server_info),
                 effective_config: resolved_container_config(config, ContainerAccess::DockerExec),
                 unpublished: UnpublishedSshSession::default(),
+                proxy_child: None,
             });
+        }
+
+        if let Some(proxy_command) = config
+            .proxy_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+        {
+            // Deliberately exclusive combinations for this release: a proxy
+            // command already owns the transport to the target, so layering a
+            // jump chain or a container target on top has no tested semantics.
+            if config
+                .proxy_jump
+                .as_deref()
+                .is_some_and(|jump| !jump.trim().is_empty())
+            {
+                anyhow::bail!(
+                    "ProxyCommand and ProxyJump cannot be combined; remove one of them from the connection"
+                );
+            }
+            if config.container.is_some() {
+                anyhow::bail!("ProxyCommand cannot be combined with a Docker container target");
+            }
+            return self
+                .establish_proxy_command_session(config, proxy_command, timeout_secs)
+                .await;
         }
 
         let mut unpublished = UnpublishedSshSession::default();
@@ -3167,9 +3456,18 @@ impl SSHConnectionManager {
             .await
             .map_err(|error| tag_failed_stage("configuration", error))?;
         if jumps.is_empty() {
+            let ignored_proxy_command = self.ssh_config_proxy_command_ignored(config).await;
             let (handle, alive, mut server_info) = self
                 .establish_direct_session(config, timeout_secs, &mut unpublished)
                 .await
+                .map_err(|error| match &ignored_proxy_command {
+                    Some(alias) => anyhow!(
+                        "{error} (~/.ssh/config defines a ProxyCommand for '{alias}', but this \
+                         connection dials the host directly; this connection profile does not \
+                         carry the ProxyCommand)"
+                    ),
+                    None => error,
+                })
                 .map_err(|error| tag_failed_stage("target", error))?;
             if config
                 .container
@@ -3192,6 +3490,7 @@ impl SSHConnectionManager {
                         server_info: container_info,
                         effective_config,
                         unpublished,
+                        proxy_child: None,
                     });
                 }
             }
@@ -3217,6 +3516,7 @@ impl SSHConnectionManager {
                     config.clone()
                 },
                 unpublished,
+                proxy_child: None,
             });
         }
 
@@ -3323,6 +3623,7 @@ impl SSHConnectionManager {
                     server_info: container_info,
                     effective_config,
                     unpublished,
+                    proxy_child: None,
                 });
             }
         }
@@ -3348,6 +3649,7 @@ impl SSHConnectionManager {
                 config.clone()
             },
             unpublished,
+            proxy_child: None,
         })
     }
 
@@ -3423,6 +3725,7 @@ impl SSHConnectionManager {
                     server_info,
                     effective_config,
                     unpublished,
+                    proxy_child: None,
                 })
             }
             Err(error) => {
@@ -3580,6 +3883,19 @@ impl SSHConnectionManager {
                     fallback_key_path: Some("~/.ssh/id_rsa".to_string()),
                 }
             };
+            if entry
+                .as_ref()
+                .is_some_and(|entry| entry.proxy_command.is_some())
+            {
+                // Dialing the hop directly would silently bypass the transport
+                // the user configured for it; say so instead.
+                anyhow::bail!(
+                    "ProxyJump entry '{}' uses a ProxyCommand in ~/.ssh/config, which is not \
+                     supported for jump hosts yet; connect to that host directly with its \
+                     ProxyCommand or remove it from the jump chain",
+                    value
+                );
+            }
             result.push(SSHConnectionConfig {
                 id: format!("{}-jump-{}", config.id, index + 1),
                 name: value.to_string(),
@@ -3589,6 +3905,7 @@ impl SSHConnectionManager {
                 auth,
                 default_workspace: None,
                 proxy_jump: None,
+                proxy_command: None,
                 container: None,
                 wsl: None,
                 options: config.options.clone(),
@@ -3683,6 +4000,106 @@ impl SSHConnectionManager {
             unpublished,
         )
         .await
+    }
+
+    /// When a connection without `proxy_command` targets a `~/.ssh/config`
+    /// alias that resolves to a ProxyCommand, warn loudly: the profile dials
+    /// directly, which is not what `ssh <alias>` would do. Returns the alias
+    /// so a dial failure can say why. The command text is never logged.
+    async fn ssh_config_proxy_command_ignored(
+        &self,
+        config: &SSHConnectionConfig,
+    ) -> Option<String> {
+        if config
+            .proxy_command
+            .as_deref()
+            .is_some_and(|command| !command.trim().is_empty())
+        {
+            return None;
+        }
+        let lookup = self.get_ssh_config(&config.host).await;
+        lookup.config.as_ref()?.proxy_command.as_ref()?;
+        log::warn!(
+            "SSH connection {} targets host '{}', which has a ProxyCommand in ~/.ssh/config; \
+             the connection profile carries no ProxyCommand, so the host is dialed directly",
+            config.id,
+            config.host
+        );
+        Some(config.host.clone())
+    }
+
+    /// Build a fresh SSH session whose transport is the stdin/stdout of a
+    /// local ProxyCommand process (OpenSSH semantics).
+    ///
+    /// Reusing `establish_stream_session` keeps handshake timeout, known-hosts
+    /// verification, and authentication identical to the direct path. The child
+    /// process is owned by `UnpublishedSshSession` until the session is fully
+    /// established, so every failure path kills it; afterwards the guard moves
+    /// into the returned `EstablishedSession` (and from there into the
+    /// published connection record), so disconnects and app shutdown kill it.
+    async fn establish_proxy_command_session(
+        &self,
+        config: &SSHConnectionConfig,
+        proxy_command: &str,
+        timeout_secs: u64,
+    ) -> anyhow::Result<EstablishedSession> {
+        let stage = format!("proxy command {}", connection_label(config));
+        let mut unpublished = UnpublishedSshSession::default();
+
+        let expanded = expand_tokens(proxy_command, &config.host, config.port, &config.username)
+            .map_err(|error| tag_failed_stage("proxy command", error))?;
+        let mut child = ProxyCommandChild::spawn(&expanded, &stage)
+            .await
+            .map_err(|error| tag_failed_stage("proxy command", error))?;
+        let stream = child
+            .take_stream()
+            .map_err(|error| tag_failed_stage("proxy command", error))?;
+        unpublished.proxy_children.push(child);
+
+        let session = self
+            .establish_stream_session(config, stream, timeout_secs, &stage, &mut unpublished)
+            .await;
+        match session {
+            Ok((handle, alive, server_info)) => {
+                let proxy_child = unpublished
+                    .take_proxy_child()
+                    .expect("proxy child was pushed before the handshake");
+                Ok(EstablishedSession {
+                    handle: Some(handle),
+                    jump_handles: Vec::new(),
+                    alive,
+                    server_info,
+                    effective_config: config.clone(),
+                    unpublished,
+                    proxy_child: Some(proxy_child),
+                })
+            }
+            Err(error) => {
+                let detail = match unpublished.take_proxy_child() {
+                    Some(child) => {
+                        let (exit_code, stderr_tail) = child.finish().await;
+                        let mut parts = Vec::new();
+                        match exit_code {
+                            Some(code) => {
+                                parts.push(format!("proxy command exited with code {code}"))
+                            }
+                            None => parts
+                                .push("proxy command was terminated before completing".to_string()),
+                        }
+                        if !stderr_tail.is_empty() {
+                            parts.push(format!("stderr: {stderr_tail}"));
+                        }
+                        parts.join("; ")
+                    }
+                    None => String::new(),
+                };
+                if detail.is_empty() {
+                    Err(error)
+                } else {
+                    Err(anyhow!("{error} ({detail})"))
+                }
+            }
+        }
     }
 
     async fn probe_remote_container(
@@ -4238,6 +4655,30 @@ impl SSHConnectionManager {
     /// closing hop 1 first would cut the channel the later disconnects still
     /// have to travel over and turn an orderly shutdown back into N abandoned
     /// sessions.
+    /// Keep a displaced ProxyCommand process alive until the old transport it
+    /// carries has no users left (or the proxy exits by itself), then tear the
+    /// process tree down and reap it.
+    fn reap_proxy_after_transport_drains(
+        connection_id: String,
+        transport: std::sync::Weak<Handle<SSHHandler>>,
+        mut child: ProxyCommandChild,
+    ) {
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(STALE_PROXY_POLL_INTERVAL);
+            loop {
+                interval.tick().await;
+                if transport.strong_count() == 0 || child.has_exited() {
+                    break;
+                }
+            }
+            child.shutdown().await;
+            log::debug!(
+                "SSH session {} released the previous ProxyCommand process",
+                connection_id
+            );
+        });
+    }
+
     async fn shutdown_handle_chain(handles: Vec<&Handle<SSHHandler>>) {
         for handle in handles {
             Self::shutdown_handle(handle).await;
@@ -4310,25 +4751,39 @@ impl SSHConnectionManager {
     /// server (or network) tore down is considered NOT connected even though
     /// the entry has not yet been pruned, so the UI cannot mistakenly believe
     /// the session is healthy.
+    ///
+    /// For an SSH transport whose last confirmation is older than
+    /// `LIVENESS_PROBE_AFTER_MS` (or after an operation timed out), this runs
+    /// one channel open/close bounded by `LIVENESS_PROBE_TIMEOUT`; a silent
+    /// transport is then reported, and marked, disconnected.
     pub async fn is_connected(&self, connection_id: &str) -> bool {
-        let (alive, config) = {
+        let (alive_flag, config, handle, liveness) = {
             let guard = self.connections.read().await;
             let Some(connection) = guard.get(connection_id) else {
                 return false;
             };
             (
-                connection.alive.load(Ordering::SeqCst),
+                connection.alive.clone(),
                 connection.effective_config.clone(),
+                connection.handle.clone(),
+                connection.liveness.clone(),
             )
         };
-        if !alive {
+        if !alive_flag.load(Ordering::SeqCst) {
             return false;
         }
         if let Some(wsl) = &config.wsl {
             return super::wsl::is_running(wsl).await;
         }
         if !config.uses_local_docker() {
-            return true;
+            // After a sleep or a network change the flag can stay set for
+            // minutes. When the last confirmation is stale, ask the server.
+            return match handle {
+                Some(handle) => {
+                    Self::confirm_transport(connection_id, &handle, &liveness, &alive_flag).await
+                }
+                None => true,
+            };
         }
         let Some(container) = config.container.as_ref() else {
             return false;
@@ -4344,6 +4799,73 @@ impl SSHConnectionManager {
             Ok(Ok(output)) if output.status.success()
                 && String::from_utf8_lossy(&output.stdout).trim() == "true"
         )
+    }
+
+    /// Run a cheap active probe (one channel open and close) when the
+    /// transport's last confirmation is stale or an operation timed out. An
+    /// unresponsive transport is marked dead so the next operation reconnects
+    /// instead of waiting on it.
+    async fn confirm_transport(
+        connection_id: &str,
+        handle: &Handle<SSHHandler>,
+        liveness: &ConnectionLiveness,
+        alive: &AtomicBool,
+    ) -> bool {
+        if !liveness.probe_due(wall_clock_ms()) {
+            return true;
+        }
+        let _probe = liveness.probe_lock.lock().await;
+        if !alive.load(Ordering::SeqCst) {
+            return false;
+        }
+        // Another caller may have finished a probe while this one waited.
+        if !liveness.probe_due(wall_clock_ms()) {
+            return true;
+        }
+        let mut outcome = Self::probe_transport_once(handle, LIVENESS_PROBE_TIMEOUT).await;
+        if outcome == TransportProbe::TimedOut {
+            // A busy link (a large transfer or a chatty terminal on a slow
+            // network) queues the channel request behind a window of data.
+            // Give it one patient retry before tearing down a session that is
+            // only slow; a half-open link stays silent and fails this too.
+            liveness.mark_suspect();
+            outcome = Self::probe_transport_once(handle, LIVENESS_PROBE_RETRY_TIMEOUT).await;
+        }
+        match outcome {
+            TransportProbe::Answered => {
+                liveness.confirm(wall_clock_ms());
+                true
+            }
+            TransportProbe::Unresponsive | TransportProbe::TimedOut => {
+                log::warn!(
+                    "SSH transport did not answer a liveness probe; marking it disconnected: connection_id={}",
+                    connection_id
+                );
+                alive.store(false, Ordering::SeqCst);
+                false
+            }
+        }
+    }
+
+    async fn probe_transport_once(
+        handle: &Handle<SSHHandler>,
+        timeout: Duration,
+    ) -> TransportProbe {
+        match tokio::time::timeout(timeout, handle.channel_open_session()).await {
+            Ok(Ok(channel)) => {
+                let _ = channel.close().await;
+                TransportProbe::Answered
+            }
+            other => classify_probe_result(other),
+        }
+    }
+
+    /// Record that an operation on this connection timed out, so the next
+    /// `is_connected` call probes the transport instead of trusting the flag.
+    async fn mark_connection_suspect(&self, connection_id: &str) {
+        if let Some(connection) = self.connections.read().await.get(connection_id) {
+            connection.liveness.mark_suspect();
+        }
     }
 
     async fn load_connection_config_from_saved(
@@ -4398,6 +4920,7 @@ impl SSHConnectionManager {
                     responses: Vec::new(),
                 }
             }
+            crate::remote_ssh::types::SavedAuthType::None => SSHAuthMethod::None,
         };
 
         Ok(Some(SSHConnectionConfig {
@@ -4409,6 +4932,7 @@ impl SSHConnectionManager {
             auth,
             default_workspace: saved.default_workspace,
             proxy_jump: saved.proxy_jump,
+            proxy_command: saved.proxy_command,
             container: saved.container,
             wsl: saved.wsl,
             options: saved.options,
@@ -4556,23 +5080,26 @@ impl SSHConnectionManager {
         // session is usually dead, but "usually" covers neither config drift
         // (where the old session is perfectly healthy) nor a half-open link the
         // server still counts against its session limit.
-        let (stale_handle, stale_jump_handles) = {
+        let (stale_handle, stale_jump_handles, stale_proxy_child) = {
             let mut guard = self.connections.write().await;
             established.unpublished.disarm();
             if let Some(conn) = guard.get_mut(connection_id) {
                 let stale_handle = conn.handle.take();
                 let stale_jump_handles = std::mem::take(&mut conn.jump_handles);
+                let stale_proxy_child = conn.proxy_child.take();
                 conn.handle = established.handle;
                 conn.jump_handles = established.jump_handles;
                 conn.config = config;
                 conn.effective_config = established.effective_config;
                 conn.alive = established.alive;
+                conn.liveness = Arc::new(ConnectionLiveness::confirmed_now());
+                conn.proxy_child = established.proxy_child;
                 if let Some(si) = server_info.as_ref() {
                     conn.server_info = Some(si.clone());
                 }
                 conn.sftp_session = Arc::new(SftpCache::new());
                 conn.bounded_sftp_session = Arc::new(BoundedSftpCache::new());
-                (stale_handle, stale_jump_handles)
+                (stale_handle, stale_jump_handles, stale_proxy_child)
             } else {
                 let replaced = guard.insert(
                     connection_id.to_string(),
@@ -4585,12 +5112,17 @@ impl SSHConnectionManager {
                         sftp_session: Arc::new(SftpCache::new()),
                         bounded_sftp_session: Arc::new(BoundedSftpCache::new()),
                         server_key: None,
+                        proxy_child: established.proxy_child,
                         alive: established.alive,
+                        liveness: Arc::new(ConnectionLiveness::confirmed_now()),
                     },
                 );
                 match replaced {
-                    Some(previous) => (previous.handle, previous.jump_handles),
-                    None => (None, Vec::new()),
+                    Some(previous) => {
+                        let replaced_child = previous.proxy_child;
+                        (previous.handle, previous.jump_handles, replaced_child)
+                    }
+                    None => (None, Vec::new(), None),
                 }
             }
         };
@@ -4611,6 +5143,29 @@ impl SSHConnectionManager {
                 .map(Arc::as_ref),
         );
         Self::shutdown_handle_chain(stale_chain).await;
+
+        // The stale ProxyCommand process is the old transport's other half:
+        // close it only once that transport was actually unused, and keep it
+        // alive otherwise — the same lease the skipped goodbye grants the old
+        // handle while in-flight work drains.
+        if let Some(child) = stale_proxy_child {
+            match stale_handle {
+                Some(handle) if Arc::strong_count(&handle) > 1 => {
+                    log::info!(
+                        "SSH session {} reconnect keeps the previous ProxyCommand process alive \
+                         while its old transport still serves in-flight work",
+                        connection_id
+                    );
+                    Self::reap_proxy_after_transport_drains(
+                        connection_id.to_string(),
+                        Arc::downgrade(&handle),
+                        child,
+                    );
+                    drop(handle);
+                }
+                _ => child.shutdown().await,
+            }
+        }
 
         log::info!("SSH session {} reconnected successfully", connection_id);
         Ok(())
@@ -4644,14 +5199,20 @@ impl SSHConnectionManager {
         options: SSHCommandOptions,
     ) -> anyhow::Result<SSHCommandResult> {
         let manager = self.clone();
-        let connection_id = connection_id.to_string();
+        let owned_connection_id = connection_id.to_string();
         let command = command.to_string();
-        supervise_ssh_command(options, move |options| async move {
+        let result = supervise_ssh_command(options, move |options| async move {
             manager
-                .execute_workspace_command_owned(&connection_id, &command, options)
+                .execute_workspace_command_owned(&owned_connection_id, &command, options)
                 .await
         })
-        .await
+        .await;
+        if result.as_ref().is_ok_and(|result| result.timed_out) {
+            // A timeout may be a slow command or a dead link; let the next
+            // liveness check find out which.
+            self.mark_connection_suspect(connection_id).await;
+        }
+        result
     }
 
     async fn execute_workspace_command_owned(
@@ -5231,11 +5792,9 @@ impl SSHConnectionManager {
             let transport = self.open_workspace_stdio(connection_id, &command).await?;
             return Ok(Box::new(ContainerFileReader::from_transport(transport)));
         }
-        let sftp = self.get_sftp(connection_id).await?;
-        let file = sftp
-            .open(&path)
+        let file = self
+            .sftp_open_with_recovery(connection_id, &path)
             .await
-            .map_err(anyhow::Error::new)
             .with_context(|| format!("Failed to open remote file '{path}'"))?;
         if !file.metadata().await?.file_type().is_file() {
             anyhow::bail!("Workspace path is not a regular file: {path}");
@@ -5742,6 +6301,42 @@ impl SSHConnectionManager {
         .await
     }
 
+    /// Recursive deletion is a single operation on the effective SSH, Docker,
+    /// or WSL target. Never enumerate children across the transport boundary.
+    pub async fn remove_workspace_directory_all(
+        &self,
+        connection_id: &str,
+        path: &str,
+    ) -> anyhow::Result<()> {
+        // Expand only the home prefix. The general SFTP path resolver trims
+        // whitespace, which could select a different directory for deletion.
+        let path = if path == "~" || path.starts_with("~/") {
+            let home = self.resolve_sftp_path(connection_id, "~").await?;
+            format!("{}{}", home.trim_end_matches('/'), &path[1..])
+        } else {
+            path.to_owned()
+        };
+        let command = super::shell::remove_directory_command(&path)?;
+        let (_, stderr, status) = self
+            .execute_workspace_bytes(connection_id, &command)
+            .await
+            .map_err(|error| anyhow!("Failed to execute remote directory deletion: {error}"))?;
+        if status == -1 {
+            anyhow::bail!(
+                "Remote directory deletion returned no exit status; the host may have rejected command execution or disconnected"
+            );
+        }
+        if status != 0 {
+            anyhow::bail!(
+                "Failed to remove remote directory '{}': exit_status={} {}",
+                path,
+                status,
+                container_stderr_detail(&stderr)
+            );
+        }
+        Ok(())
+    }
+
     pub async fn container_remove(
         &self,
         connection_id: &str,
@@ -6022,6 +6617,58 @@ impl SSHConnectionManager {
         Ok(sftp)
     }
 
+    /// Replay one read-only request on a fresh subsystem channel.
+    ///
+    /// russh-sftp rejects every request on a closed subsystem channel with
+    /// `UnexpectedBehavior("session closed")` and never reopens it, while
+    /// `get_sftp` keeps handing out that same cached session. Returning that
+    /// error left the file browser stuck on `Failed to stat` until the app was
+    /// restarted. [`ManagedSftpSession`] now retires a session whose channel is
+    /// gone, so replaying the request once opens a new channel instead of
+    /// failing forever. Only idempotent queries may use this helper.
+    async fn sftp_query_with_recovery<T, F>(
+        &self,
+        connection_id: &str,
+        path: &str,
+        query: F,
+    ) -> anyhow::Result<T>
+    where
+        F: Fn(Arc<ManagedSftpSession>, String) -> SftpRequest<T>,
+    {
+        let mut replay = true;
+        loop {
+            let session = self.get_sftp(connection_id).await?;
+            match query(session, path.to_owned()).await {
+                Ok(value) => return Ok(value),
+                Err(error) if replay && sftp_error_may_be_stale_transport(&error) => {
+                    replay = false;
+                    log::warn!(
+                        "Cached SFTP subsystem for {} failed on '{}' (will retry once on a new channel): {}",
+                        connection_id,
+                        path,
+                        error
+                    );
+                }
+                Err(error) => return Err(anyhow::Error::new(error)),
+            }
+        }
+    }
+
+    /// Open a file read-only, replaying the OPEN once on a fresh subsystem.
+    ///
+    /// A read-only OPEN changes nothing on the server and no data has reached
+    /// the caller yet, so it is as safe to replay as a metadata query.
+    async fn sftp_open_with_recovery(
+        &self,
+        connection_id: &str,
+        path: &str,
+    ) -> anyhow::Result<ManagedSftpFile> {
+        self.sftp_query_with_recovery(connection_id, path, |sftp, open_path| {
+            Box::pin(async move { sftp.open(&open_path).await })
+        })
+        .await
+    }
+
     /// Reuse a dedicated SFTP channel for serialized directory enumeration.
     /// The high-level API leaks directory handles on errors/cancellation. The
     /// raw path closes on all exits and can also stop at an entry budget.
@@ -6105,9 +6752,8 @@ impl SSHConnectionManager {
     /// Read a file via SFTP
     pub async fn sftp_read(&self, connection_id: &str, path: &str) -> anyhow::Result<Vec<u8>> {
         let path = self.resolve_sftp_path(connection_id, path).await?;
-        let sftp = self.get_sftp(connection_id).await?;
-        let mut file = sftp
-            .open(&path)
+        let mut file = self
+            .sftp_open_with_recovery(connection_id, &path)
             .await
             .map_err(|e| anyhow!("Failed to open remote file '{}': {}", path, e))?;
 
@@ -6136,18 +6782,18 @@ impl SSHConnectionManager {
         on_progress: &mut impl FnMut(u64, u64) -> bool,
     ) -> anyhow::Result<Vec<u8>> {
         let resolved = self.resolve_sftp_path(connection_id, path).await?;
-        let sftp = self.get_sftp(connection_id).await?;
 
         // Determine file size from metadata for progress calculation.
-        let metadata = sftp
-            .as_ref()
-            .metadata(&resolved)
+        let metadata = self
+            .sftp_query_with_recovery(connection_id, &resolved, |sftp, query_path| {
+                Box::pin(async move { sftp.as_ref().metadata(&query_path).await })
+            })
             .await
             .map_err(|e| anyhow!("Failed to stat '{}': {}", resolved, e))?;
         let total = metadata.size.unwrap_or(0);
 
-        let mut file = sftp
-            .open(&resolved)
+        let mut file = self
+            .sftp_open_with_recovery(connection_id, &resolved)
             .await
             .map_err(|e| anyhow!("Failed to open remote file '{}': {}", resolved, e))?;
 
@@ -6533,16 +7179,37 @@ impl SSHConnectionManager {
     /// Create directory and all parents via SFTP
     pub async fn sftp_mkdir_all(&self, connection_id: &str, path: &str) -> anyhow::Result<()> {
         let path = self.resolve_sftp_path(connection_id, path).await?;
+        // Every step accepts directories that already exist, so a whole attempt
+        // can be replayed once after a dead cached subsystem was retired.
+        match self.sftp_mkdir_all_once(connection_id, &path).await {
+            Err(error)
+                if error
+                    .downcast_ref::<SftpError>()
+                    .is_some_and(sftp_error_may_be_stale_transport) =>
+            {
+                log::warn!(
+                    "Cached SFTP subsystem for {} failed creating '{}' (will retry once on a new channel): {:#}",
+                    connection_id,
+                    path,
+                    error
+                );
+                self.sftp_mkdir_all_once(connection_id, &path).await
+            }
+            result => result,
+        }
+    }
+
+    async fn sftp_mkdir_all_once(&self, connection_id: &str, path: &str) -> anyhow::Result<()> {
         let sftp = self.get_sftp(connection_id).await?;
 
         // Check if path exists
-        match sftp.as_ref().try_exists(&path).await {
+        match sftp.as_ref().try_exists(path).await {
             Ok(true) => return Ok(()), // Already exists
             Ok(false) => {}
             Err(_) => {}
         }
 
-        for dir in sftp_mkdir_all_prefixes(&path) {
+        for dir in sftp_mkdir_all_prefixes(path) {
             if let Ok(true) = sftp.as_ref().try_exists(&dir).await {
                 continue;
             }
@@ -6551,7 +7218,8 @@ impl SSHConnectionManager {
                 match sftp.as_ref().try_exists(&dir).await {
                     Ok(true) => continue,
                     Ok(false) | Err(_) => {
-                        return Err(anyhow!("Failed to create directory '{}': {}", dir, error));
+                        let message = format!("Failed to create directory '{}': {}", dir, error);
+                        return Err(anyhow::Error::new(error).context(message));
                     }
                 }
             }
@@ -6599,11 +7267,11 @@ impl SSHConnectionManager {
     /// Check if path exists via SFTP
     pub async fn sftp_exists(&self, connection_id: &str, path: &str) -> anyhow::Result<bool> {
         let path = self.resolve_sftp_path(connection_id, path).await?;
-        let sftp = self.get_sftp(connection_id).await?;
-        sftp.as_ref()
-            .try_exists(&path)
-            .await
-            .map_err(|e| anyhow!("Failed to check if '{}' exists: {}", path, e))
+        self.sftp_query_with_recovery(connection_id, &path, |sftp, query_path| {
+            Box::pin(async move { sftp.as_ref().try_exists(&query_path).await })
+        })
+        .await
+        .map_err(|e| anyhow!("Failed to check if '{}' exists: {}", path, e))
     }
 
     /// Get file metadata via SFTP
@@ -6613,10 +7281,13 @@ impl SSHConnectionManager {
         path: &str,
     ) -> anyhow::Result<russh_sftp::client::fs::Metadata> {
         let path = self.resolve_sftp_path(connection_id, path).await?;
-        let sftp = self.get_sftp(connection_id).await?;
-        sftp.as_ref().metadata(&path).await.map_err(|error| {
+        self.sftp_query_with_recovery(connection_id, &path, |sftp, query_path| {
+            Box::pin(async move { sftp.as_ref().metadata(&query_path).await })
+        })
+        .await
+        .map_err(|error| {
             let message = format!("Failed to stat '{}': {}", path, error);
-            anyhow::Error::new(error).context(message)
+            error.context(message)
         })
     }
 
@@ -6627,12 +7298,11 @@ impl SSHConnectionManager {
         path: &str,
     ) -> anyhow::Result<russh_sftp::client::fs::Metadata> {
         let path = self.resolve_sftp_path(connection_id, path).await?;
-        let sftp = self.get_sftp(connection_id).await?;
-        sftp.as_ref()
-            .symlink_metadata(&path)
-            .await
-            .map_err(anyhow::Error::new)
-            .with_context(|| format!("Failed to inspect '{}'", path))
+        self.sftp_query_with_recovery(connection_id, &path, |sftp, query_path| {
+            Box::pin(async move { sftp.as_ref().symlink_metadata(&query_path).await })
+        })
+        .await
+        .with_context(|| format!("Failed to inspect '{}'", path))
     }
 
     // ============================================================================
@@ -6844,2489 +7514,4 @@ fn sftp_mkdir_all_prefixes(path: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    mod workspace_sftp;
-
-    #[test]
-    fn sftp_requests_tolerate_a_slow_but_healthy_link() {
-        let crate_default = russh_sftp::client::Config::default().request_timeout_secs;
-        let configured = sftp_client_config().request_timeout_secs;
-        assert_eq!(configured, SFTP_REQUEST_TIMEOUT_SECS);
-        assert!(
-            configured > crate_default,
-            "the {crate_default}s dependency default is a throughput floor for one 256 KiB chunk"
-        );
-    }
-
-    struct UnpublishedSessionTestServer {
-        opens: usize,
-        delayed_open: Option<usize>,
-        requested: Option<tokio::sync::oneshot::Sender<()>>,
-        release: Option<tokio::sync::oneshot::Receiver<()>>,
-    }
-
-    #[async_trait]
-    impl russh::server::Handler for UnpublishedSessionTestServer {
-        type Error = russh::Error;
-
-        async fn auth_password(
-            &mut self,
-            _user: &str,
-            _password: &str,
-        ) -> Result<russh::server::Auth, Self::Error> {
-            Ok(russh::server::Auth::Accept)
-        }
-
-        async fn channel_open_session(
-            &mut self,
-            _channel: russh::Channel<russh::server::Msg>,
-            _session: &mut russh::server::Session,
-        ) -> Result<bool, Self::Error> {
-            self.opens += 1;
-            if self.delayed_open == Some(self.opens) {
-                let _ = self.requested.take().unwrap().send(());
-                let _ = self.release.take().unwrap().await;
-            }
-            Ok(true)
-        }
-
-        async fn channel_open_direct_tcpip(
-            &mut self,
-            channel: russh::Channel<russh::server::Msg>,
-            host: &str,
-            port: u32,
-            _originator_host: &str,
-            _originator_port: u32,
-            _session: &mut russh::server::Session,
-        ) -> Result<bool, Self::Error> {
-            let mut socket = tokio::net::TcpStream::connect((host, port as u16)).await?;
-            tokio::spawn(async move {
-                let mut stream = channel.into_stream();
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut socket).await;
-            });
-            Ok(true)
-        }
-
-        async fn exec_request(
-            &mut self,
-            channel: russh::ChannelId,
-            _command: &[u8],
-            session: &mut russh::server::Session,
-        ) -> Result<(), Self::Error> {
-            session.channel_success(channel);
-            session.data(
-                channel,
-                russh::CryptoVec::from_slice(b"Linux\nfixture\n/workspace\n"),
-            );
-            session.exit_status_request(channel, 0);
-            session.eof(channel);
-            session.close(channel);
-            Ok(())
-        }
-    }
-
-    struct UnpublishedSessionFixture {
-        config: SSHConnectionConfig,
-        requested: tokio::sync::oneshot::Receiver<()>,
-        release: tokio::sync::oneshot::Sender<()>,
-        closed: tokio::sync::oneshot::Receiver<()>,
-        server: tokio::task::JoinHandle<()>,
-        proxy: tokio::task::JoinHandle<()>,
-    }
-
-    async fn unpublished_session_fixture(
-        manager: &SSHConnectionManager,
-        delayed_open: Option<usize>,
-    ) -> UnpublishedSessionFixture {
-        use tokio::io::AsyncWriteExt;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let key = KeyPair::generate_ed25519().unwrap();
-        manager
-            .add_known_host(
-                "127.0.0.1".into(),
-                address.port(),
-                &key.clone_public_key().unwrap(),
-            )
-            .await
-            .unwrap();
-        let (requested_tx, requested) = tokio::sync::oneshot::channel();
-        let (release, release_rx) = tokio::sync::oneshot::channel();
-        let (closed_tx, closed) = tokio::sync::oneshot::channel();
-        let (server_stream, proxy_stream) = tokio::io::duplex(65_536);
-        let server = tokio::spawn(async move {
-            let handler = UnpublishedSessionTestServer {
-                opens: 0,
-                delayed_open,
-                requested: Some(requested_tx),
-                release: Some(release_rx),
-            };
-            let config = Arc::new(russh::server::Config {
-                keys: vec![key],
-                ..Default::default()
-            });
-            let session = russh::server::run_stream(config, server_stream, handler)
-                .await
-                .unwrap();
-            let _ = session.await;
-        });
-        // Observe transport EOF independently of the server's deliberately
-        // blocked channel-open handler. Merely releasing that handler would
-        // let an orphaned owner finish and hide the lifetime regression.
-        let proxy = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let (mut socket_read, mut socket_write) = socket.into_split();
-            let (mut server_read, mut server_write) = tokio::io::split(proxy_stream);
-            let inbound = async move {
-                let _ = tokio::io::copy(&mut socket_read, &mut server_write).await;
-                let _ = closed_tx.send(());
-                let _ = server_write.shutdown().await;
-            };
-            let outbound = async move {
-                let _ = tokio::io::copy(&mut server_read, &mut socket_write).await;
-                let _ = socket_write.shutdown().await;
-            };
-            tokio::join!(inbound, outbound);
-        });
-        UnpublishedSessionFixture {
-            config: SSHConnectionConfig {
-                id: format!("unpublished-{}", address.port()),
-                name: "Unpublished SSH fixture".into(),
-                host: "127.0.0.1".into(),
-                port: address.port(),
-                username: "workspace-test".into(),
-                auth: SSHAuthMethod::Password {
-                    password: "test-fixture".into(),
-                },
-                default_workspace: None,
-                proxy_jump: None,
-                container: None,
-                wsl: None,
-                options: Default::default(),
-            },
-            requested,
-            release,
-            closed,
-            server,
-            proxy,
-        }
-    }
-
-    async fn finish_unpublished_fixture(fixture: UnpublishedSessionFixture) {
-        let _ = fixture.release.send(());
-        tokio::time::timeout(Duration::from_secs(5), fixture.server)
-            .await
-            .unwrap()
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), fixture.proxy)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn workspace_unpublished_probe_error_closes_transport_before_late_confirmation() {
-        let temp = tempfile::tempdir().unwrap();
-        let manager = SSHConnectionManager::new(temp.path().into());
-        // Metadata succeeds; the container probe's channel-open never replies.
-        let mut fixture = unpublished_session_fixture(&manager, Some(2)).await;
-        let mut config = fixture.config.clone();
-        config.container = Some(ContainerWorkspaceConfig {
-            name: "fixture".into(),
-            access: ContainerAccess::DockerExec,
-            local: false,
-            docker_path: "docker".into(),
-            shell: "/bin/sh".into(),
-            user: None,
-            interactive: true,
-        });
-        let caller = tokio::spawn(async move { manager.establish_session(&config, 1).await });
-        tokio::time::timeout(Duration::from_secs(5), &mut fixture.requested)
-            .await
-            .unwrap()
-            .unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(6), caller)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            result.is_err(),
-            "the failed container probe must not publish a connection"
-        );
-        tokio::time::timeout(Duration::from_secs(3), &mut fixture.closed)
-            .await
-            .expect("failed temporary transport must close before the late open is released")
-            .unwrap();
-        finish_unpublished_fixture(fixture).await;
-    }
-
-    #[tokio::test]
-    async fn workspace_unpublished_caller_drop_closes_target_and_jump_chain() {
-        let temp = tempfile::tempdir().unwrap();
-        let manager = SSHConnectionManager::new(temp.path().into());
-        let mut first = unpublished_session_fixture(&manager, None).await;
-        let mut second = unpublished_session_fixture(&manager, None).await;
-        let mut target = unpublished_session_fixture(&manager, Some(1)).await;
-        let mut config = target.config.clone();
-        config.proxy_jump = Some(format!(
-            "workspace-test@127.0.0.1:{},workspace-test@127.0.0.1:{}",
-            first.config.port, second.config.port,
-        ));
-        let caller = tokio::spawn(async move { manager.establish_session(&config, 30).await });
-        tokio::time::timeout(Duration::from_secs(10), &mut target.requested)
-            .await
-            .unwrap()
-            .unwrap();
-        caller.abort();
-        assert!(matches!(caller.await, Err(error) if error.is_cancelled()));
-        for closed in [&mut target.closed, &mut second.closed, &mut first.closed] {
-            tokio::time::timeout(Duration::from_secs(5), closed)
-                .await
-                .expect("cancelling an unpublished chain must close target and every jump")
-                .unwrap();
-        }
-        finish_unpublished_fixture(target).await;
-        finish_unpublished_fixture(second).await;
-        finish_unpublished_fixture(first).await;
-    }
-
-    #[tokio::test]
-    async fn workspace_unpublished_guard_is_disarmed_after_publication() {
-        let temp = tempfile::tempdir().unwrap();
-        let manager = SSHConnectionManager::new(temp.path().into());
-        let mut fixture = unpublished_session_fixture(&manager, None).await;
-        let id = fixture.config.id.clone();
-        assert!(
-            manager
-                .connect_with_timeout(fixture.config.clone(), 2)
-                .await
-                .unwrap()
-                .success
-        );
-        let result = manager
-            .execute_command_with_options(
-                &id,
-                "published command",
-                SSHCommandOptions {
-                    timeout_ms: Some(2_000),
-                    cancellation_token: None,
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(result.exit_code, 0);
-        assert!(result.stdout.contains("/workspace"));
-        assert!(matches!(
-            fixture.closed.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        manager.disconnect(&id).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(3), &mut fixture.closed)
-            .await
-            .unwrap()
-            .unwrap();
-        finish_unpublished_fixture(fixture).await;
-    }
-
-    #[tokio::test]
-    async fn workspace_command_owner_survives_caller_drop_until_cleanup_finishes() {
-        let parent = tokio_util::sync::CancellationToken::new();
-        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let resource_dropped = Arc::new(AtomicBool::new(false));
-        struct CommandResource(Arc<AtomicBool>);
-        impl Drop for CommandResource {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
-        let (finish_cleanup_tx, finish_cleanup_rx) = tokio::sync::oneshot::channel();
-        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
-        let observed_executions = executions.clone();
-        let observed_resource = resource_dropped.clone();
-        let options = SSHCommandOptions {
-            timeout_ms: None,
-            cancellation_token: Some(parent.clone()),
-        };
-        let caller = tokio::spawn(supervise_ssh_command(options, move |options| async move {
-            let resource = CommandResource(observed_resource);
-            observed_executions.fetch_add(1, Ordering::SeqCst);
-            started_tx.send(()).unwrap();
-            options.cancellation_token.unwrap().cancelled().await;
-            cancelled_tx.send(()).unwrap();
-            // Model asynchronous INT/drain/close work that must remain owned
-            // after the caller's timeout drops its future.
-            finish_cleanup_rx.await.unwrap();
-            drop(resource);
-            finished_tx.send(()).unwrap();
-            Ok(SshCommandStop::Cancelled.output())
-        }));
-        tokio::time::timeout(Duration::from_secs(2), started_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        caller.abort();
-        assert!(caller.await.unwrap_err().is_cancelled());
-        tokio::time::timeout(Duration::from_secs(2), cancelled_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!resource_dropped.load(Ordering::SeqCst));
-        assert!(
-            !parent.is_cancelled(),
-            "a cancelled command must not cancel sibling commands or its turn"
-        );
-        finish_cleanup_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), finished_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(resource_dropped.load(Ordering::SeqCst));
-        assert_eq!(executions.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn workspace_command_owner_observes_parent_cancellation_and_preserves_results() {
-        let parent = tokio_util::sync::CancellationToken::new();
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let options = SSHCommandOptions {
-            timeout_ms: Some(1234),
-            cancellation_token: Some(parent.clone()),
-        };
-        let caller = tokio::spawn(supervise_ssh_command(options, move |options| async move {
-            assert_eq!(options.timeout_ms, Some(1234));
-            started_tx.send(()).unwrap();
-            options.cancellation_token.unwrap().cancelled().await;
-            let mut result = SshCommandStop::Cancelled.result();
-            result.stdout = "partial output".into();
-            result.stderr = "interrupted by caller".into();
-            Ok(SshCommandOutput {
-                result,
-                exit_status_received: false,
-            })
-        }));
-        tokio::time::timeout(Duration::from_secs(2), started_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        parent.cancel();
-        let result = tokio::time::timeout(Duration::from_secs(2), caller)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(result.interrupted);
-        assert!(!result.timed_out);
-        assert_eq!(result.exit_code, 130);
-        assert_eq!(result.stdout, "partial output");
-        assert_eq!(result.stderr, "interrupted by caller");
-    }
-
-    #[tokio::test]
-    async fn workspace_command_owner_keeps_normal_and_unlimited_call_behavior() {
-        let result = supervise_ssh_command(SSHCommandOptions::default(), |options| async move {
-            assert!(options.timeout_ms.is_none());
-            assert!(!options.cancellation_token.unwrap().is_cancelled());
-            Ok(SshCommandOutput {
-                result: SSHCommandResult {
-                    stdout: "done".into(),
-                    stderr: "diagnostic".into(),
-                    exit_code: 7,
-                    interrupted: false,
-                    timed_out: false,
-                },
-                exit_status_received: true,
-            })
-        })
-        .await
-        .unwrap();
-        assert_eq!(result.exit_code, 7);
-        assert_eq!(result.stdout, "done");
-        assert_eq!(result.stderr, "diagnostic");
-        assert!(!result.interrupted && !result.timed_out);
-        let error = supervise_ssh_command(SSHCommandOptions::default(), |_| async {
-            Err(anyhow!("transport disconnected"))
-        })
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("transport disconnected"));
-    }
-
-    #[tokio::test]
-    async fn workspace_command_deadline_cancels_owner_immediately_and_keeps_timeout_reason() {
-        let started_at = Instant::now();
-        let result = supervise_ssh_command(
-            SSHCommandOptions {
-                timeout_ms: Some(30),
-                cancellation_token: None,
-            },
-            |options| async move {
-                tokio::time::timeout(
-                    Duration::from_millis(500),
-                    options.cancellation_token.unwrap().cancelled(),
-                )
-                .await
-                .expect("deadline must cancel before the owner-drain grace expires");
-                let mut result = SshCommandStop::Cancelled.result();
-                result.stdout = "partial output".into();
-                Ok(SshCommandOutput {
-                    result,
-                    exit_status_received: false,
-                })
-            },
-        )
-        .await
-        .unwrap();
-        assert!(started_at.elapsed() < SSH_COMMAND_OWNER_DRAIN_GRACE);
-        assert_eq!(result.stdout, "partial output");
-        assert_eq!(result.exit_code, 124);
-        assert!(result.timed_out);
-        assert!(!result.interrupted);
-    }
-
-    #[tokio::test]
-    async fn workspace_command_supervisor_preserves_real_exit_codes_when_stopped() {
-        for stop in [SshCommandStop::Cancelled, SshCommandStop::TimedOut] {
-            for exit_code in [-1, 124, 130] {
-                let cancellation = tokio_util::sync::CancellationToken::new();
-                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-                let caller = tokio::spawn(supervise_ssh_command(
-                    SSHCommandOptions {
-                        timeout_ms: (stop == SshCommandStop::TimedOut).then_some(30),
-                        cancellation_token: Some(cancellation.clone()),
-                    },
-                    move |options| async move {
-                        let _ = started_tx.send(());
-                        options.cancellation_token.unwrap().cancelled().await;
-                        Ok(SshCommandOutput {
-                            result: SSHCommandResult {
-                                stdout: "partial output".into(),
-                                stderr: String::new(),
-                                exit_code,
-                                interrupted: true,
-                                timed_out: false,
-                            },
-                            exit_status_received: true,
-                        })
-                    },
-                ));
-                started_rx.await.unwrap();
-                if stop == SshCommandStop::Cancelled {
-                    cancellation.cancel();
-                }
-                let result = tokio::time::timeout(Duration::from_secs(2), caller)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(result.exit_code, exit_code);
-                assert_eq!(result.stdout, "partial output");
-                assert_eq!(result.interrupted, stop == SshCommandStop::Cancelled);
-                assert_eq!(result.timed_out, stop == SshCommandStop::TimedOut);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn workspace_command_phase_honors_stop_before_polling_or_while_pending() {
-        let cancelled = tokio_util::sync::CancellationToken::new();
-        cancelled.cancel();
-        let mut polled = false;
-        let outcome = await_ssh_command_phase(
-            std::future::poll_fn(|_| {
-                polled = true;
-                std::task::Poll::Ready(())
-            }),
-            Some(&cancelled),
-            None,
-        )
-        .await;
-        assert_eq!(outcome, Err(SshCommandStop::Cancelled));
-        assert!(
-            !polled,
-            "a pre-cancelled command must not open a channel or submit exec"
-        );
-        let outcome = await_ssh_command_phase(
-            std::future::pending::<()>(),
-            None,
-            Some(Instant::now() + Duration::from_millis(1)),
-        )
-        .await;
-        assert_eq!(outcome, Err(SshCommandStop::TimedOut));
-        let outcome = await_ssh_command_phase(std::future::ready(17), None, None).await;
-        assert_eq!(outcome, Ok(17));
-
-        let token = tokio_util::sync::CancellationToken::new();
-        let worker_token = token.clone();
-        let (pending_tx, pending_rx) = tokio::sync::oneshot::channel();
-        let worker = tokio::spawn(async move {
-            await_ssh_command_phase(
-                async {
-                    pending_tx.send(()).unwrap();
-                    std::future::pending::<()>().await
-                },
-                Some(&worker_token),
-                None,
-            )
-            .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), pending_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        token.cancel();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), worker)
-                .await
-                .unwrap()
-                .unwrap(),
-            Err(SshCommandStop::Cancelled)
-        );
-    }
-
-    struct DelayedWorkspaceOpenServer {
-        first_open: Option<(
-            tokio::sync::oneshot::Sender<russh::ChannelId>,
-            tokio::sync::oneshot::Receiver<()>,
-        )>,
-        closed: tokio::sync::mpsc::UnboundedSender<russh::ChannelId>,
-        executions: Arc<std::sync::atomic::AtomicUsize>,
-        keep_exec_open: bool,
-    }
-
-    #[async_trait]
-    impl russh::server::Handler for DelayedWorkspaceOpenServer {
-        type Error = russh::Error;
-
-        async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
-            Ok(russh::server::Auth::Accept)
-        }
-
-        async fn channel_open_session(
-            &mut self,
-            channel: russh::Channel<russh::server::Msg>,
-            _session: &mut russh::server::Session,
-        ) -> Result<bool, Self::Error> {
-            if let Some((requested, release)) = self.first_open.take() {
-                requested.send(channel.id()).unwrap();
-                release.await.unwrap();
-            }
-            Ok(true)
-        }
-
-        async fn channel_close(
-            &mut self,
-            channel: russh::ChannelId,
-            _session: &mut russh::server::Session,
-        ) -> Result<(), Self::Error> {
-            let _ = self.closed.send(channel);
-            Ok(())
-        }
-
-        async fn exec_request(
-            &mut self,
-            channel: russh::ChannelId,
-            _data: &[u8],
-            session: &mut russh::server::Session,
-        ) -> Result<(), Self::Error> {
-            self.executions.fetch_add(1, Ordering::SeqCst);
-            session.channel_success(channel);
-            if self.keep_exec_open {
-                return Ok(());
-            }
-            session.data(
-                channel,
-                russh::CryptoVec::from_slice(b"sibling command output"),
-            );
-            session.exit_status_request(channel, 0);
-            session.eof(channel);
-            session.close(channel);
-            Ok(())
-        }
-    }
-
-    async fn assert_workspace_late_open_is_closed(stop: SshCommandStop, docker_setup: bool) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (requested_tx, requested_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel();
-        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let server = DelayedWorkspaceOpenServer {
-            first_open: Some((requested_tx, release_rx)),
-            closed: closed_tx,
-            executions: executions.clone(),
-            keep_exec_open: false,
-        };
-        let server_config = Arc::new(russh::server::Config {
-            keys: vec![KeyPair::generate_ed25519().unwrap()],
-            ..Default::default()
-        });
-        let server_task = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            russh::server::run_stream(server_config, socket, server)
-                .await
-                .unwrap()
-                .await
-        });
-        let mut handle = russh::client::connect(
-            Arc::new(russh::client::Config::default()),
-            address,
-            SSHHandler::with_verify_callback(|_, _, _| true),
-        )
-        .await
-        .unwrap();
-        assert!(handle.authenticate_none("workspace-test").await.unwrap());
-        let handle = Arc::new(handle);
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        let options = SSHCommandOptions {
-            timeout_ms: (stop == SshCommandStop::TimedOut).then_some(1_000),
-            cancellation_token: Some(cancellation.clone()),
-        };
-        let owner_handle = handle.clone();
-        let fixture = tempfile::tempdir().unwrap();
-        let caller = if docker_setup {
-            let manager = SSHConnectionManager::new(fixture.path().into());
-            let config = SSHConnectionConfig {
-                id: "workspace-late-open".into(),
-                name: "loopback SSH fixture".into(),
-                host: "127.0.0.1".into(),
-                port: address.port(),
-                username: "workspace-test".into(),
-                auth: SSHAuthMethod::Agent {
-                    key_fingerprint: None,
-                    fallback_key_path: None,
-                },
-                default_workspace: None,
-                proxy_jump: None,
-                container: Some(ContainerWorkspaceConfig {
-                    name: "fixture".into(),
-                    access: ContainerAccess::DockerExec,
-                    local: false,
-                    docker_path: "docker".into(),
-                    shell: "/bin/sh".into(),
-                    user: None,
-                    interactive: true,
-                }),
-                wsl: None,
-                options: Default::default(),
-            };
-            manager.connections.write().await.insert(
-                config.id.clone(),
-                ActiveConnection {
-                    handle: Some(owner_handle),
-                    jump_handles: Vec::new(),
-                    config: config.clone(),
-                    effective_config: config,
-                    server_info: None,
-                    sftp_session: Arc::new(SftpCache::new()),
-                    bounded_sftp_session: Arc::new(BoundedSftpCache::new()),
-                    server_key: None,
-                    alive: Arc::new(AtomicBool::new(true)),
-                },
-            );
-            tokio::spawn(async move {
-                manager
-                    .execute_command_with_options(
-                        "workspace-late-open",
-                        "must never execute",
-                        options,
-                    )
-                    .await
-            })
-        } else {
-            // Exercise the formerly unsupervised internal entry directly.
-            tokio::spawn(async move {
-                SSHConnectionManager::execute_command_internal(
-                    &owner_handle,
-                    "must never execute",
-                    options,
-                )
-                .await
-            })
-        };
-        let late_channel = tokio::time::timeout(Duration::from_secs(5), requested_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        let confirmation_delayed_at = Instant::now();
-        if stop == SshCommandStop::Cancelled {
-            cancellation.cancel();
-        }
-        let result = tokio::time::timeout(Duration::from_secs(8), caller)
-            .await
-            .expect("caller must finish without waiting for channel-open confirmation")
-            .unwrap()
-            .unwrap();
-        assert_eq!(result.exit_code, stop.result().exit_code);
-        assert_eq!(result.interrupted, stop == SshCommandStop::Cancelled);
-        assert_eq!(result.timed_out, stop == SshCommandStop::TimedOut);
-        assert!(confirmation_delayed_at.elapsed() >= SSH_COMMAND_INTERRUPT_DRAIN_GRACE);
-        assert_eq!(executions.load(Ordering::SeqCst), 0);
-
-        // Confirmation arrives only after the caller has returned, beyond the
-        // old 500ms cleanup window. The detached owner must still send CLOSE.
-        release_tx.send(()).unwrap();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), closed_rx.recv())
-                .await
-                .expect("late confirmation must be closed rather than orphaned"),
-            Some(late_channel)
-        );
-        assert_eq!(executions.load(Ordering::SeqCst), 0);
-        assert!(
-            !handle.is_closed(),
-            "cleanup must preserve the shared connection"
-        );
-
-        let sibling_handle = handle.clone();
-        let sibling = SSHConnectionManager::execute_command_internal(
-            &sibling_handle,
-            "sibling command",
-            SSHCommandOptions {
-                timeout_ms: Some(2_000),
-                cancellation_token: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(sibling.exit_code, 0);
-        assert_eq!(sibling.stdout, "sibling command output");
-        assert!(!sibling.interrupted && !sibling.timed_out);
-        assert_eq!(executions.load(Ordering::SeqCst), 1);
-        handle
-            .disconnect(russh::Disconnect::ByApplication, "test finished", "")
-            .await
-            .unwrap();
-        let server_result = tokio::time::timeout(Duration::from_secs(5), server_task)
-            .await
-            .expect("test transport must close")
-            .unwrap();
-        assert_fixture_server_disconnected(server_result);
-    }
-
-    #[tokio::test]
-    async fn workspace_command_cancel_closes_late_confirmation_without_executing() {
-        assert_workspace_late_open_is_closed(SshCommandStop::Cancelled, false).await;
-    }
-
-    #[tokio::test]
-    async fn workspace_command_timeout_closes_late_confirmation_without_executing() {
-        assert_workspace_late_open_is_closed(SshCommandStop::TimedOut, false).await;
-    }
-
-    #[tokio::test]
-    async fn workspace_docker_setup_cancel_closes_late_confirmation_without_executing() {
-        assert_workspace_late_open_is_closed(SshCommandStop::Cancelled, true).await;
-    }
-
-    #[tokio::test]
-    async fn workspace_docker_setup_timeout_closes_late_confirmation_without_executing() {
-        assert_workspace_late_open_is_closed(SshCommandStop::TimedOut, true).await;
-    }
-
-    #[tokio::test]
-    async fn workspace_exec_channel_closes_when_completed_handoff_is_not_consumed() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel();
-        let server = DelayedWorkspaceOpenServer {
-            first_open: None,
-            closed: closed_tx,
-            executions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            keep_exec_open: true,
-        };
-        let server_config = Arc::new(russh::server::Config {
-            keys: vec![KeyPair::generate_ed25519().unwrap()],
-            ..Default::default()
-        });
-        let server_task = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            russh::server::run_stream(server_config, socket, server)
-                .await
-                .unwrap()
-                .await
-        });
-        let mut handle = russh::client::connect(
-            Arc::new(russh::client::Config::default()),
-            address,
-            SSHHandler::with_verify_callback(|_, _, _| true),
-        )
-        .await
-        .unwrap();
-        assert!(handle.authenticate_none("workspace-test").await.unwrap());
-        let handle = Arc::new(handle);
-        let owner_handle = handle.clone();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let mut caller = Box::pin(supervise_ssh_owner(
-            SSHCommandOptions::default(),
-            move |options| async move {
-                let channel = SSHConnectionManager::open_ssh_exec_channel_owned(
-                    &owner_handle,
-                    "hold open",
-                    options,
-                    None,
-                )
-                .await
-                .unwrap();
-                let handoff = SshExecChannelHandoff::new(channel);
-                ready_tx
-                    .send(handoff.channel.as_ref().unwrap().id())
-                    .unwrap();
-                handoff
-            },
-        ));
-        // Start the owner, but never poll the supervisor again to consume its
-        // result. On this current-thread runtime, the owner completes in the
-        // same poll that sends ready_tx, before this test resumes.
-        std::future::poll_fn(|cx| {
-            assert!(std::future::Future::poll(caller.as_mut(), cx).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-        let channel_id = tokio::time::timeout(Duration::from_secs(5), ready_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        drop(caller);
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), closed_rx.recv())
-                .await
-                .unwrap(),
-            Some(channel_id)
-        );
-        assert!(
-            !handle.is_closed(),
-            "abandoning one handoff must not disconnect siblings"
-        );
-        handle
-            .disconnect(russh::Disconnect::ByApplication, "fixture complete", "en")
-            .await
-            .unwrap();
-        let server_result = tokio::time::timeout(Duration::from_secs(5), server_task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_fixture_server_disconnected(server_result);
-    }
-
-    fn assert_fixture_server_disconnected(result: Result<(), russh::Error>) {
-        // Only used after the assertions and an explicit client disconnect.
-        // russh may observe the closing transport before the disconnect frame;
-        // Darwin reports that race as ConnectionReset instead of UnexpectedEof.
-        match result {
-            Ok(()) => {}
-            Err(russh::Error::IO(error))
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
-                ) => {}
-            Err(error) => panic!("SSH fixture failed during disconnect: {error:?}"),
-        }
-    }
-
-    #[cfg(unix)]
-    async fn shell_workspace_provider_fixture(
-        root: &std::path::Path,
-    ) -> (SSHConnectionManager, crate::remote_ssh::RemoteWorkspaceFs) {
-        use std::os::unix::fs::PermissionsExt;
-        // Execute the actual Docker command adapter against a local POSIX shell.
-        // This covers the shell/stream protocol, not an installed Docker daemon.
-        let executable = root.join("docker shell fixture");
-        std::fs::write(&executable, "#!/bin/sh\ncase \"$1\" in\ninspect) printf true;;\nexec) shift; [ \"$1\" != -i ] || shift; [ \"$1\" = fixture ] || exit 90; shift; exec \"$@\";;\n*) exit 91;;\nesac\n").unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let config = SSHConnectionConfig {
-            id: "workspace-shell-fixture".into(),
-            name: "Workspace shell fixture".into(),
-            host: String::new(),
-            port: 22,
-            username: String::new(),
-            auth: SSHAuthMethod::Agent {
-                key_fingerprint: None,
-                fallback_key_path: None,
-            },
-            default_workspace: None,
-            proxy_jump: None,
-            container: Some(ContainerWorkspaceConfig {
-                name: "fixture".into(),
-                access: ContainerAccess::DockerExec,
-                local: true,
-                docker_path: executable.to_string_lossy().into_owned(),
-                shell: "/bin/sh".into(),
-                user: None,
-                interactive: true,
-            }),
-            wsl: None,
-            options: Default::default(),
-        };
-        let manager = SSHConnectionManager::new(root.join("manager-data"));
-        manager.connections.write().await.insert(
-            config.id.clone(),
-            ActiveConnection {
-                handle: None,
-                jump_handles: Vec::new(),
-                config: config.clone(),
-                effective_config: config,
-                server_info: None,
-                sftp_session: Arc::new(SftpCache::new()),
-                bounded_sftp_session: Arc::new(BoundedSftpCache::new()),
-                server_key: None,
-                alive: Arc::new(AtomicBool::new(true)),
-            },
-        );
-        let file_service = crate::remote_ssh::RemoteFileService::new(Arc::new(
-            tokio::sync::RwLock::new(Some(manager.clone())),
-        ));
-        let provider = crate::remote_ssh::RemoteWorkspaceFs::new(
-            "workspace-shell-fixture".into(),
-            file_service,
-        );
-        (manager, provider)
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn workspace_directory_symlink_browsing_shell() {
-        use std::os::unix::fs::symlink;
-        let temp = tempfile::tempdir().unwrap();
-        let (manager, _provider) = shell_workspace_provider_fixture(temp.path()).await;
-        let service = crate::remote_ssh::RemoteFileService::new(Arc::new(
-            tokio::sync::RwLock::new(Some(manager)),
-        ));
-        let connection = "workspace-shell-fixture";
-        let directory = temp.path().join("target directory");
-        std::fs::create_dir(&directory).unwrap();
-        std::fs::write(directory.join("sentinel.txt"), b"keep").unwrap();
-        symlink("..", directory.join("parent-link")).unwrap();
-        symlink(&directory, temp.path().join("absolute-link")).unwrap();
-        symlink("target directory", temp.path().join("relative-link")).unwrap();
-        symlink("relative-link", temp.path().join("chained-link")).unwrap();
-        symlink("missing", temp.path().join("broken-link")).unwrap();
-        symlink(
-            "target directory/sentinel.txt",
-            temp.path().join("file-link"),
-        )
-        .unwrap();
-        symlink("loop-link", temp.path().join("loop-link")).unwrap();
-
-        let entries = service
-            .read_dir(connection, temp.path().to_str().unwrap())
-            .await
-            .unwrap();
-        for name in ["absolute-link", "relative-link", "chained-link"] {
-            let entry = entries.iter().find(|entry| entry.name == name).unwrap();
-            assert!(entry.is_symlink);
-            assert!(!entry.is_dir, "listing must retain no-follow metadata");
-            assert!(service.is_dir(connection, &entry.path).await.unwrap());
-            let children = service.read_dir(connection, &entry.path).await.unwrap();
-            assert_eq!(children.len(), 2);
-            let file = children
-                .iter()
-                .find(|child| child.name == "sentinel.txt")
-                .unwrap();
-            assert_eq!(file.path, format!("{}/sentinel.txt", entry.path));
-            let link = children
-                .iter()
-                .find(|child| child.name == "parent-link")
-                .unwrap();
-            assert!(link.is_symlink && !link.is_dir);
-        }
-        for name in ["file-link", "broken-link"] {
-            let path = temp.path().join(name);
-            assert!(!service
-                .is_dir(connection, path.to_str().unwrap())
-                .await
-                .unwrap());
-            assert!(service
-                .read_dir(connection, path.to_str().unwrap())
-                .await
-                .is_err());
-        }
-        assert!(service
-            .is_dir(connection, temp.path().join("loop-link").to_str().unwrap())
-            .await
-            .is_err());
-        service
-            .remove_dir_all(
-                connection,
-                temp.path().join("relative-link").to_str().unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            std::fs::read(directory.join("sentinel.txt")).unwrap(),
-            b"keep"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn workspace_container_metadata_preserves_errors_and_follows_links() {
-        use openbitfun_runtime_ports::{WorkspaceFileSystem, WorkspacePathKind};
-        use std::os::unix::fs::{symlink, PermissionsExt};
-        let temp = tempfile::tempdir().unwrap();
-        let (_manager, provider) = shell_workspace_provider_fixture(temp.path()).await;
-        let target = temp.path().join("target");
-        let file_link = temp.path().join("file-link");
-        let directory = temp.path().join("directory");
-        let directory_link = temp.path().join("directory-link");
-        let dangling = temp.path().join("dangling");
-        std::fs::write(&target, b"target").unwrap();
-        std::fs::create_dir(&directory).unwrap();
-        symlink(&target, &file_link).unwrap();
-        symlink(&directory, &directory_link).unwrap();
-        symlink(temp.path().join("missing"), &dangling).unwrap();
-        assert!(provider.is_file(file_link.to_str().unwrap()).await.unwrap());
-        assert!(provider
-            .is_dir(directory_link.to_str().unwrap())
-            .await
-            .unwrap());
-        assert_eq!(
-            provider
-                .path_kind_no_follow(file_link.to_str().unwrap())
-                .await
-                .unwrap(),
-            Some(WorkspacePathKind::Symlink)
-        );
-        assert_eq!(
-            provider
-                .path_kind_no_follow(dangling.to_str().unwrap())
-                .await
-                .unwrap(),
-            Some(WorkspacePathKind::Symlink)
-        );
-        assert!(!provider.exists(dangling.to_str().unwrap()).await.unwrap());
-        // readlink emits its own final newline. Removing it must preserve all
-        // whitespace that belongs to the link target, including trailing LF.
-        let unusual_name = "missing ' target\\name \n\n";
-        std::fs::write(temp.path().join(unusual_name.trim_end()), b"wrong target").unwrap();
-        std::fs::write(
-            temp.path().join(unusual_name.trim_end_matches('\n')),
-            b"wrong newline target",
-        )
-        .unwrap();
-        let unusual_link = temp.path().join("unusual-target-link");
-        symlink(unusual_name, &unusual_link).unwrap();
-        let chained_link = temp.path().join("chained-link");
-        symlink("unusual-target-link", &chained_link).unwrap();
-        assert!(!provider
-            .exists(unusual_link.to_str().unwrap())
-            .await
-            .unwrap());
-        assert!(!provider
-            .exists(chained_link.to_str().unwrap())
-            .await
-            .unwrap());
-        let loop_link = temp.path().join("loop-link");
-        symlink(&loop_link, &loop_link).unwrap();
-        assert!(provider.exists(loop_link.to_str().unwrap()).await.is_err());
-        assert_eq!(
-            provider
-                .path_kind_no_follow(loop_link.to_str().unwrap())
-                .await
-                .unwrap(),
-            Some(WorkspacePathKind::Symlink)
-        );
-        assert!(!provider
-            .exists(temp.path().join("missing").to_str().unwrap())
-            .await
-            .unwrap());
-        let invalid_parent = target.join("child").to_string_lossy().into_owned();
-        assert!(provider.exists(&invalid_parent).await.is_err());
-        assert!(provider.is_file(&invalid_parent).await.is_err());
-        assert!(provider.is_dir(&invalid_parent).await.is_err());
-        assert!(provider.path_kind_no_follow(&invalid_parent).await.is_err());
-
-        let denied = directory.join("hidden");
-        let denied_link = temp.path().join("denied-link");
-        std::fs::write(&denied, b"hidden").unwrap();
-        symlink(&denied, &denied_link).unwrap();
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
-        // Root CI runners can bypass POSIX mode checks; the invalid-parent
-        // assertions above still require error preservation on every runner.
-        let access_denied = std::fs::metadata(&denied).is_err();
-        let exists = provider.exists(denied.to_str().unwrap()).await;
-        let kind = provider.path_kind_no_follow(denied.to_str().unwrap()).await;
-        let linked_exists = provider.exists(denied_link.to_str().unwrap()).await;
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
-        if access_denied {
-            assert!(
-                exists.is_err(),
-                "permission failures must not become absent files"
-            );
-            assert!(
-                kind.is_err(),
-                "no-follow metadata must preserve permission failures"
-            );
-            assert!(
-                linked_exists.is_err(),
-                "a link to an inaccessible target must not look absent"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn workspace_container_write_preserves_inode_links_and_modes_without_changing_uploads() {
-        use openbitfun_runtime_ports::WorkspaceFileSystem;
-        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-        let temp = tempfile::tempdir().unwrap();
-        let (manager, provider) = shell_workspace_provider_fixture(temp.path()).await;
-        let target = temp.path().join("target");
-        let link = temp.path().join("link ' with\\name\nline");
-        let hardlink = temp.path().join("hardlink");
-        std::fs::write(&target, b"original").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o751)).unwrap();
-        symlink(&target, &link).unwrap();
-        std::fs::hard_link(&target, &hardlink).unwrap();
-        let before = std::fs::metadata(&target).unwrap();
-        provider
-            .write_file(link.to_str().unwrap(), b"replacement\0bytes")
-            .await
-            .unwrap();
-        let after = std::fs::metadata(&target).unwrap();
-        assert_eq!(before.ino(), after.ino());
-        assert_eq!(after.permissions().mode() & 0o7777, 0o751);
-        assert!(std::fs::symlink_metadata(&link)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert_eq!(std::fs::read(&target).unwrap(), b"replacement\0bytes");
-        assert_eq!(std::fs::read(&hardlink).unwrap(), b"replacement\0bytes");
-        provider
-            .write_file(target.to_str().unwrap(), b"")
-            .await
-            .unwrap();
-        assert_eq!(std::fs::metadata(&target).unwrap().ino(), before.ino());
-        assert!(std::fs::read(&target).unwrap().is_empty());
-        let created = temp.path().join("nested/new file");
-        provider
-            .write_file(created.to_str().unwrap(), b"new file")
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read(&created).unwrap(), b"new file");
-
-        // The independent upload contract continues replacing its destination.
-        manager
-            .container_write_file(
-                "workspace-shell-fixture",
-                link.to_str().unwrap(),
-                b"uploaded",
-            )
-            .await
-            .unwrap();
-        assert!(!std::fs::symlink_metadata(&link)
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert_eq!(std::fs::read(&link).unwrap(), b"uploaded");
-        assert!(std::fs::read(&target).unwrap().is_empty());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn workspace_container_write_rejects_incomplete_transfer_before_touching_target() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let temp = tempfile::tempdir().unwrap();
-        let target = temp.path().join("target");
-        let staged = temp.path().join(".openbitfun-upload-test.tmp");
-        std::fs::write(&target, b"preserved").unwrap();
-        let command = container_workspace_write_command(
-            target.to_str().unwrap(),
-            staged.to_str().unwrap(),
-            100,
-        );
-        let transport =
-            crate::remote_ssh::WorkspaceStdio::spawn_local_process("sh", &["-c".into(), command])
-                .unwrap();
-        let (mut stdin, mut stdout, mut stderr, _control, completion) = transport.into_parts();
-        stdin.write_all(b"incomplete").await.unwrap();
-        stdin.shutdown().await.unwrap();
-        let mut output = Vec::new();
-        let mut diagnostics = String::new();
-        stdout.read_to_end(&mut output).await.unwrap();
-        stderr.read_to_string(&mut diagnostics).await.unwrap();
-        assert_eq!(completion.wait().await.exit_code, Some(65));
-        assert!(diagnostics.contains("incomplete"));
-        assert_eq!(std::fs::read(&target).unwrap(), b"preserved");
-        assert!(!staged.exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn workspace_container_streams_a_local_file_and_keeps_the_destination_on_cancel() {
-        let temp = tempfile::tempdir().unwrap();
-        let (manager, _provider) = shell_workspace_provider_fixture(temp.path()).await;
-        let source = temp.path().join("source file.bin");
-        let target = temp.path().join("target.bin");
-        let payload = vec![7_u8; 700_000];
-        std::fs::write(&source, &payload).unwrap();
-        std::fs::write(&target, b"preserved").unwrap();
-
-        let mut progress = Vec::new();
-        let written = manager
-            .container_write_file_from_path_with_progress(
-                "workspace-shell-fixture",
-                target.to_str().unwrap(),
-                &source,
-                &mut |written, total| {
-                    progress.push((written, total));
-                    true
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(written, payload.len() as u64);
-        assert_eq!(
-            std::fs::read(&target).unwrap(),
-            payload,
-            "a completed stream must replace the destination with the local file"
-        );
-        assert_eq!(progress.first(), Some(&(0, payload.len() as u64)));
-        assert_eq!(
-            progress.last(),
-            Some(&(payload.len() as u64, payload.len() as u64))
-        );
-        assert!(progress.windows(2).all(|pair| pair[0].0 <= pair[1].0));
-
-        // The staging command publishes through a rename, so a cancelled
-        // stream must leave the previously committed destination untouched.
-        let cancelled = manager
-            .container_write_file_from_path_with_progress(
-                "workspace-shell-fixture",
-                target.to_str().unwrap(),
-                &source,
-                &mut |written, _| written < 262_144,
-            )
-            .await;
-        assert!(cancelled.is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), payload);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn workspace_container_write_stops_after_signal_between_staging_and_commit() {
-        use std::os::unix::fs::PermissionsExt;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let temp = tempfile::tempdir().unwrap();
-        let target = temp.path().join("target");
-        let staged = temp.path().join(".openbitfun-upload-test.tmp");
-        let wc = temp.path().join("wc");
-        std::fs::write(&target, b"preserved").unwrap();
-        // wc is called only after staging is complete. Signal the writing
-        // shell while it waits for this successful size-check subprocess;
-        // the trap must exit instead of proceeding into target redirection.
-        std::fs::write(
-            &wc,
-            "#!/bin/sh\ncat >/dev/null\nkill -TERM \"$OPENBITFUN_TEST_WRITE_PID\"\nprintf '8\\n'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&wc, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!(
-            "{}:{}",
-            temp.path().display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let command = format!(
-            "OPENBITFUN_TEST_WRITE_PID=$$; export OPENBITFUN_TEST_WRITE_PID; PATH={}; export PATH; {}",
-            crate::remote_ssh::shell::quote_arg(&path),
-            container_workspace_write_command(
-                target.to_str().unwrap(),
-                staged.to_str().unwrap(),
-                8
-            )
-        );
-        let transport =
-            crate::remote_ssh::WorkspaceStdio::spawn_local_process("sh", &["-c".into(), command])
-                .unwrap();
-        let (mut stdin, mut stdout, mut stderr, _control, completion) = transport.into_parts();
-        stdin.write_all(b"modified").await.unwrap();
-        stdin.shutdown().await.unwrap();
-        let mut output = Vec::new();
-        let mut diagnostics = Vec::new();
-        stdout.read_to_end(&mut output).await.unwrap();
-        stderr.read_to_end(&mut diagnostics).await.unwrap();
-        assert_eq!(completion.wait().await.exit_code, Some(143));
-        assert_eq!(std::fs::read(&target).unwrap(), b"preserved");
-        assert!(!staged.exists());
-    }
-
-    #[test]
-    fn workspace_metadata_parses_permissions_and_rejects_malformed_stat() {
-        use openbitfun_runtime_ports::WorkspacePathKind;
-        let gnu = parse_workspace_stat_output("hex 81a4 7 1700000000 644\n").unwrap();
-        let bsd = parse_workspace_stat_output("oct 100644 7 1700000000 644\n").unwrap();
-        assert_eq!(gnu, bsd);
-        assert_eq!(gnu.kind, WorkspacePathKind::File);
-        assert_eq!(gnu.size, Some(7));
-        assert_eq!(gnu.permissions, Some(0o644));
-        assert!(gnu.modified.is_some());
-        assert_eq!(
-            parse_workspace_stat_output("oct 120777 7 -1 777")
-                .unwrap()
-                .kind,
-            WorkspacePathKind::Symlink
-        );
-        assert!(parse_workspace_stat_output("hex 81a4 7 unknown 644").is_err());
-        assert!(parse_workspace_stat_output("").is_err());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn workspace_container_reader_streams_bytes_and_checks_exit_status() {
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        let transport = crate::remote_ssh::WorkspaceStdio::spawn_local_process(
-            "sh",
-            &["-c".to_string(), "printf 'a\\000b'".to_string()],
-        )
-        .unwrap();
-        let mut reader = ContainerFileReader::from_transport(transport);
-        let seek_error = reader.seek(std::io::SeekFrom::Start(0)).await.unwrap_err();
-        assert_eq!(seek_error.kind(), std::io::ErrorKind::Unsupported);
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).await.unwrap();
-        assert_eq!(bytes, b"a\0b");
-
-        let transport = crate::remote_ssh::WorkspaceStdio::spawn_local_process(
-            "sh",
-            &[
-                "-c".to_string(),
-                "printf partial; printf denied >&2; exit 13".to_string(),
-            ],
-        )
-        .unwrap();
-        let mut reader = ContainerFileReader::from_transport(transport);
-        let mut bytes = Vec::new();
-        let error = reader.read_to_end(&mut bytes).await.unwrap_err();
-        assert_eq!(bytes, b"partial");
-        assert!(error.to_string().contains("Some(13)"), "{error}");
-        assert!(error.to_string().contains("denied"), "{error}");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn workspace_container_reader_drop_cancels_backpressured_child() {
-        let transport = crate::remote_ssh::WorkspaceStdio::spawn_local_process(
-            "sh",
-            &[
-                "-c".to_string(),
-                "while :; do printf 'stream content\\n'; done".to_string(),
-            ],
-        )
-        .unwrap();
-        let reader = ContainerFileReader::from_transport(transport);
-        let completion = reader.completion.clone();
-        drop(reader);
-        tokio::time::timeout(Duration::from_secs(5), completion.wait())
-            .await
-            .expect("dropping reader must release all streams and stop the child");
-    }
-    use crate::remote_ssh::types::RemoteWorkspace;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[test]
-    #[cfg(feature = "ssh_config")]
-    fn ssh_config_fallback_accepts_utf8_bom_and_defaults_to_agent() {
-        let content = strip_utf8_bom(
-            "\u{feff}Host 跳板\n  HostName jump.example.com\n  User 构建\n".to_string(),
-        );
-        let entries = parse_ssh_config_manually(&content);
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].host, "跳板");
-        assert_eq!(entries[0].user.as_deref(), Some("构建"));
-        assert_eq!(entries[0].agent, Some(true));
-    }
-
-    fn test_data_dir(name: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "openbitfun-remote-ssh-manager-{}-{}-{}",
-            name,
-            std::process::id(),
-            nanos
-        ))
-    }
-
-    #[tokio::test]
-    async fn explicit_connect_reuses_a_matching_live_connection() {
-        let manager = SSHConnectionManager::new(test_data_dir("connect-idempotent"));
-        let config = SSHConnectionConfig {
-            id: "ssh-root@example.com".to_string(),
-            name: "example".to_string(),
-            host: "example.com".to_string(),
-            port: 22,
-            username: "root".to_string(),
-            auth: SSHAuthMethod::PrivateKey {
-                key_path: "/tmp/id_rsa".to_string(),
-                passphrase: None,
-                certificate_path: None,
-            },
-            default_workspace: Some("/srv/project".to_string()),
-            proxy_jump: None,
-            container: None,
-            wsl: None,
-            options: Default::default(),
-        };
-        let alive = Arc::new(AtomicBool::new(true));
-        let server_info = ServerInfo {
-            os_type: "Linux".to_string(),
-            hostname: "example".to_string(),
-            home_dir: "/root".to_string(),
-        };
-        manager.connections.write().await.insert(
-            config.id.clone(),
-            ActiveConnection {
-                handle: None,
-                jump_handles: Vec::new(),
-                config: config.clone(),
-                effective_config: config.clone(),
-                server_info: Some(server_info.clone()),
-                sftp_session: Arc::new(SftpCache::new()),
-                bounded_sftp_session: Arc::new(BoundedSftpCache::new()),
-                server_key: None,
-                alive: alive.clone(),
-            },
-        );
-
-        let result = manager
-            .connect_with_timeout(config.clone(), 1)
-            .await
-            .unwrap();
-
-        assert!(result.success);
-        assert_eq!(result.connection_id.as_deref(), Some(config.id.as_str()));
-        assert_eq!(
-            result
-                .server_info
-                .as_ref()
-                .map(|info| info.hostname.as_str()),
-            Some(server_info.hostname.as_str())
-        );
-        let guard = manager.connections.read().await;
-        let active = guard.get(&config.id).unwrap();
-        assert!(Arc::ptr_eq(&active.alive, &alive));
-    }
-
-    #[test]
-    fn parses_proxy_jump_alias_user_port_and_ipv6() {
-        assert_eq!(
-            parse_proxy_jump_token("jump-a").unwrap(),
-            (None, "jump-a".to_string(), None)
-        );
-        assert_eq!(
-            parse_proxy_jump_token("ops@jump.example:2222").unwrap(),
-            (
-                Some("ops".to_string()),
-                "jump.example".to_string(),
-                Some(2222)
-            )
-        );
-        assert_eq!(
-            parse_proxy_jump_token("root@[2001:db8::10]:2200").unwrap(),
-            (
-                Some("root".to_string()),
-                "2001:db8::10".to_string(),
-                Some(2200)
-            )
-        );
-    }
-
-    #[test]
-    fn parses_docker_published_ipv4_and_ipv6_endpoints() {
-        assert_eq!(
-            parse_docker_published_endpoint("0.0.0.0:22022\n[::]:22022\n"),
-            Some(("127.0.0.1".to_string(), 22022))
-        );
-        assert_eq!(
-            parse_docker_published_endpoint("192.168.50.2:22023\n"),
-            Some(("192.168.50.2".to_string(), 22023))
-        );
-        assert_eq!(
-            parse_docker_published_endpoint("[fd00::10]:22024\n"),
-            Some(("fd00::10".to_string(), 22024))
-        );
-    }
-
-    #[test]
-    fn docker_exec_command_quotes_all_user_controlled_values() {
-        let container = ContainerWorkspaceConfig {
-            name: "dev container".to_string(),
-            access: ContainerAccess::DockerExec,
-            local: false,
-            docker_path: "/opt/docker cli".to_string(),
-            shell: "/bin/bash".to_string(),
-            user: Some("build user".to_string()),
-            interactive: true,
-        };
-
-        assert_eq!(
-            docker_exec_host_command(&container, "printf '%s' \"$HOME\"", false),
-            "'/opt/docker cli' 'exec' '-i' '--user' 'build user' 'dev container' '/bin/bash' '-lc' 'printf '\\''%s'\\'' \"$HOME\"'"
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn pid_file_sweep_spares_processes_that_are_still_running() {
-        // The whole point of the pid file is cancellation, so removing one that
-        // is still in use silently breaks interrupt/kill for a command that may
-        // legitimately run for hours. Liveness, never age.
-        let live = format!("/tmp/.openbitfun-exec-live-{}.pid", uuid::Uuid::new_v4());
-        let dead = format!("/tmp/.openbitfun-exec-dead-{}.pid", uuid::Uuid::new_v4());
-        std::fs::write(&live, std::process::id().to_string()).expect("write live pid file");
-        // Reaped immediately, so its pid is guaranteed not to be running.
-        let mut corpse = std::process::Command::new("true")
-            .spawn()
-            .expect("spawn short-lived process");
-        let dead_pid = corpse.id();
-        corpse.wait().expect("reap");
-        std::fs::write(&dead, dead_pid.to_string()).expect("write dead pid file");
-
-        let output = std::process::Command::new("sh")
-            .args(["-lc", &stale_pid_file_sweep()])
-            .output()
-            .expect("run sweep");
-
-        assert!(output.status.success());
-        let live_exists = std::path::Path::new(&live).exists();
-        let dead_exists = std::path::Path::new(&dead).exists();
-        let _ = std::fs::remove_file(&live);
-        let _ = std::fs::remove_file(&dead);
-        assert!(live_exists, "a running command's pid file must survive");
-        assert!(!dead_exists, "an orphaned pid file must be removed");
-    }
-
-    #[test]
-    fn stage_tagging_is_readable_without_changing_the_error_text() {
-        let original = anyhow!("Jump 1 (deploy@bastion:22) connection or authentication failed")
-            .context("Could not connect to the Docker host");
-        let expected_display = format!("{original}");
-        let expected_alternate = format!("{original:#}");
-
-        let tagged = tag_failed_stage("jump-1", original);
-
-        // The tag exists only for attribution. An anyhow *context* would have
-        // replaced the message the user sees with "connection stage 'jump-1'".
-        assert_eq!(failed_stage_of(&tagged), Some("jump-1"));
-        assert_eq!(format!("{tagged}"), expected_display);
-        assert_eq!(format!("{tagged:#}"), expected_alternate);
-
-        // Still findable once a caller layers its own context on top.
-        let wrapped = tagged.context("Workspace connection failed");
-        assert_eq!(failed_stage_of(&wrapped), Some("jump-1"));
-        assert_eq!(format!("{wrapped}"), "Workspace connection failed");
-    }
-
-    #[test]
-    fn supervised_container_command_tracks_and_signals_the_container_process_group() {
-        let container = ContainerWorkspaceConfig {
-            name: "dev".to_string(),
-            access: ContainerAccess::DockerExec,
-            local: true,
-            docker_path: "docker".to_string(),
-            shell: "/bin/bash".to_string(),
-            user: None,
-            interactive: true,
-        };
-        let (wrapped, pid_file) =
-            supervised_container_command(&container, "printf '路径'; sleep 30");
-        let signal =
-            container_signal_command(&pid_file, crate::remote_ssh::WorkspaceProcessSignal::Kill);
-
-        assert!(pid_file.starts_with("/tmp/.openbitfun-exec-"));
-        assert!(wrapped.contains("setsid '/bin/bash' -lc"));
-        assert!(wrapped.contains("exec 9<&0 || exit 1"));
-        assert!(wrapped.contains("<&9 &"));
-        assert!(wrapped.contains("exec 9<&-"));
-        assert!(wrapped.contains("|| tracking=0"));
-        assert!(wrapped.contains("printf '%s' \"$child\" > \"$pid_file\""));
-        assert!(signal.contains("[ -s \"$pid_file\" ] || exit 75"));
-        assert!(signal.contains("kill -KILL -- \"-$pid\""));
-        assert!(signal.contains("kill -KILL \"$pid\""));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn supervised_container_command_preserves_streamed_stdin() {
-        use std::io::Write;
-
-        let container = ContainerWorkspaceConfig {
-            name: "dev".to_string(),
-            access: ContainerAccess::DockerExec,
-            local: true,
-            docker_path: "docker".to_string(),
-            shell: "/bin/sh".to_string(),
-            user: None,
-            interactive: true,
-        };
-        let wrapped = supervised_container_command_with_pid_file(
-            &container,
-            "read value; printf 'stdin:%s' \"$value\"",
-            "/tmp/.openbitfun-exec-stdin-contract.pid",
-        );
-        let mut child = std::process::Command::new("sh")
-            .args(["-lc", &wrapped])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn supervised command");
-        child
-            .stdin
-            .take()
-            .expect("supervisor stdin")
-            .write_all(b"transport-contract\n")
-            .expect("write supervisor stdin");
-        let output = child
-            .wait_with_output()
-            .expect("wait for supervised command");
-
-        assert!(output.status.success());
-        assert_eq!(output.stdout, b"stdin:transport-contract");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).trim().is_empty(),
-            "stdin forwarding must not add command stderr"
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn supervised_container_command_keeps_working_without_a_writable_pid_location() {
-        let container = ContainerWorkspaceConfig {
-            name: "dev".to_string(),
-            access: ContainerAccess::DockerExec,
-            local: true,
-            docker_path: "docker".to_string(),
-            shell: "/bin/sh".to_string(),
-            user: None,
-            interactive: true,
-        };
-        let wrapped = supervised_container_command_with_pid_file(
-            &container,
-            "printf 'compatible'",
-            "/dev/null/openbitfun-exec.pid",
-        );
-        let output = std::process::Command::new("sh")
-            .args(["-lc", &wrapped])
-            .output()
-            .unwrap();
-
-        assert!(output.status.success());
-        assert_eq!(output.stdout, b"compatible");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).trim().is_empty(),
-            "process-control fallback must not add command stderr"
-        );
-    }
-
-    #[test]
-    fn parses_container_directory_entry_with_newline_and_unit_separator() {
-        let entries = parse_container_dir_output(
-            "src\n\u{1f}name\x00/workspace/src\n\u{1f}name\x00d\x00\x001720000000\x00755\x00",
-        )
-        .unwrap();
-        let entry = &entries[0];
-
-        assert_eq!(entry.name, "src\n\u{1f}name");
-        assert_eq!(entry.path, "/workspace/src\n\u{1f}name");
-        assert!(entry.is_dir);
-        assert_eq!(entry.modified, Some(1_720_000_000_000));
-        assert_eq!(entry.permissions.as_deref(), Some("755"));
-    }
-
-    #[test]
-    fn container_metadata_does_not_follow_symlinks_or_read_file_bodies() {
-        let symlink_check = CONTAINER_ENTRY_METADATA_SCRIPT.find("[ -L").unwrap();
-        let directory_check = CONTAINER_ENTRY_METADATA_SCRIPT.find("[ -d").unwrap();
-
-        assert!(symlink_check < directory_check);
-        assert!(CONTAINER_ENTRY_METADATA_SCRIPT.contains("[ -f"));
-        assert!(CONTAINER_ENTRY_METADATA_SCRIPT.contains("else kind=o"));
-        assert!(!CONTAINER_ENTRY_METADATA_SCRIPT.contains("wc -c"));
-        assert!(CONTAINER_ENTRY_METADATA_SCRIPT.contains("stat -c %s"));
-        assert!(CONTAINER_ENTRY_METADATA_SCRIPT.contains("stat -f %z"));
-    }
-
-    #[test]
-    fn bounded_container_directory_script_stops_the_nul_producer() {
-        let bounded = container_read_dir_script("/workspace", Some(4096));
-        let unbounded = container_read_dir_script("/workspace", None);
-
-        assert!(bounded.contains("find -H \"$dir\" -mindepth 1 -maxdepth 1 -print0"));
-        assert!(bounded.contains("head -z -n 4096"));
-        assert!(bounded.contains("xargs -0 -n 64"));
-        assert!(!bounded.contains("\"$dir\"/*"));
-        assert!(!unbounded.contains("head -z -n 4096"));
-    }
-
-    #[test]
-    fn container_special_files_are_not_reported_as_regular_files() {
-        let entry = parse_container_file_output(
-            "pipe\x00/workspace/pipe\x00o\x000\x001720000000\x00644\x00",
-        )
-        .unwrap()
-        .unwrap();
-
-        assert!(!entry.is_file);
-        assert!(!entry.is_dir);
-        assert!(!entry.is_symlink);
-    }
-
-    #[test]
-    fn container_exists_retains_transport_and_command_errors() {
-        assert!(parse_container_exists_output("/workspace/file", b"exists", b"", 0).unwrap());
-        assert!(!parse_container_exists_output("/workspace/missing", b"missing", b"", 0).unwrap());
-        for (status, stderr) in [
-            (1, "Error response from daemon: No such container"),
-            (1, "wsl.exe: WSL2 is not installed"),
-            (2, "Permission denied"),
-            (125, "Cannot connect to the Docker daemon"),
-            (126, "Shell is not executable"),
-            (127, ""),
-        ] {
-            let error =
-                parse_container_exists_output("/workspace/file", b"", stderr.as_bytes(), status)
-                    .expect_err("container failures must not be treated as missing files")
-                    .to_string();
-            assert!(error.contains(&format!("status {status}")));
-            assert!(error.contains(stderr));
-        }
-        assert!(parse_container_exists_output("/workspace/missing", b"", b"", 1).is_err());
-        assert!(parse_container_exists_output("/workspace/missing", b"", b"", 0).is_err());
-        assert!(parse_container_exists_output("/workspace/missing", b"unknown", b"", 0).is_err());
-    }
-
-    /// `wsl.exe` prints this host warning on every launch, including launches
-    /// whose Linux command succeeds. It arrives as UTF-16LE bytes on the same
-    /// stderr stream as the Linux command.
-    fn wsl_host_warning_stderr() -> Vec<u8> {
-        "wsl: 检测到 localhost 代理配置，但未镜像到 WSL。NAT 模式下的 WSL 不支持 localhost 代理。\r\n"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect()
-    }
-
-    fn container_dir_listing() -> Vec<u8> {
-        format!(
-            "{}\u{0}",
-            [
-                "AGENTS.md",
-                "/workspace/AGENTS.md",
-                "f",
-                "15",
-                "1720000000",
-                "644"
-            ]
-            .join("\u{0}")
-        )
-        .into_bytes()
-    }
-
-    #[test]
-    fn container_directory_listing_succeeds_with_host_warnings_on_stderr() {
-        let entries = container_dir_entries(
-            "/workspace",
-            container_dir_listing(),
-            &wsl_host_warning_stderr(),
-            0,
-        )
-        .expect("a successful listing must not fail because the transport wrote to stderr");
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "AGENTS.md");
-        assert!(entries[0].is_file);
-    }
-
-    #[test]
-    fn container_directory_listing_reports_linux_errors_without_host_noise() {
-        let mut stderr = wsl_host_warning_stderr();
-        stderr.extend_from_slice(b"Container path is not a directory or is inaccessible\n");
-
-        let error = container_dir_entries("/workspace", Vec::new(), &stderr, 44)
-            .expect_err("a failing probe must not report a listing")
-            .to_string();
-
-        assert!(error.contains("status 44"));
-        assert!(error.contains("Container path is not a directory or is inaccessible"));
-        assert!(!error.contains("localhost"));
-    }
-
-    #[test]
-    fn container_exists_ignores_host_warnings() {
-        let stderr = wsl_host_warning_stderr();
-        assert!(parse_container_exists_output("/workspace/file", b"exists", &stderr, 0).unwrap());
-        assert!(
-            !parse_container_exists_output("/workspace/missing", b"missing", &stderr, 0).unwrap()
-        );
-    }
-
-    #[test]
-    fn container_failure_details_keep_linux_text_and_drop_host_noise() {
-        let mut stderr = wsl_host_warning_stderr();
-        stderr.extend_from_slice(b"cat: /workspace/missing: No such file or directory\n");
-
-        assert_eq!(
-            container_stderr_detail(&stderr),
-            "cat: /workspace/missing: No such file or directory"
-        );
-        assert_eq!(container_stderr_detail(&[]), "no stderr output");
-        assert_eq!(
-            container_stderr_detail(&wsl_host_warning_stderr()),
-            "wsl: 检测到 localhost 代理配置，但未镜像到 WSL。NAT 模式下的 WSL 不支持 localhost 代理。"
-        );
-    }
-
-    #[test]
-    fn workspace_container_failure_retains_host_launch_error() {
-        for stderr in [
-            b"wsl.exe: WSL2 is not installed\r\n".to_vec(),
-            "wsl: Failed to start distribution\r\n"
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect(),
-        ] {
-            let detail = container_stderr_detail(&stderr);
-            assert!(detail.contains("WSL2 is not installed") || detail.contains("Failed to start"));
-            let error = parse_container_exists_output("/workspace/file", b"", &stderr, 1)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains(&detail));
-        }
-    }
-
-    #[test]
-    fn workspace_container_listing_rejects_producer_errors_with_zero_exit_status() {
-        for stdout in [Vec::new(), container_dir_listing()] {
-            let mut stderr = wsl_host_warning_stderr();
-            stderr.extend_from_slice(b"find: /workspace: Permission denied\n");
-            let error = container_dir_entries("/workspace", stdout, &stderr, 0)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("Permission denied"));
-            assert!(!error.contains("localhost"));
-        }
-    }
-
-    #[test]
-    fn workspace_container_listing_ignores_consecutive_utf16_warnings() {
-        let stderr = "wsl: 上次启动警告\r\nwsl.exe: second warning\r\n"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect::<Vec<_>>();
-        let entries = container_dir_entries("/workspace", container_dir_listing(), &stderr, 0)
-            .expect("UTF-16 host messages must not be mistaken for Linux errors");
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "AGENTS.md");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn workspace_container_unreadable_directory_is_not_empty() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = tempfile::tempdir().unwrap();
-        let (manager, _) = shell_workspace_provider_fixture(temp.path()).await;
-        let denied = temp.path().join("denied");
-        std::fs::create_dir(&denied).unwrap();
-        std::fs::write(denied.join("existing.txt"), b"exists").unwrap();
-        std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0)).unwrap();
-        let result = manager
-            .container_read_dir("workspace-shell-fixture", denied.to_str().unwrap())
-            .await;
-        // Restore before asserting so temporary data remains removable on failure.
-        std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o700)).unwrap();
-        // Privileged CI hosts can read a mode-000 directory. The producer-error
-        // test above covers the parser independently of host privileges.
-        match result {
-            Err(error) => assert!(error.to_string().contains("Permission denied")),
-            Ok(entries) => assert!(entries.iter().any(|entry| entry.name == "existing.txt")),
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn workspace_container_exists_requires_a_probe_response() {
-        let temp = tempfile::tempdir().unwrap();
-        let (manager, _) = shell_workspace_provider_fixture(temp.path()).await;
-        let existing = temp.path().join("existing file");
-        let missing = temp.path().join("missing file");
-        std::fs::write(&existing, b"exists").unwrap();
-        assert!(manager
-            .container_exists("workspace-shell-fixture", existing.to_str().unwrap())
-            .await
-            .unwrap());
-        assert!(!manager
-            .container_exists("workspace-shell-fixture", missing.to_str().unwrap())
-            .await
-            .unwrap());
-        let executable = temp.path().join("docker shell fixture");
-        std::fs::write(
-            &executable,
-            "#!/bin/sh\nprintf 'wsl.exe: WSL2 is not installed\\n' >&2\nexit 1\n",
-        )
-        .unwrap();
-        let error = manager
-            .container_exists("workspace-shell-fixture", existing.to_str().unwrap())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("WSL2 is not installed"));
-    }
-
-    #[test]
-    fn only_transport_sftp_errors_trigger_a_reconnect() {
-        let status = |status_code| {
-            SftpError::Status(russh_sftp::protocol::Status {
-                id: 1,
-                status_code,
-                error_message: String::new(),
-                language_tag: String::new(),
-            })
-        };
-
-        assert!(sftp_error_may_be_stale_transport(&status(
-            SftpStatusCode::ConnectionLost
-        )));
-        assert!(sftp_error_may_be_stale_transport(&SftpError::Timeout));
-        assert!(!sftp_error_may_be_stale_transport(&status(
-            SftpStatusCode::NoSuchFile
-        )));
-        assert!(!sftp_error_may_be_stale_transport(&status(
-            SftpStatusCode::PermissionDenied
-        )));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires OPENBITFUN_TEST_DOCKER_CONTAINER to name a running container"]
-    async fn local_docker_workspace_round_trip() {
-        let Ok(container_name) = std::env::var("OPENBITFUN_TEST_DOCKER_CONTAINER") else {
-            return;
-        };
-        let dir = test_data_dir("local-docker-round-trip");
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let manager = SSHConnectionManager::new(dir.clone());
-        let connection_id = "docker-local-contract";
-
-        manager
-            .connect(SSHConnectionConfig {
-                id: connection_id.to_string(),
-                name: container_name.clone(),
-                host: String::new(),
-                port: 22,
-                username: String::new(),
-                auth: SSHAuthMethod::PrivateKey {
-                    key_path: String::new(),
-                    passphrase: None,
-                    certificate_path: None,
-                },
-                default_workspace: Some("/tmp/openbitfun-remote-workspace".to_string()),
-                proxy_jump: None,
-                container: Some(ContainerWorkspaceConfig {
-                    name: container_name,
-                    access: ContainerAccess::DockerExec,
-                    local: true,
-                    docker_path: "docker".to_string(),
-                    shell: "/bin/sh".to_string(),
-                    user: None,
-                    interactive: true,
-                }),
-                wsl: None,
-                options: Default::default(),
-            })
-            .await
-            .unwrap();
-
-        {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-            let transport = manager
-                .open_workspace_stdio(
-                    connection_id,
-                    "read value; printf 'stdout:%s' \"$value\"; printf 'stderr:%s' \"$value\" >&2; exit 7",
-                )
-                .await
-                .unwrap();
-            let (mut stdin, mut stdout, mut stderr, _control, completion) = transport.into_parts();
-            stdin.write_all(b"transport-contract\n").await.unwrap();
-            stdin.shutdown().await.unwrap();
-            let mut stdout_bytes = Vec::new();
-            let mut stderr_bytes = Vec::new();
-            stdout.read_to_end(&mut stdout_bytes).await.unwrap();
-            stderr.read_to_end(&mut stderr_bytes).await.unwrap();
-            let exit = completion.wait().await;
-            assert_eq!(stdout_bytes, b"stdout:transport-contract");
-            assert_eq!(stderr_bytes, b"stderr:transport-contract");
-            assert_eq!(exit.exit_code, Some(7));
-        }
-
-        manager
-            .container_mkdir(connection_id, "/tmp/openbitfun-remote-workspace", true)
-            .await
-            .unwrap();
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        let cancel_after_start = cancellation.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            cancel_after_start.cancel();
-        });
-        let cancelled_command = manager
-            .execute_command_with_options(
-                connection_id,
-                "trap '' INT; sleep 30; touch /tmp/openbitfun-remote-workspace/cancel-leaked",
-                SSHCommandOptions {
-                    timeout_ms: Some(5_000),
-                    cancellation_token: Some(cancellation),
-                },
-            )
-            .await
-            .unwrap();
-        assert!(cancelled_command.interrupted);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(
-            !manager
-                .container_exists(
-                    connection_id,
-                    "/tmp/openbitfun-remote-workspace/cancel-leaked"
-                )
-                .await
-                .unwrap(),
-            "cancelled Docker command must not continue inside the container"
-        );
-        let original = b"OpenBitFun container workspace\0binary";
-        manager
-            .container_write_file(
-                connection_id,
-                "/tmp/openbitfun-remote-workspace/source.bin",
-                original,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            manager
-                .container_read_file(connection_id, "/tmp/openbitfun-remote-workspace/source.bin")
-                .await
-                .unwrap(),
-            original
-        );
-        manager
-            .container_write_file(
-                connection_id,
-                "/tmp/openbitfun-remote-workspace/atomic.bin",
-                original,
-            )
-            .await
-            .unwrap();
-        let replacement = vec![b'x'; 600_000];
-        let cancelled = manager
-            .container_write_file_with_progress(
-                connection_id,
-                "/tmp/openbitfun-remote-workspace/atomic.bin",
-                &replacement,
-                &mut |written, _| written < 262_144,
-            )
-            .await;
-        assert!(cancelled.is_err());
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(
-            manager
-                .container_read_file(connection_id, "/tmp/openbitfun-remote-workspace/atomic.bin")
-                .await
-                .unwrap(),
-            original,
-            "cancelled upload must not replace the existing destination"
-        );
-        manager
-            .container_rename(
-                connection_id,
-                "/tmp/openbitfun-remote-workspace/source.bin",
-                "/tmp/openbitfun-remote-workspace/renamed.bin",
-            )
-            .await
-            .unwrap();
-        let entries = manager
-            .container_read_dir(connection_id, "/tmp/openbitfun-remote-workspace")
-            .await
-            .unwrap();
-        assert!(entries.iter().any(|entry| entry.name == "renamed.bin"));
-        assert_eq!(
-            manager
-                .container_stat(
-                    connection_id,
-                    "/tmp/openbitfun-remote-workspace/renamed.bin"
-                )
-                .await
-                .unwrap()
-                .and_then(|entry| entry.size),
-            Some(original.len() as u64)
-        );
-        manager
-            .container_remove(
-                connection_id,
-                "/tmp/openbitfun-remote-workspace/renamed.bin",
-                false,
-            )
-            .await
-            .unwrap();
-        assert!(!manager
-            .container_exists(
-                connection_id,
-                "/tmp/openbitfun-remote-workspace/renamed.bin"
-            )
-            .await
-            .unwrap());
-
-        manager.disconnect(connection_id).await.unwrap();
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn retains_password_connection_and_workspace_without_vault_entry() {
-        let dir = test_data_dir("missing-vault-entry");
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let manager = SSHConnectionManager::new(dir.clone());
-
-        tokio::fs::write(
-            dir.join("ssh_connections.json"),
-            serde_json::to_string_pretty(&serde_json::json!([{
-                "id": "ssh-root@example.com",
-                "name": "root@example.com",
-                "host": "example.com",
-                "port": 22,
-                "username": "root",
-                "authType": { "type": "Password" },
-                "defaultWorkspace": "/root/project",
-                "lastConnected": 1
-            }]))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        tokio::fs::write(
-            dir.join("remote_workspace.json"),
-            serde_json::to_string_pretty(&serde_json::json!([{
-                "connectionId": "ssh-root@example.com",
-                "remotePath": "/root/project",
-                "connectionName": "root@example.com",
-                "sshHost": "example.com"
-            }]))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-
-        manager.load_saved_connections().await.unwrap();
-        manager.load_remote_workspace().await.unwrap();
-        let removed = manager
-            .prune_remote_workspaces_without_saved_connections()
-            .await
-            .unwrap();
-
-        let saved = manager.get_saved_connections().await;
-        assert_eq!(saved.len(), 1);
-        assert_eq!(saved[0].id, "ssh-root@example.com");
-        assert_eq!(saved[0].default_workspace.as_deref(), Some("/root/project"));
-        assert!(removed.is_empty());
-        let workspaces = manager.get_remote_workspaces().await;
-        assert_eq!(workspaces.len(), 1);
-        assert_eq!(workspaces[0].connection_id, "ssh-root@example.com");
-        assert_eq!(workspaces[0].remote_path, "/root/project");
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn rejects_single_remote_workspace_object() {
-        let dir = test_data_dir("single-remote-workspace-object");
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let manager = SSHConnectionManager::new(dir.clone());
-
-        tokio::fs::write(
-            dir.join("remote_workspace.json"),
-            serde_json::to_string_pretty(&serde_json::json!({
-                "connectionId": "ssh-root@example.com",
-                "remotePath": "/root/project",
-                "connectionName": "root@example.com",
-                "sshHost": "example.com"
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-
-        let error = manager.load_remote_workspace().await.unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("Failed to parse remote workspaces"));
-        assert!(manager.get_remote_workspaces().await.is_empty());
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn rejects_saving_password_connection_without_password() {
-        let dir = test_data_dir("empty-password-save");
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let manager = SSHConnectionManager::new(dir.clone());
-
-        let result = manager
-            .save_connection(&SSHConnectionConfig {
-                id: "ssh-root@example.com:22".to_string(),
-                name: "root@example.com".to_string(),
-                host: "example.com".to_string(),
-                port: 22,
-                username: "root".to_string(),
-                auth: SSHAuthMethod::Password {
-                    password: String::new(),
-                },
-                default_workspace: None,
-                proxy_jump: None,
-                container: None,
-                wsl: None,
-                options: Default::default(),
-            })
-            .await;
-
-        assert!(result.is_err());
-        assert!(manager.get_saved_connections().await.is_empty());
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn restores_connection_config_from_saved_password_profile() {
-        let dir = test_data_dir("restore-password-config");
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let manager = SSHConnectionManager::new(dir.clone());
-
-        manager
-            .save_connection(&SSHConnectionConfig {
-                id: "ssh-root@example.com:22".to_string(),
-                name: "root@example.com".to_string(),
-                host: "example.com".to_string(),
-                port: 22,
-                username: "root".to_string(),
-                auth: SSHAuthMethod::Password {
-                    password: "secret".to_string(),
-                },
-                default_workspace: Some("/root/project".to_string()),
-                proxy_jump: Some("jump-a,jump-b".to_string()),
-                container: None,
-                wsl: None,
-                options: Default::default(),
-            })
-            .await
-            .unwrap();
-
-        let restored = manager
-            .load_connection_config_from_saved("ssh-root@example.com:22")
-            .await
-            .unwrap()
-            .expect("expected saved config");
-
-        assert_eq!(restored.host, "example.com");
-        assert_eq!(restored.username, "root");
-        assert_eq!(restored.default_workspace.as_deref(), Some("/root/project"));
-        assert_eq!(restored.proxy_jump.as_deref(), Some("jump-a,jump-b"));
-        match restored.auth {
-            SSHAuthMethod::Password { password } => assert_eq!(password, "secret"),
-            other => panic!("expected password auth, got {:?}", other),
-        }
-
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn restores_legacy_local_docker_profile_without_password_vault_entry() {
-        let dir = test_data_dir("legacy-local-docker-password-placeholder");
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let manager = SSHConnectionManager::new(dir.clone());
-
-        tokio::fs::write(
-            dir.join("ssh_connections.json"),
-            serde_json::to_string_pretty(&serde_json::json!([{
-                "id": "docker-local-legacy",
-                "name": "local container",
-                "host": "",
-                "port": 22,
-                "username": "",
-                "authType": { "type": "Password" },
-                "defaultWorkspace": "/workspace",
-                "lastConnected": 1,
-                "container": {
-                    "name": "dev",
-                    "access": "docker-exec",
-                    "local": true
-                }
-            }]))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-
-        manager.load_saved_connections().await.unwrap();
-        let restored = manager
-            .load_connection_config_from_saved("docker-local-legacy")
-            .await
-            .unwrap()
-            .expect("legacy local Docker profile must remain restorable");
-
-        assert!(restored.uses_local_docker());
-        assert!(matches!(
-            restored.auth,
-            SSHAuthMethod::Password { ref password } if password.is_empty()
-        ));
-        assert_eq!(
-            restored.options,
-            crate::remote_ssh::types::SSHConnectionOptions::default()
-        );
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn saved_interactive_profile_never_persists_challenge_responses() {
-        let dir = test_data_dir("interactive-secrets");
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let manager = SSHConnectionManager::new(dir.clone());
-
-        manager
-            .save_connection(&SSHConnectionConfig {
-                id: "ssh-alice@example.com".to_string(),
-                name: "interactive".to_string(),
-                host: "example.com".to_string(),
-                port: 22,
-                username: "alice".to_string(),
-                auth: SSHAuthMethod::KeyboardInteractive {
-                    responses: vec!["password-secret".to_string(), "123456".to_string()],
-                },
-                default_workspace: Some("/workspace".to_string()),
-                proxy_jump: Some("jump.example.com".to_string()),
-                container: None,
-                wsl: None,
-                options: Default::default(),
-            })
-            .await
-            .unwrap();
-
-        let persisted = tokio::fs::read_to_string(dir.join("ssh_connections.json"))
-            .await
-            .unwrap();
-        assert!(persisted.contains("KeyboardInteractive"));
-        assert!(!persisted.contains("password-secret"));
-        assert!(!persisted.contains("123456"));
-
-        let restored = manager
-            .load_connection_config_from_saved("ssh-alice@example.com")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            restored.auth,
-            SSHAuthMethod::KeyboardInteractive { ref responses } if responses.is_empty()
-        ));
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn saved_agent_profile_preserves_identity_selection() {
-        let dir = test_data_dir("agent-profile");
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let manager = SSHConnectionManager::new(dir.clone());
-
-        manager
-            .save_connection(&SSHConnectionConfig {
-                id: "ssh-agent@example.com".to_string(),
-                name: "agent".to_string(),
-                host: "example.com".to_string(),
-                port: 22,
-                username: "agent".to_string(),
-                auth: SSHAuthMethod::Agent {
-                    key_fingerprint: Some("SHA256:test-fingerprint".to_string()),
-                    fallback_key_path: Some("~/.ssh/custom-fallback".to_string()),
-                },
-                default_workspace: None,
-                proxy_jump: None,
-                container: None,
-                wsl: None,
-                options: Default::default(),
-            })
-            .await
-            .unwrap();
-
-        let restored = manager
-            .load_connection_config_from_saved("ssh-agent@example.com")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            restored.auth,
-            SSHAuthMethod::Agent {
-                ref key_fingerprint,
-                ref fallback_key_path,
-            } if key_fingerprint.as_deref() == Some("SHA256:test-fingerprint")
-                && fallback_key_path.as_deref() == Some("~/.ssh/custom-fallback")
-        ));
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[tokio::test]
-    async fn prunes_remote_workspaces_without_saved_connection() {
-        let dir = test_data_dir("missing-saved");
-        tokio::fs::create_dir_all(&dir).await.unwrap();
-        let manager = SSHConnectionManager::new(dir.clone());
-
-        let workspaces = vec![RemoteWorkspace {
-            connection_id: "ssh-root@example.com:22".to_string(),
-            remote_path: "/root/project".to_string(),
-            connection_name: "root@example.com".to_string(),
-            ssh_host: "example.com".to_string(),
-        }];
-        tokio::fs::write(
-            dir.join("remote_workspace.json"),
-            serde_json::to_string_pretty(&workspaces).unwrap(),
-        )
-        .await
-        .unwrap();
-
-        manager.load_remote_workspace().await.unwrap();
-        let removed = manager
-            .prune_remote_workspaces_without_saved_connections()
-            .await
-            .unwrap();
-
-        assert_eq!(removed.len(), 1);
-        assert!(manager.get_remote_workspaces().await.is_empty());
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
-
-    #[test]
-    fn mkdir_all_prefixes_expand_absolute_posix_path() {
-        assert_eq!(
-            sftp_mkdir_all_prefixes("/home/wgq/workspace/bot_detection/.openbitfun/bin"),
-            vec![
-                "/home".to_string(),
-                "/home/wgq".to_string(),
-                "/home/wgq/workspace".to_string(),
-                "/home/wgq/workspace/bot_detection".to_string(),
-                "/home/wgq/workspace/bot_detection/.openbitfun".to_string(),
-                "/home/wgq/workspace/bot_detection/.openbitfun/bin".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn mkdir_all_prefixes_collapse_redundant_separators() {
-        assert_eq!(
-            sftp_mkdir_all_prefixes("/home//wgq///project/"),
-            vec![
-                "/home".to_string(),
-                "/home/wgq".to_string(),
-                "/home/wgq/project".to_string(),
-            ]
-        );
-    }
-}
+mod tests;

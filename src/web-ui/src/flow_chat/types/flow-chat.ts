@@ -1,3 +1,4 @@
+import type { PublishedFigures, SessionLastTurn } from '@/shared/types/session-history';
 /**
  * Flow Chat type definitions
  * Supports mixed streaming output.
@@ -113,6 +114,27 @@ export interface FlowToolItem extends FlowItem {
   isParamsStreaming?: boolean;  // Params are streaming in.
   partialParams?: Record<string, any>;  // Partial params during streaming.
   _paramsBuffer?: string;  // Internal buffer for accumulated params.
+  /** Native OpenUI Lang stream, independent of tool-call JSON framing. */
+  _genUIStream?: {
+    messageId: string;
+    format: 'openui-lang';
+    content: string;
+    nextSeq: number;
+    appId?: string;
+    title?: string;
+    template?: string;
+    libraryId?: string;
+    libraryRevision?: number;
+    /** Buffered future deltas, keyed by sequence number. */
+    pending?: Record<string, {
+      text: string;
+      appId?: string;
+      title?: string;
+      template?: string;
+      libraryId?: string;
+      libraryRevision?: number;
+    }>;
+  };
 
   /**
    * Runtime re-attachment marker. This item was reconstructed from an
@@ -221,6 +243,7 @@ export interface ModelRound {
   providerId?: string;
   modelConfigId?: string;
   effectiveModelName?: string;
+  routing?: import('@/shared/types/session-history').ModelRoutingDecision;
   firstChunkMs?: number;
   firstVisibleOutputMs?: number;
   streamDurationMs?: number;
@@ -260,6 +283,7 @@ export interface AcpContextUsage {
 
 // Dialog turn: user input + full AI response across model rounds.
 export interface DialogTurn {
+  publishedFigures?: PublishedFigures;
   id: string;
   sessionId: string; // Used for event filtering.
   kind?: DialogTurnKind;
@@ -418,7 +442,6 @@ export interface Session {
   titleI18nKey?: string;
   titleI18nParams?: Record<string, unknown>;
   /** Host-assigned display slot, occupied only while this session has its default title. */
-  workspaceSessionNumber?: number;
   titleStatus?: 'generating' | 'generated' | 'failed';
   /**
    * In-memory canonical working set for this session.
@@ -601,6 +624,13 @@ export interface Session {
   /** Result identity from a lightweight summary that may precede transcript hydration. */
   unreadCompletionTurnId?: string;
   unreadCompletionGeneration?: number;
+  /**
+   * The host's own record of the unread result (its `unreadCompletionTarget`
+   * or last turn). A read receipt must name this exact result or the host
+   * keeps the session unread, so it survives until the receipt is sent even
+   * when the transcript was never loaded.
+   */
+  unreadCompletionReceipt?: SessionLastTurn;
 
   /**
    * Set when a session requires user attention while not the active session.
@@ -631,6 +661,13 @@ export interface Session {
 
   /** Transient UI session backed by a real agent session. */
   agentBackedTransient?: boolean;
+
+  /**
+   * Created from a remote-driven event before this surface loaded the
+   * session. It adopts the host's persisted metadata when that arrives and
+   * never writes its own placeholder title over the persisted one.
+   */
+  externalPlaceholder?: boolean;
 }
 
 export interface SessionConfig {
@@ -638,6 +675,8 @@ export interface SessionConfig {
   modelPoolId?: string;
   /** Draft-only intent, committed after the runtime session is created. */
   modelPoolSelectionPending?: boolean;
+  /** Draft-only user override; inherited/default previews never set this flag. */
+  btwModelSelectionExplicit?: boolean;
   modelPoolBinding?: import('@/infrastructure/api/service-api/ModelPoolAPI').ModelPoolBinding;
   /** Explicit reasoning preset for the next turn; omitted means model default. */
   reasoningPreset?: string;
@@ -708,6 +747,8 @@ export interface QueuedComposerDraft {
 }
 
 export interface QueuedMessage {
+  /** Reserved execution identity; absent in older persisted queues. */
+  turnId?: string;
   id: string;
   sessionId: string;
   /** Rendered content sent to the model (may equal `displayMessage`). */

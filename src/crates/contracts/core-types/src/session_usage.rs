@@ -27,6 +27,18 @@ pub struct SessionUsageReport {
     pub coverage: UsageCoverage,
     pub time: UsageTimeBreakdown,
     pub tokens: UsageTokenBreakdown,
+    /// Estimated composition of the latest recorded model request, not cumulative usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<UsageContextBreakdown>,
+    /// Opt-in current-context estimate. Absence identifies older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_estimate: Option<UsageContextEstimate>,
+    /// Latest cached system message, returned only for an explicit preview request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_preview: Option<UsageSystemPromptPreview>,
+    /// One explicitly requested category from the latest host-owned request snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_preview: Option<UsageContextPreview>,
     #[serde(default)]
     pub models: Vec<UsageModelBreakdown>,
     #[serde(default)]
@@ -37,6 +49,76 @@ pub struct SessionUsageReport {
     #[serde(default)]
     pub slowest: Vec<UsageSlowSpan>,
     pub privacy: UsagePrivacy,
+}
+
+/// The current session cache, not a historical request snapshot or reconstructed template.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSystemPromptPreview {
+    pub content: String,
+    pub cached_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub enum UsageContextCategory {
+    SystemPrompt,
+    ToolDefinitions,
+    Rules,
+    Skills,
+    McpTools,
+    SubagentDefinitions,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageContextPreview {
+    pub category: UsageContextCategory,
+    pub content: String,
+    pub captured_at: u64,
+}
+
+/// Read-only inspection options; preview text requires explicit opt-in.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageContextEstimateRequest {
+    #[serde(default)]
+    pub include_contents: bool,
+    /// Skip cumulative accounting when opening the composer overview.
+    #[serde(default)]
+    pub context_only: bool,
+}
+
+/// A single query's view of the current effective context, never persisted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageContextEstimate {
+    pub captured_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition: Option<UsageContextBreakdown>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub contents: std::collections::BTreeMap<UsageContextCategory, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+}
+
+/// Numeric-only prompt estimates produced by the executing runtime.
+/// Shared by current inspection and legacy request snapshots.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageContextBreakdown {
+    pub system_prompt: u64,
+    pub tool_definitions: u64,
+    pub rules: u64,
+    pub skills: u64,
+    pub mcp_tools: u64,
+    pub subagent_definitions: u64,
+    pub summarized_conversation: u64,
+    pub conversation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -418,6 +500,10 @@ impl SessionUsageReport {
                 cache_coverage: UsageCacheCoverage::Unavailable,
                 cache_hit_rate: None,
             },
+            context: None,
+            context_estimate: None,
+            system_prompt_preview: None,
+            context_preview: None,
             models: vec![],
             tools: vec![],
             files: UsageFileBreakdown {

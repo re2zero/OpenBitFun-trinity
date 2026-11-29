@@ -5,7 +5,6 @@ pub(super) enum BuiltinSkillGroup {
     MiniApp,
     Creation,
     ComputerUse,
-    Canvas,
     Debugging,
     Coordination,
     Planning,
@@ -19,7 +18,6 @@ impl BuiltinSkillGroup {
             Self::MiniApp => "miniapp",
             Self::Creation => "creation",
             Self::ComputerUse => "computer-use",
-            Self::Canvas => "canvas",
             Self::Debugging => "debugging",
             Self::Coordination => "coordination",
             Self::Planning => "planning",
@@ -39,23 +37,7 @@ pub(super) const BUILTIN_SKILL_SPECS: &[BuiltinSkillSpec] = &[
         group: BuiltinSkillGroup::ComputerUse,
     },
     BuiltinSkillSpec {
-        dir_name: "agent-eval-canvas",
-        group: BuiltinSkillGroup::Canvas,
-    },
-    BuiltinSkillSpec {
-        dir_name: "docs-canvas",
-        group: BuiltinSkillGroup::Canvas,
-    },
-    BuiltinSkillSpec {
-        dir_name: "openbitfun-canvas",
-        group: BuiltinSkillGroup::Canvas,
-    },
-    BuiltinSkillSpec {
         dir_name: "create-agent",
-        group: BuiltinSkillGroup::Meta,
-    },
-    BuiltinSkillSpec {
-        dir_name: "create-openbitfun-skin",
         group: BuiltinSkillGroup::Meta,
     },
     BuiltinSkillSpec {
@@ -83,16 +65,24 @@ pub(super) const BUILTIN_SKILL_SPECS: &[BuiltinSkillSpec] = &[
         group: BuiltinSkillGroup::MiniApp,
     },
     BuiltinSkillSpec {
+        dir_name: "visualize",
+        group: BuiltinSkillGroup::Creation,
+    },
+    BuiltinSkillSpec {
         dir_name: "openbitfun-frontend-dev",
+        group: BuiltinSkillGroup::Creation,
+    },
+    BuiltinSkillSpec {
+        dir_name: "generate-image",
+        group: BuiltinSkillGroup::Creation,
+    },
+    BuiltinSkillSpec {
+        dir_name: "openbitfun-skin-designer",
         group: BuiltinSkillGroup::Creation,
     },
     BuiltinSkillSpec {
         dir_name: "ppt-design",
         group: BuiltinSkillGroup::Office,
-    },
-    BuiltinSkillSpec {
-        dir_name: "pr-review-canvas",
-        group: BuiltinSkillGroup::Canvas,
     },
     BuiltinSkillSpec {
         dir_name: "writing-skills",

@@ -1,177 +1,100 @@
-import { Button, Textarea } from '@openbitfun/ui';
-import React from 'react';
-import { Code2, RotateCcw, Save } from 'lucide-react';
-import { useTranslation } from 'react-i18next';
+import React, { useState } from 'react';
+import { useI18n } from '@/infrastructure/i18n';
+import {
+  type GenerativeWidgetOrigin,
+} from '@/flow_chat/utils/generativeWidgetProjection';
+import { useGenerativeWidgetProjection } from '@/flow_chat/hooks/useGenerativeWidgetProjection';
+import GenUIApplication from '@/tools/generative-ui/GenUIApplication';
+import { isGenUIAppEnvelope, type GenUIAppEnvelope, type GenUIAppState } from '@/tools/generative-ui/genUITypes';
+import { resolveGenUIInteractionState } from '@/tools/generative-ui/genUIInteractionState';
+import type { GenUIVerification } from '@/tools/generative-ui/genUIVerification';
+import { genUIContentKey } from '@/tools/generative-ui/genUIState';
 import './GenerativeWidgetPanel.scss';
 
 export interface GenerativeWidgetPanelProps {
-  title?: string;
-  widgetId?: string;
-  widgetCode?: string;
-  onWidgetCodePersist?: (widgetCode: string) => Promise<void> | void;
+  app?: GenUIAppEnvelope;
+  appState?: GenUIAppState;
+  origin?: GenerativeWidgetOrigin;
+  presentation?: 'panel' | 'inline';
+  onExpand?: (value: { origin: GenerativeWidgetOrigin; app: GenUIAppEnvelope; appState?: GenUIAppState; widgetId: string }) => void;
 }
 
-const AUTO_SAVE_DELAY_MS = 600;
-
 export const GenerativeWidgetPanel: React.FC<GenerativeWidgetPanelProps> = ({
-  widgetCode,
-  onWidgetCodePersist,
+  app: suppliedApp,
+  appState: suppliedState,
+  origin,
+  presentation = 'panel',
+  onExpand,
 }) => {
-  const { t } = useTranslation('flow-chat');
-  const [draftCode, setDraftCode] = React.useState(widgetCode ?? '');
-  const [saveState, setSaveState] = React.useState<'saved' | 'saving' | 'unsaved' | 'error'>('saved');
-  const [saveError, setSaveError] = React.useState<string | null>(null);
-  const savedCodeRef = React.useRef(widgetCode ?? '');
+  const { t } = useI18n('flow-chat');
+  const projection = useGenerativeWidgetProjection(origin);
+  const app = origin ? projection?.app : (isGenUIAppEnvelope(suppliedApp) ? suppliedApp : undefined);
+  const appState = origin ? projection?.appState : suppliedState;
+  const [verification,setVerification]=useState<GenUIVerification>();
+  const interactionState = resolveGenUIInteractionState({
+    app,
+    toolStatus: projection?.status,
+    isStreaming: projection?.isStreaming,
+    isFailed: projection?.isFailed,
+    isCancelled: projection?.status === 'cancelled',
+    isRejected: projection?.status === 'rejected',
+    ownerReady: true,
+    ownerError: projection?.readOnlyReason,
+    deliveryAccepted: false,
+    requiresDelivery: false,
+  });
+  const terminalStatus = t(`toolCards.generativeUI.state.${interactionState}`);
+  const showToolbar = presentation === 'panel' || Boolean(projection?.origin && onExpand);
 
-  React.useEffect(() => {
-    const externalCode = widgetCode ?? '';
-    if (externalCode === savedCodeRef.current || draftCode !== savedCodeRef.current) {
-      return;
-    }
-
-    savedCodeRef.current = externalCode;
-    setDraftCode(externalCode);
-    setSaveState('saved');
-    setSaveError(null);
-  }, [draftCode, widgetCode]);
-
-  const persistWidgetCode = React.useCallback(async (nextCode: string) => {
-    if (nextCode === savedCodeRef.current) {
-      setSaveState('saved');
-      setSaveError(null);
-      return;
-    }
-
-    setSaveState('saving');
-    setSaveError(null);
-
-    try {
-      await onWidgetCodePersist?.(nextCode);
-      savedCodeRef.current = nextCode;
-      setSaveState('saved');
-    } catch (error) {
-      setSaveState('error');
-      setSaveError(error instanceof Error ? error.message : t('toolCards.generativeUI.saveError'));
-    }
-  }, [onWidgetCodePersist, t]);
-
-  React.useEffect(() => {
-    if (draftCode === savedCodeRef.current) {
-      if (saveState !== 'saving' && saveState !== 'error') {
-        setSaveState('saved');
-      }
-      return;
-    }
-
-    setSaveState(current => (current === 'saving' ? current : 'unsaved'));
-    const timer = window.setTimeout(() => {
-      void persistWidgetCode(draftCode);
-    }, AUTO_SAVE_DELAY_MS);
-
-    return () => window.clearTimeout(timer);
-  }, [draftCode, persistWidgetCode, saveState]);
-
-  const handleReset = React.useCallback(() => {
-    setDraftCode(savedCodeRef.current);
-    setSaveState('saved');
-    setSaveError(null);
-  }, []);
-
-  const handleSaveNow = React.useCallback(() => {
-    void persistWidgetCode(draftCode);
-  }, [draftCode, persistWidgetCode]);
-
-  const saveLabel = React.useMemo(() => {
-    switch (saveState) {
-      case 'saving':
-        return t('toolCards.generativeUI.saving');
-      case 'unsaved':
-        return t('toolCards.generativeUI.unsaved');
-      case 'error':
-        return t('toolCards.generativeUI.saveFailed');
-      case 'saved':
-      default:
-        return t('toolCards.generativeUI.savedToSession');
-    }
-  }, [saveState, t]);
-
-  if (!draftCode) {
+  if (projection?.isFailed || projection?.status === 'rejected') return null;
+  const currentVerification = app && verification?.definitionKey === genUIContentKey(app) ? verification : undefined;
+  const source=app && 'source' in app ? app.source:undefined;
+  const unknownVersion=!!app && app.schemaVersion!==2;
+  const fatalRender=unknownVersion || currentVerification?.render==='failed';
+  const archivedSource=source && typeof source==='object' && 'content' in source && typeof source.content==='string'?source.content:JSON.stringify(app,null,2);
+  if (app) {
     return (
-      <div className="openbitfun-generative-widget-panel openbitfun-generative-widget-panel--empty" data-openbitfun-component="generative-widget" data-openbitfun-part="empty" data-openbitfun-state="empty">
-        <div className="openbitfun-generative-widget-panel__empty-copy">
-          {t('toolCards.generativeUI.empty')}
-        </div>
+      <div
+        className={`openbitfun-generative-widget-panel openbitfun-generative-widget-panel--app openbitfun-generative-widget-panel--${presentation}`}
+        data-openbitfun-component="generative-widget"
+        data-openbitfun-part="application"
+        data-openbitfun-state={interactionState}
+      >
+        {showToolbar && !fatalRender ? <div className="openbitfun-generative-widget-panel__toolbar" data-openbitfun-component="generative-widget" data-openbitfun-part="toolbar">
+          <span className="openbitfun-generative-widget-panel__title">{app.title}</span>
+          <span className="openbitfun-generative-widget-panel__status" role="status" aria-live="polite">{terminalStatus}</span>
+          {presentation === 'inline' && projection?.origin && onExpand ? <button
+            type="button"
+            className="openbitfun-generative-widget-panel__expand"
+            onClick={() => onExpand({ origin: projection.origin, app, appState, widgetId: projection.widgetId })}
+            aria-label="Open expanded GenUI view"
+          >↗</button> : null}
+        </div> : null}
+        {projection?.readOnlyReason ? <p role="status">{projection.readOnlyReason}</p> : null}
+        {fatalRender && <details><summary>{app.title}</summary><pre>{archivedSource}</pre></details>}
+        <fieldset disabled hidden={fatalRender} className="openbitfun-generative-widget-panel__app" data-openbitfun-component="generative-widget" data-openbitfun-part="app">
+          {!unknownVersion && <GenUIApplication
+            key={JSON.stringify([projection?.origin ?? origin, app.id])}
+            definition={app}
+            streaming={projection?.isStreaming}
+            initialState={appState}
+            onVerification={setVerification}
+          />}
+        </fieldset>
       </div>
     );
   }
 
   return (
-    <div className="openbitfun-generative-widget-panel" data-openbitfun-component="generative-widget" data-openbitfun-part="root">
-      <div className="openbitfun-generative-widget-panel__toolbar" data-openbitfun-component="generative-widget" data-openbitfun-part="toolbar">
-        <div className="openbitfun-generative-widget-panel__toolbar-meta" data-openbitfun-component="generative-widget" data-openbitfun-part="toolbarMeta">
-          <span className={`openbitfun-generative-widget-panel__save-state openbitfun-generative-widget-panel__save-state--${saveState}`}>
-            {saveLabel}
-          </span>
-        </div>
-        <div className="openbitfun-generative-widget-panel__toolbar-actions" data-openbitfun-component="generative-widget" data-openbitfun-part="toolbarActions">
-          <Button
-            variant="outline"
-            size="sm"
-            leadingIcon={<RotateCcw size={14} />}
-            onClick={handleReset}
-            disabled={draftCode === savedCodeRef.current}
-          >
-            {t('toolCards.generativeUI.reset')}
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            leadingIcon={<Save size={14} />}
-            loading={saveState === 'saving'}
-            onClick={handleSaveNow}
-            disabled={draftCode === savedCodeRef.current}
-          >
-            {t('toolCards.generativeUI.saveNow')}
-          </Button>
-        </div>
-      </div>
-
-      <div className="openbitfun-generative-widget-panel__workspace" data-openbitfun-component="generative-widget" data-openbitfun-part="workspace">
-        <section className="openbitfun-generative-widget-panel__pane openbitfun-generative-widget-panel__pane--editor" data-openbitfun-component="generative-widget" data-openbitfun-part="editorPane">
-          <div className="openbitfun-generative-widget-panel__pane-header" data-openbitfun-component="generative-widget" data-openbitfun-part="paneHeader">
-            <span className="openbitfun-generative-widget-panel__pane-title">
-              <Code2 size={14} />
-              <span>{t('toolCards.generativeUI.source')}</span>
-            </span>
-          </div>
-          <Textarea
-            className="openbitfun-generative-widget-panel__editor-field"
-            font="mono"
-            layout="fill"
-            resize="none"
-            data-openbitfun-component="generative-widget"
-            data-openbitfun-part="editor"
-            value={draftCode}
-            onValueChange={(value) => {
-              setDraftCode(value);
-              if (saveState === 'error') {
-                setSaveState('unsaved');
-                setSaveError(null);
-              }
-            }}
-            spellCheck={false}
-            aria-label={t('toolCards.generativeUI.source')}
-          />
-        </section>
-      </div>
-
-      {saveError && (
-        <div className="openbitfun-generative-widget-panel__error" data-openbitfun-component="generative-widget" data-openbitfun-part="error">
-          {saveError}
-        </div>
-      )}
+    <div className="openbitfun-generative-widget-panel openbitfun-generative-widget-panel--empty"
+      data-openbitfun-component="generative-widget" data-openbitfun-part="empty"
+      data-openbitfun-state={interactionState}>
+      {interactionState === 'starting' ? <div className="openbitfun-generative-widget-panel__skeleton" aria-label={terminalStatus} aria-busy="true">
+        <span /><span /><span />
+      </div> : <div className="openbitfun-generative-widget-panel__empty-copy">
+        {projection?.readOnlyReason ?? terminalStatus}
+      </div>}
     </div>
   );
 };
-
 export default GenerativeWidgetPanel;

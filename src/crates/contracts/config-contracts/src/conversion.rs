@@ -84,6 +84,13 @@ impl TryFrom<AIModelConfig> for AIConfig {
             ));
         }
 
+        if other.max_images_per_request == Some(0) {
+            return Err(format!(
+                "Model '{}' max_images_per_request must be greater than 0",
+                other.name
+            ));
+        }
+
         let custom_request_body = if let Some(body_str) = other
             .custom_request_body
             .as_deref()
@@ -102,6 +109,12 @@ impl TryFrom<AIModelConfig> for AIConfig {
         } else {
             None
         };
+
+        crate::normalization::validate_image_budget_request_body(
+            other.max_images_per_request,
+            custom_request_body.as_ref(),
+        )
+        .map_err(|error| format!("Model '{}' {error}", other.name))?;
 
         let request_url = other
             .request_url
@@ -155,6 +168,7 @@ impl TryFrom<AIModelConfig> for AIConfig {
             format: other.provider.clone(),
             context_window,
             max_tokens: Some(max_tokens),
+            max_images_per_request: other.max_images_per_request,
             temperature: other.temperature,
             top_p: other.top_p,
             inline_think_in_text: other.inline_think_in_text,
@@ -163,6 +177,9 @@ impl TryFrom<AIModelConfig> for AIConfig {
             skip_ssl_verify: other.skip_ssl_verify,
             custom_request_body,
             custom_request_body_mode: other.custom_request_body_mode,
+            responses: matches!(other.provider.as_str(), "response" | "responses")
+                .then_some(other.responses.or(other.responses_defaults))
+                .flatten(),
         })
     }
 }
@@ -171,6 +188,39 @@ impl TryFrom<AIModelConfig> for AIConfig {
 mod tests {
     use super::{resolve_request_url, AIConfig};
     use crate::types::{AIModelConfig, ModelCapability, ModelCategory};
+
+    #[test]
+    fn responses_settings_preserve_legacy_defaults_and_model_overrides() {
+        use openbitfun_core_types::responses::{
+            ResponsesContextMode, ResponsesRequestSettings, ResponsesTransport,
+        };
+        let legacy = AIModelConfig::default();
+        let old = serde_json::to_value(&legacy).unwrap();
+        assert!(old.get("responses").is_none());
+        assert!(old.get("responses_defaults").is_none());
+        let restored: AIModelConfig = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&restored).unwrap(), old);
+        assert!(AIConfig::try_from(restored).unwrap().responses.is_none());
+        let mut model = legacy;
+        model.provider = "responses".into();
+        let provider = ResponsesRequestSettings {
+            transport: ResponsesTransport::Websocket,
+            context: ResponsesContextMode::Incremental,
+        };
+        model.responses_defaults = Some(provider);
+        assert_eq!(
+            AIConfig::try_from(model.clone()).unwrap().responses,
+            Some(provider)
+        );
+        model.responses = Some(ResponsesRequestSettings::default());
+        assert_eq!(
+            AIConfig::try_from(model.clone()).unwrap().responses,
+            model.responses
+        );
+        model.responses = Some(provider);
+        model.provider = "anthropic".into();
+        assert!(AIConfig::try_from(model).unwrap().responses.is_none());
+    }
 
     #[test]
     fn resolves_openai_request_url() {
@@ -251,6 +301,7 @@ mod tests {
             api_key: "key".to_string(),
             context_window: Some(128000),
             max_tokens: Some(4096),
+            max_images_per_request: None,
             temperature: None,
             top_p: None,
             enabled: true,
@@ -265,6 +316,8 @@ mod tests {
             skip_ssl_verify: false,
             custom_request_body: None,
             custom_request_body_mode: None,
+            responses: None,
+            responses_defaults: None,
             auth: Default::default(),
             channel_routing: None,
         }
@@ -274,6 +327,90 @@ mod tests {
     fn missing_reasoning_default_does_not_change_runtime_config() {
         let config = AIConfig::try_from(base_model_config()).expect("conversion should succeed");
         assert_eq!(config.model, "test-model");
+    }
+
+    #[test]
+    fn image_budget_preserves_legacy_payloads_and_runtime_round_trips() {
+        let legacy_payload = serde_json::to_value(base_model_config()).unwrap();
+        assert!(legacy_payload.get("max_images_per_request").is_none());
+        let legacy: AIModelConfig = serde_json::from_value(legacy_payload.clone()).unwrap();
+        assert_eq!(legacy.max_images_per_request, None);
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), legacy_payload);
+        let fingerprint = crate::types::model_runtime_binding_fingerprint(&legacy);
+        let mut limited = legacy.clone();
+        limited.max_images_per_request = Some(3);
+        let saved = serde_json::to_value(&limited).unwrap();
+        assert_eq!(saved["max_images_per_request"], 3);
+        let loaded: AIModelConfig = serde_json::from_value(saved).unwrap();
+        let runtime = AIConfig::try_from(loaded).unwrap();
+        assert_eq!(runtime.max_images_per_request, Some(3));
+        let runtime_payload = serde_json::to_value(runtime).unwrap();
+        let restored: AIConfig = serde_json::from_value(runtime_payload).unwrap();
+        assert_eq!(restored.max_images_per_request, Some(3));
+        assert_ne!(
+            crate::types::model_runtime_binding_fingerprint(&limited),
+            fingerprint
+        );
+        limited.max_images_per_request = None;
+        assert_eq!(
+            crate::types::model_runtime_binding_fingerprint(&limited),
+            fingerprint
+        );
+
+        let runtime = AIConfig::try_from(legacy).unwrap();
+        let payload = serde_json::to_value(runtime).unwrap();
+        assert!(payload.get("max_images_per_request").is_none());
+        let restored: AIConfig = serde_json::from_value(payload).unwrap();
+        assert_eq!(restored.max_images_per_request, None);
+    }
+
+    #[test]
+    fn image_budget_rejects_zero_without_discarding_model_configuration() {
+        let mut model = base_model_config();
+        model.max_images_per_request = Some(0);
+        assert!(crate::normalization::validate_model_config(&model, 0)
+            .unwrap_err()
+            .contains("max_images_per_request"));
+        assert!(AIConfig::try_from(model.clone())
+            .unwrap_err()
+            .contains("max_images_per_request"));
+        let mut config = crate::GlobalConfig::default();
+        config.ai.models.push(model.clone());
+        crate::normalization::recover_persisted_config(&mut config);
+        assert_eq!(config.ai.models.len(), 1);
+        assert!(!config.ai.models[0].enabled);
+        assert_eq!(config.ai.models[0].api_key, model.api_key);
+        assert_eq!(config.ai.models[0].max_images_per_request, Some(0));
+    }
+
+    #[test]
+    fn image_budget_rejects_wire_message_overrides_but_keeps_other_custom_options() {
+        for key in ["messages", "input", "contents"] {
+            let mut model = base_model_config();
+            model.custom_request_body = Some(serde_json::json!({key: []}).to_string());
+            assert!(
+                AIConfig::try_from(model.clone()).is_ok(),
+                "legacy override: {key}"
+            );
+            model.max_images_per_request = Some(3);
+            assert!(crate::normalization::validate_model_config(&model, 0)
+                .unwrap_err()
+                .contains("custom_request_body"));
+            assert!(AIConfig::try_from(model)
+                .unwrap_err()
+                .contains("custom_request_body"));
+        }
+        let mut model = base_model_config();
+        model.max_images_per_request = Some(3);
+        model.custom_request_body = Some(r#"{"temperature":0.2}"#.into());
+        assert!(crate::normalization::validate_model_config(&model, 0).is_ok());
+        assert_eq!(
+            AIConfig::try_from(model)
+                .unwrap()
+                .custom_request_body
+                .unwrap()["temperature"],
+            0.2
+        );
     }
 
     #[test]
@@ -326,14 +463,16 @@ mod tests {
     }
 
     #[test]
-    fn derives_the_largest_output_tier_within_one_quarter_of_context() {
+    fn derives_the_largest_output_tier_within_one_quarter_of_context_with_64k_context_gate() {
         for (context_window, expected_max_tokens) in [
             (32_000, 8_000),
             (48_000, 8_000),
             (64_000, 16_000),
             (128_000, 32_000),
             (128_128, 32_000),
-            (256_000, 64_000),
+            (256_000, 32_000),
+            (399_999, 32_000),
+            (400_000, 64_000),
             (1_000_000, 64_000),
         ] {
             let mut model = base_model_config();

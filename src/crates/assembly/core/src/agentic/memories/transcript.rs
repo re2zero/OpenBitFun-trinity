@@ -344,6 +344,7 @@ mod tests {
 
     fn base_turn(user_content: &str) -> DialogTurnData {
         DialogTurnData {
+            published_figures: Default::default(),
             turn_id: "turn_1".to_string(),
             turn_index: 0,
             session_id: "session_1".to_string(),
@@ -387,6 +388,7 @@ mod tests {
             provider_id: None,
             model_config_id: None,
             effective_model_name: None,
+            routing: None,
             first_chunk_ms: None,
             first_visible_output_ms: None,
             stream_duration_ms: None,

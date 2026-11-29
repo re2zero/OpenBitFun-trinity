@@ -1,3 +1,5 @@
+import type { GlobalSkillSettings } from '@/infrastructure/config/types';
+import { classifyPeerHostRefusal } from '@/infrastructure/peer-device/peerHostRefusal';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useTranslation } from 'react-i18next';
@@ -7,6 +9,7 @@ import { getActiveSurfaceScope, onSurfaceActivated } from '@/infrastructure/peer
 import type { SkillInfo, SkillLevel, SkillValidationResult, SkillScanDiagnostic } from '@/infrastructure/config/types';
 import { canDeleteSkill, isOpenBitFunManagedSkill, getSkillOriginSourceId, getSkillSourceLabel } from '@/infrastructure/config/skillSourcePresentation';
 import { useWorkspaceManagerSync } from '@/infrastructure/hooks/useWorkspaceManagerSync';
+import { isRemoteWorkspace as workspaceIsRemote, type WorkspaceInfo } from '@/shared/types';
 import { useNotification } from '@/shared/notification-system';
 import { createLogger } from '@/shared/utils/logger';
 import type { InstalledFilter } from '../skillsSceneStore';
@@ -22,6 +25,8 @@ function installedSkillGroup(skill: SkillInfo): InstalledFilter {
 }
 
 interface UseInstalledSkillsOptions {
+  workspace?: WorkspaceInfo;
+  initialLevel?: SkillLevel;
   searchQuery: string;
   activeFilter: InstalledFilter;
   enabled?: boolean;
@@ -31,11 +36,17 @@ export function useInstalledSkills({
   searchQuery,
   activeFilter,
   enabled = true,
+  workspace: targetWorkspace,
+  initialLevel = 'user',
 }: UseInstalledSkillsOptions) {
   const { t } = useTranslation('scenes/skills');
   const notification = useNotification();
   const { warning: notifyScanWarning, info: notifyScanInfo } = notification;
-  const { workspace, workspacePath, hasWorkspace, isRemoteWorkspace } = useWorkspaceManagerSync();
+  const current = useWorkspaceManagerSync();
+  const workspace = targetWorkspace ?? current.workspace;
+  const workspacePath = targetWorkspace ? targetWorkspace.rootPath : current.workspacePath;
+  const hasWorkspace = targetWorkspace ? true : current.hasWorkspace;
+  const isRemoteWorkspace = targetWorkspace ? workspaceIsRemote(targetWorkspace) : current.isRemoteWorkspace;
 
   const scope = useSyncExternalStore(onSurfaceActivated, getActiveSurfaceScope, getActiveSurfaceScope);
   const [loadedContextKey, setLoadedContextKey] = useState<string | null>(null);
@@ -44,16 +55,19 @@ export function useInstalledSkills({
   const [loadedDiagnosticsAvailable, setDiagnosticsAvailable] = useState(true);
   const [globallyDisabledSkillKeys, setGloballyDisabledSkillKeys] = useState<Set<string>>(new Set());
   const [directManagementSupported, setDirectManagementSupported] = useState(false);
+  /** Version 0: the host lists Skills but refuses every availability change. */
+  const [skillSettingsReadOnly, setSkillSettingsReadOnly] = useState(false);
   const [savingGlobalSkillKey, setSavingGlobalSkillKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [formLevel, setFormLevel] = useState<SkillLevel>('user');
+  const [formLevel, setFormLevel] = useState<SkillLevel>(initialLevel);
   const [formPath, setFormPath] = useState('');
   const [validationResult, setValidationResult] = useState<SkillValidationResult | null>(null);
   const [isValidating, setIsValidating] = useState(false);
   const [isAdding, setIsAdding] = useState(false);
   const loadRequestIdRef = useRef(0);
+  const loadedContextKeyRef = useRef<string | null>(null);
   const lastScanFeedbackKeyRef = useRef<string | null>(null);
   const validationRequestIdRef = useRef(0);
   const capabilityKey = scope.key(scope.epoch, String(enabled), workspace?.id, String(isRemoteWorkspace));
@@ -83,7 +97,7 @@ export function useInstalledSkills({
     capabilityRef.current.enabled && capabilityRef.current.epoch === epoch
   ), []);
 
-  const loadSkills = useCallback(async (forceRefresh?: boolean) => {
+  const loadSkills = useCallback(async (forceRefresh?: boolean, options?: { background?: boolean }) => {
     const capabilityEpoch = currentCapabilityEpoch();
     if (capabilityEpoch === null) {
       return;
@@ -91,23 +105,30 @@ export function useInstalledSkills({
     const requestId = ++loadRequestIdRef.current;
 
     try {
-      setLoading(true);
+      setLoading(!(options?.background && loadedContextKeyRef.current === capabilityRef.current.key));
       setError(null);
       const [list, globalSettings] = await Promise.all([
         configAPI.getSkillScanReport({
           forceRefresh,
           workspaceId: workspace?.id,
         }),
-        configAPI.getGlobalSkillSettings(isRemoteWorkspace ? undefined : workspace?.id),
+        configAPI.getGlobalSkillSettings(isRemoteWorkspace ? undefined : workspace?.id).catch((error: unknown): GlobalSkillSettings => {
+          // Availability settings are optional here: a host that refuses them can
+          // still list its Skills, only without direct management.
+          if (!classifyPeerHostRefusal(error)) throw error;
+          return { directSkillManagementVersion: 0, globallyDisabledUserSkillKeys: [], globallyDisabledProjectSkillKeys: [] };
+        }),
       ]);
       if (requestId !== loadRequestIdRef.current || !capabilityIsCurrent(capabilityEpoch)) {
         return;
       }
       setLoadedContextKey(capabilityRef.current.key);
+      loadedContextKeyRef.current = capabilityRef.current.key;
       setSkills(list.skills);
       setDiagnostics(list.diagnostics);
       setDiagnosticsAvailable(list.diagnosticsAvailable);
       setDirectManagementSupported(!isRemoteWorkspace && globalSettings.directSkillManagementVersion === 1);
+      setSkillSettingsReadOnly(globalSettings.directSkillManagementVersion === 0);
       setGloballyDisabledSkillKeys(new Set([
         ...globalSettings.globallyDisabledUserSkillKeys,
         ...(!isRemoteWorkspace ? globalSettings.globallyDisabledProjectSkillKeys ?? [] : []),
@@ -183,6 +204,7 @@ export function useInstalledSkills({
     setIsValidating(false);
     setIsAdding(false);
     if (!enabled) {
+      loadedContextKeyRef.current = null;
       setSkills([]);
       setDiagnostics([]);
       setDiagnosticsAvailable(true);
@@ -265,9 +287,9 @@ export function useInstalledSkills({
 
   const resetForm = useCallback(() => {
     setFormPath('');
-    setFormLevel('user');
+    setFormLevel(initialLevel);
     setValidationResult(null);
-  }, []);
+  }, [initialLevel]);
 
   const handleAdd = useCallback(async () => {
     const capabilityEpoch = currentCapabilityEpoch();
@@ -363,8 +385,9 @@ export function useInstalledSkills({
   }, [capabilityIsCurrent, currentCapabilityEpoch, loadSkills, notification, t, workspace?.id]);
 
   const canToggleSkill = useCallback((skill: SkillInfo) => (
-    directManagementSupported || (skill.level === 'user' && isOpenBitFunManagedSkill(skill))
-  ), [directManagementSupported]);
+    !skillSettingsReadOnly
+      && (directManagementSupported || (skill.level === 'user' && isOpenBitFunManagedSkill(skill)))
+  ), [directManagementSupported, skillSettingsReadOnly]);
 
   const handleGlobalSkillToggle = useCallback(async (skill: SkillInfo, enabled: boolean) => {
     const capabilityEpoch = currentCapabilityEpoch();
