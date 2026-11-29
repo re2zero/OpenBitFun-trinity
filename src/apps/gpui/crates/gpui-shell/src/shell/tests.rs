@@ -2483,6 +2483,75 @@ fn tasks_page_keeps_a_scroll_extent_for_long_content(cx: &mut gpui_kit::TestAppC
     );
 }
 
+/// R0-12: the the-host workbench scene projects the fixture ledger snapshot
+/// onto the case-card five facts — case id, state, next action, verification
+/// badge, PR link — and lays out the standing orders and the blacklist. The
+/// selectors are the frame pass's assertion handles, so pin them here too.
+#[gpui_kit::test]
+fn the_host_page_renders_the_case_card_five_facts(cx: &mut gpui_kit::TestAppContext) {
+    install_shell_globals(cx);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut window = cx.add_empty_window();
+    let shell = window.update(|window, cx| cx.new(|cx| ShellWindow::new(tx, rx, window, cx)));
+
+    window.update(|_window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.tabs.open(TabKind::Scene(tabs::SceneId::TheHost));
+            cx.notify();
+        });
+    });
+    let shell_for_draw = shell.clone();
+    window.draw(
+        point(px(0.), px(0.)),
+        size(px(1200.), px(1200.)),
+        move |_, _| shell_for_draw.into_any_element(),
+    );
+    window.run_until_parked();
+
+    let bounds_of = |window: &mut gpui_kit::VisualTestContext, selector: &'static str| {
+        window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders on the workbench page"))
+    };
+
+    // The scene scrolls its card column (the blacklist alone is 17 rows).
+    let container = bounds_of(&mut window, "the-host-page");
+    let content = bounds_of(&mut window, "the-host-page-content");
+    assert!(
+        content.size.height > container.size.height,
+        "the workbench keeps a scroll extent: content height {} vs container height {}",
+        content.size.height,
+        container.size.height
+    );
+
+    // The five case-card facts, all on the active case row.
+    for selector in [
+        "the-host-case-CASE-0007",
+        "the-host-case-id-CASE-0007",
+        "the-host-case-state-CASE-0007",
+        "the-host-case-next-CASE-0007",
+        "the-host-case-verify-CASE-0007",
+        "the-host-case-pr-CASE-0007",
+    ] {
+        let bounds = bounds_of(&mut window, selector);
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+    // The reviewed case carries the fixture's PR link; the active case shows
+    // the explicit "not created" state instead of an empty cell.
+    bounds_of(&mut window, "the-host-case-pr-CASE-0006");
+
+    // Subject controls and the read-only safety surface.
+    bounds_of(&mut window, "the-host-duty-state");
+    bounds_of(&mut window, "scene-card-the-host-orders");
+    bounds_of(&mut window, "the-host-order-toggle-so-main-red");
+    bounds_of(&mut window, "the-host-order-toggle-so-weekly-summary");
+    bounds_of(&mut window, "scene-card-the-host-blacklist");
+    bounds_of(&mut window, "the-host-blacklist-entry-0");
+}
+
 /// G-P1: the scheduled-job dialog opens over the shell window (dialogs are
 /// window overlays, so this needs a real root-view frame) and prefills from
 /// the edited job through the window-owned inputs the save path reads.
@@ -5900,14 +5969,14 @@ fn attachment_payload_carries_a_self_contained_data_url() {
 }
 
 /// R1b sidebar nav over the R1a tab model: the row set is the desktop
-/// top-scene set in NavPanel order (assistant / tasks / mini-apps /
-/// extensions — the middle two degrade to honest empty-card scenes),
-/// and exactly one row lights up per active tab (Settings activates
-/// none — its own footer button keeps the raised variant). Files and
-/// git stay workbench panels that light no row; they live in the search
-/// palette. Insights has owned the fifth row since E4 batch ①. A
-/// session tab lights the Chat row; no tabs light it too (the resting
-/// empty state).
+/// top-scene set in NavPanel order (assistant / the-host / tasks / mini-apps
+/// / extensions — the last two degrade to honest empty-card scenes), and
+/// The-host's workbench is the R0-12 scene. Exactly one row lights up per
+/// active tab (Settings activates none — its own footer button keeps the
+/// raised variant). Files and git stay workbench panels that light no row;
+/// they live in the search palette. Insights has owned its row since E4
+/// batch ①. A session tab lights the Chat row; no tabs light it too (the
+/// resting empty state).
 #[test]
 fn nav_rows_map_active_state_to_tabs() {
     let actions = nav_actions();
@@ -5915,6 +5984,7 @@ fn nav_rows_map_active_state_to_tabs() {
         actions,
         vec![
             NavAction::Chat,
+            NavAction::TheHost,
             NavAction::Tasks,
             NavAction::MiniApps,
             NavAction::Extensions,
@@ -5928,6 +5998,7 @@ fn nav_rows_map_active_state_to_tabs() {
         TabKind::Scene(tabs::SceneId::Git),
         TabKind::Scene(tabs::SceneId::Insights),
         TabKind::Scene(tabs::SceneId::Tasks),
+        TabKind::Scene(tabs::SceneId::TheHost),
     ] {
         let kind_label = format!("{kind:?}");
         tabs.open(kind.clone());

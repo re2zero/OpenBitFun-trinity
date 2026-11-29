@@ -25,6 +25,9 @@ pub(crate) enum SceneId {
     Insights,
     Tasks,
     Files,
+    /// The-host workbench card (R0-12): the shell-side workboard projection.
+    /// R0 renders fixture data; the T14 integration feeds the real ledger.
+    TheHost,
     /// The desktop 小应用 scene; the shell has no MiniApp runtime, so the tab
     /// renders an honest empty card.
     MiniApps,
@@ -72,6 +75,13 @@ pub(crate) fn builtin_scenes() -> Vec<SceneDef> {
         SceneDef {
             id: Tasks,
             icon: IconName::Calendar,
+            in_nav: true,
+        },
+        SceneDef {
+            id: TheHost,
+            // Lucide `bot` — outside the kit default subset, embedded through
+            // the shell asset source like the other extra icons.
+            icon: IconName::Bot,
             in_nav: true,
         },
         SceneDef {
@@ -298,6 +308,7 @@ pub(crate) fn scene_title(id: SceneId, text: &ShellText) -> Option<&str> {
         SceneId::Tasks => Some(&text.tasks_title),
         SceneId::Files => Some(&text.files_title),
         SceneId::MiniApps => Some(&text.miniapps_title),
+        SceneId::TheHost => Some(&text.the_host_title),
         SceneId::Extensions => Some(&text.extensions_title),
         SceneId::External(_) => None,
     }
@@ -405,6 +416,7 @@ mod tests {
             SceneId::Insights,
             SceneId::Tasks,
             SceneId::Files,
+            SceneId::TheHost,
             SceneId::MiniApps,
             SceneId::Extensions,
         ];

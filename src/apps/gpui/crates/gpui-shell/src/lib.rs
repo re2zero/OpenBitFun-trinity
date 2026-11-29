@@ -25,5 +25,6 @@ pub mod shell;
 pub mod sleep_prevention;
 pub mod tabs;
 pub mod tasks;
+pub mod the_host;
 pub mod transcript;
 pub mod tray;

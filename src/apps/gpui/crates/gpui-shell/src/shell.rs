@@ -360,6 +360,13 @@ pub(crate) struct ShellWindow {
     pub(crate) insights: crate::insights::InsightsPageState,
     /// Scheduled-jobs page state (M14).
     pub(crate) tasks: crate::tasks::TasksPageState,
+    /// The-host workbench page state (R0-12): fixture-driven in R0; T14 wires
+    /// the real ledger projection.
+    pub(crate) the_host: crate::the_host::TheHostPageState,
+    /// One-shot automation hook (`OPENBITFUN_GPUI_THE_HOST_AUTOOPEN`): opens
+    /// the workbench scene once the runtime is ready, so the frame pass does
+    /// not depend on synthesized nav clicks.
+    the_host_auto_open: bool,
     /// Workspaces the switcher offers: the active one first, then this
     /// process's visits, then the shared core catalog.
     workspaces: Vec<WorkspaceChoice>,
@@ -683,6 +690,8 @@ impl ShellWindow {
             usage_report: None,
             insights: Default::default(),
             tasks: Default::default(),
+            the_host: Default::default(),
+            the_host_auto_open: std::env::var_os("OPENBITFUN_GPUI_THE_HOST_AUTOOPEN").is_some(),
             workspaces: Vec::new(),
             workspace_input,
             workspace_new_parent_input,
@@ -2361,6 +2370,10 @@ impl Render for ShellWindow {
                 self.git_auto_open = false;
                 self.toggle_git_view(window, cx);
             }
+            if self.the_host_auto_open {
+                self.the_host_auto_open = false;
+                self.tabs.open(TabKind::Scene(SceneId::TheHost));
+            }
             if let Some(session_id) = self.session_auto_open.take() {
                 if let Some(handle) = runtime::runtime_handle() {
                     handle.open_session(session_id, self.event_tx.clone());
@@ -2461,6 +2474,20 @@ impl Render for ShellWindow {
                     &self.tasks,
                     cx.entity().downgrade(),
                     &self.event_tx,
+                    &text,
+                    cx,
+                ))
+                .into_any_element(),
+            Some(TabKind::Scene(SceneId::TheHost)) => div()
+                .id("the-host-page")
+                .debug_selector(|| "the-host-page".to_string())
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_y_scroll()
+                .child(crate::the_host::render_page(
+                    &self.the_host,
+                    cx.entity().downgrade(),
                     &text,
                     cx,
                 ))

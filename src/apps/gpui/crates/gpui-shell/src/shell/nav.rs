@@ -12,6 +12,7 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NavAction {
     Chat,
+    TheHost,
     Tasks,
     MiniApps,
     Extensions,
@@ -22,6 +23,7 @@ impl NavAction {
     pub(super) fn icon(self) -> IconName {
         match self {
             NavAction::Chat => IconName::Sparkles,
+            NavAction::TheHost => IconName::Bot,
             NavAction::Tasks => IconName::Calendar,
             NavAction::MiniApps => IconName::LayoutDashboard,
             NavAction::Extensions => IconName::Puzzle,
@@ -37,6 +39,7 @@ impl NavAction {
             NavAction::Chat => tabs
                 .active_kind()
                 .is_none_or(|kind| matches!(kind, TabKind::Session(_))),
+            NavAction::TheHost => tabs.active_kind() == Some(&TabKind::Scene(SceneId::TheHost)),
             NavAction::Tasks => tabs.active_kind() == Some(&TabKind::Scene(SceneId::Tasks)),
             NavAction::MiniApps => tabs.active_kind() == Some(&TabKind::Scene(SceneId::MiniApps)),
             NavAction::Extensions => {
@@ -119,6 +122,7 @@ pub(crate) fn brand_empty_card(
 pub(super) fn nav_actions() -> Vec<NavAction> {
     vec![
         NavAction::Chat,
+        NavAction::TheHost,
         NavAction::Tasks,
         NavAction::MiniApps,
         NavAction::Extensions,
@@ -131,6 +135,7 @@ pub(super) fn nav_actions() -> Vec<NavAction> {
 pub(super) fn nav_label<'a>(action: NavAction, text: &'a ShellText) -> &'a str {
     match action {
         NavAction::Chat => &text.nav_assistant,
+        NavAction::TheHost => &text.the_host_nav,
         NavAction::Tasks => &text.nav_tasks,
         NavAction::MiniApps => &text.miniapps_title,
         NavAction::Extensions => &text.extensions_title,

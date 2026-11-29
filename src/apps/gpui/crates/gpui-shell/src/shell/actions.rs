@@ -302,6 +302,10 @@ impl ShellWindow {
                 }
                 cx.notify();
             }
+            NavAction::TheHost => {
+                self.tabs.open(TabKind::Scene(SceneId::TheHost));
+                cx.notify();
+            }
             NavAction::Tasks => self.toggle_tasks_view(cx),
             NavAction::MiniApps => {
                 self.tabs.open(TabKind::Scene(SceneId::MiniApps));

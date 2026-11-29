@@ -33,11 +33,13 @@ gpui_kit::assets::icon_assets!(
     // toggle's grouped/all glyphs and Funnel the session filter menu trigger
     // (web nav.sessions.viewToggle + viewMenu), all outside the default set.
     // CalendarClock/CalendarDays are the tasks board's row and editor glyphs
-    // (E4-b2); the default bundle only ships plain `calendar`.
+    // (E4-b2); the default bundle only ships plain `calendar`. Bot is the
+    // the-host workbench nav glyph (R0-12).
     [
         Activity,
         Archive,
         ArrowUpRight,
+        Bot,
         BrainCircuit,
         CalendarClock,
         CalendarDays,
