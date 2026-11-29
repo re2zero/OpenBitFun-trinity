@@ -6327,6 +6327,7 @@ mod tests {
             user_input: "hi".to_string(),
             original_user_input: None,
             user_message_metadata: None,
+            session_binding: None,
         });
         assert!(matches!(
             started.as_slice(),

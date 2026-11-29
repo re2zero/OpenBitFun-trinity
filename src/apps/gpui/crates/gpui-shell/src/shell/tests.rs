@@ -2364,6 +2364,7 @@ fn insights_page_keeps_a_scroll_extent_for_long_content(cx: &mut gpui_kit::TestA
                         generated_at: 1_785_725_436 + index,
                         total_sessions: 6,
                         analyzed_sessions: 6,
+                        failed_sections: 0,
                         date_range: openbitfun_core::agentic::insights::DateRange {
                             start: "2026-08-01T16:31:29.115+00:00".into(),
                             end: "2026-08-03T00:44:44.204+00:00".into(),

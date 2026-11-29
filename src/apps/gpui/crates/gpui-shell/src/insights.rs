@@ -777,6 +777,7 @@ mod tests {
             generated_at: 0,
             total_sessions: 0,
             analyzed_sessions: 0,
+            failed_sections: 0,
             date_range: DateRange {
                 start: String::new(),
                 end: String::new(),
