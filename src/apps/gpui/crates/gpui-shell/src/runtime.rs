@@ -327,13 +327,16 @@ pub(crate) enum RuntimeEvent {
     CronJobs(Vec<CronJob>),
     /// A scheduled-jobs action failed; the page shows the reason inline.
     CronFailed(String),
-    /// The-host workbench projection: the live work-case ledger snapshot plus
-    /// the managed standing orders and their cron enable state. Sent at
+    /// The-host page projection: the live work-case ledger snapshot plus the
+    /// managed standing orders, their cron enable state, the loop's latest
+    /// main-branch CI observation, and the shell-local tick clock. Sent at
     /// bootstrap, after every repair-loop tick, and after attributed turns.
     TheHostSnapshot {
         snapshot: openbitfun_product_domains::the_host::WorkboardSnapshot,
         standing_orders: Vec<openbitfun_product_domains::the_host::StandingOrder>,
         standing_order_enabled: std::collections::BTreeMap<String, bool>,
+        main_ci: Option<openbitfun_product_domains::the_host::MainCiSignal>,
+        loop_status: crate::the_host::TheHostLoopStatus,
     },
     /// Files-tab results for the global search page (M16).
     SearchContent {
@@ -1628,11 +1631,12 @@ impl RuntimeHandle {
         });
     }
 
-    /// Republishes the the-host workboard projection (page open or manual
-    /// refresh). The repair loop also publishes after every tick.
+    /// Republishes the the-host projection (page open or manual refresh). The
+    /// repair loop also publishes after every tick.
     pub(crate) fn reload_the_host(&self, tx: mpsc::UnboundedSender<RuntimeEvent>) {
+        let loop_runtime = self.the_host.clone();
         self.tokio.spawn(async move {
-            publish_the_host_snapshot(&tx).await;
+            publish_the_host_snapshot(&tx, loop_runtime.as_ref()).await;
         });
     }
 
@@ -1652,6 +1656,7 @@ impl RuntimeHandle {
         enabled: bool,
         tx: mpsc::UnboundedSender<RuntimeEvent>,
     ) {
+        let loop_runtime = self.the_host.clone();
         self.tokio.spawn(async move {
             let Some(service) = openbitfun_core::service::cron::get_global_cron_service() else {
                 let _ = tx.send(RuntimeEvent::CronFailed(
@@ -1669,7 +1674,7 @@ impl RuntimeHandle {
                 }
             }
             // Always republish: a failed write must snap the switch back.
-            publish_the_host_snapshot(&tx).await;
+            publish_the_host_snapshot(&tx, loop_runtime.as_ref()).await;
         });
     }
 
@@ -5097,15 +5102,22 @@ fn the_host_acceptance_command(value: Option<String>) -> Option<String> {
 /// The loop belongs to this shell process: it starts with the runtime
 /// bootstrap and stops when the process exits (there is no daemon, the R0
 /// design's explicit lifetime contract). The on-duty switch pauses ticks
-/// without touching the cron service.
+/// without touching the cron service. The latest CI observation and tick clock
+/// ride this handle so the overview strip projects the loop's real state.
 pub(crate) struct TheHostLoopRuntime {
     on_duty: std::sync::atomic::AtomicBool,
+    /// The last completed tick; `0` means no tick yet.
+    last_tick_at_ms: std::sync::atomic::AtomicI64,
+    /// The last classified main-branch signal the loop observed.
+    main_ci: std::sync::Mutex<Option<openbitfun_product_domains::the_host::MainCiSignal>>,
 }
 
 impl TheHostLoopRuntime {
     fn new() -> Self {
         Self {
             on_duty: std::sync::atomic::AtomicBool::new(true),
+            last_tick_at_ms: std::sync::atomic::AtomicI64::new(0),
+            main_ci: std::sync::Mutex::new(None),
         }
     }
 
@@ -5117,12 +5129,53 @@ impl TheHostLoopRuntime {
         self.on_duty
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
+
+    /// Records one completed tick: its CI observation and completion time.
+    /// Called from the loop task after `RepairLoop::tick` returned.
+    fn record_tick(&self, signal: &openbitfun_product_domains::the_host::MainCiSignal) {
+        *self
+            .main_ci
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(signal.clone());
+        self.last_tick_at_ms.store(
+            chrono::Utc::now().timestamp_millis(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// The overview's loop projection: tick interval, last tick, latest
+    /// observation.
+    pub(crate) fn status(
+        &self,
+    ) -> (
+        crate::the_host::TheHostLoopStatus,
+        Option<openbitfun_product_domains::the_host::MainCiSignal>,
+    ) {
+        let last_tick_at_ms = self
+            .last_tick_at_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let main_ci = self
+            .main_ci
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        (
+            crate::the_host::TheHostLoopStatus {
+                tick_secs: THE_HOST_LOOP_TICK_SECS,
+                last_tick_at_ms: (last_tick_at_ms > 0).then_some(last_tick_at_ms),
+            },
+            main_ci,
+        )
+    }
 }
 
-/// Publishes the current the-host workboard projection into the shell pump.
-/// Sending is best-effort: the card re-derives on the next tick, and a closed
-/// channel only means the window (and therefore the loop) is going away.
-async fn publish_the_host_snapshot(tx: &mpsc::UnboundedSender<RuntimeEvent>) {
+/// Publishes the current the-host projection into the shell pump. Sending is
+/// best-effort: the page re-derives on the next tick, and a closed channel
+/// only means the window (and therefore the loop) is going away.
+async fn publish_the_host_snapshot(
+    tx: &mpsc::UnboundedSender<RuntimeEvent>,
+    loop_runtime: &TheHostLoopRuntime,
+) {
     let Some(service) = openbitfun_core::service::the_host::get_global_the_host_service() else {
         return;
     };
@@ -5142,10 +5195,13 @@ async fn publish_the_host_snapshot(tx: &mpsc::UnboundedSender<RuntimeEvent>) {
         }
         None => std::collections::BTreeMap::new(),
     };
+    let (loop_status, main_ci) = loop_runtime.status();
     let _ = tx.send(RuntimeEvent::TheHostSnapshot {
         snapshot,
         standing_orders,
         standing_order_enabled,
+        main_ci,
+        loop_status,
     });
 }
 
@@ -5203,7 +5259,11 @@ pub(crate) fn spawn_event_pump(
                         let _ = tx.send(event);
                     }
                     if refresh_workboard {
-                        publish_the_host_snapshot(&tx).await;
+                        // The pump runs after the bootstrap installed the
+                        // handle; a missing handle means the window is gone.
+                        if let Some(handle) = runtime_handle() {
+                            publish_the_host_snapshot(&tx, handle.the_host.as_ref()).await;
+                        }
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -5781,12 +5841,13 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
         )
         .context("Failed to assemble the the-host repair loop")?,
     );
-    // The initial workboard projection renders before the first tick's poll
-    // finishes, so the card never shows the demo fixture while the host is up.
+    // The initial the-host projection renders before the first tick's poll
+    // finishes, so the page never shows the demo fixture while the host is up.
     let watched_branch = repair_loop.config().branch.clone();
     tokio::spawn({
         let tx = tx.clone();
-        async move { publish_the_host_snapshot(&tx).await }
+        let loop_runtime = the_host_loop_runtime.clone();
+        async move { publish_the_host_snapshot(&tx, loop_runtime.as_ref()).await }
     });
     tokio::spawn({
         let loop_runtime = the_host_loop_runtime.clone();
@@ -5804,15 +5865,20 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
                     continue;
                 }
                 match repair_loop.tick().await {
-                    Ok(tick) => tracing::info!(
-                        "TheHost repair loop tick: branch={} signal={} actions={:?}",
-                        tick.signal.branch,
-                        tick.signal.state.as_str(),
-                        tick.actions
-                    ),
+                    Ok(tick) => {
+                        // The overview status strip projects this observation
+                        // and the tick clock; both die with the shell.
+                        loop_runtime.record_tick(&tick.signal);
+                        tracing::info!(
+                            "TheHost repair loop tick: branch={} signal={} actions={:?}",
+                            tick.signal.branch,
+                            tick.signal.state.as_str(),
+                            tick.actions
+                        );
+                    }
                     Err(error) => tracing::warn!("TheHost repair loop tick failed: {error}"),
                 }
-                publish_the_host_snapshot(&tx).await;
+                publish_the_host_snapshot(&tx, loop_runtime.as_ref()).await;
             }
         }
     });

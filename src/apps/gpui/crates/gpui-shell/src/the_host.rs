@@ -1,14 +1,20 @@
-//! The-host workbench card (R0-12/R0-13): the shell-side projection of the
+//! The-host page (R0-12/R0-13, T4 overview): the shell-side projection of the
 //! work-case ledger plus the subject's standing orders, danger-operation
-//! blacklist, and on-duty switch.
+//! blacklist, on-duty switch, and repair-loop status.
 //!
-//! T13 wires the card to the live host service: `RuntimeEvent::TheHostSnapshot`
-//! carries the real `workboard_snapshot`, the managed standing orders, and
-//! their cron enable state. Until that first event lands (unit tests, or a
-//! degraded bootstrap) the page renders an embedded fixture in the same wire
-//! shape and says so out loud; it never passes demo cases off as host history.
-//! The debug selectors and the fixture banner's removal point stay stable for
-//! the frame pass.
+//! T13 wires the page to the live host service: `RuntimeEvent::TheHostSnapshot`
+//! carries the real `workboard_snapshot`, the managed standing orders, their
+//! cron enable state, and the loop's latest CI observation. Until that first
+//! event lands (unit tests, or a degraded bootstrap) the page renders an
+//! embedded fixture in the same wire shape and says so out loud; it never
+//! passes demo cases off as host history. The debug selectors and the fixture
+//! banner's removal point stay stable for the frame pass.
+//!
+//! T4 splits the scene page-locally into 总览 (overview: status strip, active
+//! cases, the human-attention queue, the mandate placeholder, and the rhythm
+//! card) and 工作台 (the R0 workbench: case board, case detail, standing
+//! orders, blacklist). The M5 nav grouping will lift these into sidebar rows;
+//! until then the pair stays an in-page switch like the board ↔ detail one.
 
 use std::collections::BTreeMap;
 
@@ -23,8 +29,9 @@ use gpui_kit::InteractiveElement as _;
 use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::{div, prelude::*, px, App, FontWeight, IntoElement, SharedString, WeakEntity};
 use openbitfun_product_domains::the_host::{
-    default_blacklist_entries, BlacklistEntry, BlacklistKind, StandingOrder, WorkCase,
-    WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItemState, WorkboardSnapshot,
+    default_blacklist_entries, BlacklistEntry, BlacklistKind, MainCiSignal, MainCiState,
+    StandingOrder, WorkCase, WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItemState,
+    WorkboardSnapshot,
 };
 
 use crate::shell::{scene_card, scene_card_head, scene_card_row, ShellWindow};
@@ -61,6 +68,33 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "createdAtMs": 1764409200000,
       "updatedAtMs": 1764416400000,
       "revision": 9
+    },
+    {
+      "id": "CASE-0008",
+      "title": "收口依赖升级的兼容回归",
+      "state": "review",
+      "outcome": "升级后的兼容回归全绿，修改以 draft PR 收口",
+      "nextAction": "等待 PR 复核",
+      "workItems": [
+        {
+          "id": "w1",
+          "title": "补兼容回归用例",
+          "state": "verified",
+          "acceptance": "cargo test -p openbitfun-core --lib compat_",
+          "verifiedAtMs": 1764413000000
+        },
+        {
+          "id": "w2",
+          "title": "本地全量回归",
+          "state": "verified",
+          "acceptance": "cargo test -p openbitfun-core --lib",
+          "verifiedAtMs": 1764413400000
+        }
+      ],
+      "runIds": ["run-32"],
+      "createdAtMs": 1764300000000,
+      "updatedAtMs": 1764414000000,
+      "revision": 6
     },
     {
       "id": "CASE-0004",
@@ -154,6 +188,28 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "detail": "rm -rf build/ denied (forced recursive deletion)"
     },
     {
+      "id": "e-13",
+      "caseId": "CASE-0008",
+      "kind": "state_changed",
+      "atMs": 1764414000000,
+      "detail": "active -> review"
+    },
+    {
+      "id": "e-12",
+      "caseId": "CASE-0008",
+      "kind": "pull_request_linked",
+      "atMs": 1764413600000,
+      "runId": "run-32",
+      "detail": "https://github.com/example/bitfun/pull/3820"
+    },
+    {
+      "id": "e-14",
+      "caseId": "CASE-0008",
+      "kind": "run_linked",
+      "atMs": 1764412800000,
+      "runId": "run-32"
+    },
+    {
       "id": "e-3",
       "caseId": "CASE-0007",
       "kind": "item_verified",
@@ -219,13 +275,38 @@ const FIXTURE_SNAPSHOT: &str = r#"{
     }
   ],
   "counts": {
-    "totalCases": 5,
-    "openCases": 4,
+    "totalCases": 6,
+    "openCases": 5,
     "activeCases": 1,
     "blockedCases": 1,
     "casesAwaitingVerification": 1
   }
 }"#;
+
+/// Fixture main-CI observation in the `MainCiSignal` wire shape: the demo
+/// ledger's repair case exists because the watched branch is red. The
+/// provenance banner above the page marks it as demo data; the tri-state
+/// mapping never treats `unknown` as green.
+const FIXTURE_MAIN_CI: &str = r#"{
+  "branch": "main",
+  "revision": "9f3c2a1",
+  "state": "red",
+  "checks": { "total": 4, "passed": 1, "failed": 1, "pending": 2 },
+  "failingChecks": [
+    {
+      "name": "core-tests",
+      "status": "completed",
+      "conclusion": "failure",
+      "detail": "runner timeout"
+    }
+  ],
+  "message": "1 of 4 checks failed on branch main",
+  "observedAtMs": 1764415800000
+}"#;
+
+/// The fixture loop clock: the last completed tick, one interval before the
+/// newest fixture event. Display-only demo data, like the ledger fixture.
+const FIXTURE_LAST_TICK_AT_MS: i64 = 1764415800000;
 
 /// Fixture standing orders in the T2 `StandingOrder` wire shape. Enablement
 /// lives on the managed cron job, not on this record, so the fixture keeps it
@@ -487,6 +568,125 @@ pub(crate) fn case_timeline_events<'a>(
     timeline
 }
 
+/// Which the-host section the page shows. The scene keeps one `SceneId`; the
+/// overview/workbench split is page-local until the M5 nav grouping lifts the
+/// rows into the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TheHostSection {
+    /// 总览: what is happening now and what needs the owner.
+    #[default]
+    Overview,
+    /// 工作台: the case board, case detail, standing orders, and blacklist.
+    Workbench,
+}
+
+/// The shell-local repair-loop status published with the workboard snapshot.
+/// These facts die with the shell process (no daemon), so the durable ledger
+/// cannot carry them; the runtime event does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TheHostLoopStatus {
+    /// The loop's tick interval in seconds.
+    pub tick_secs: u64,
+    /// When the last tick completed; `None` before the first one.
+    pub last_tick_at_ms: Option<i64>,
+}
+
+impl Default for TheHostLoopStatus {
+    fn default() -> Self {
+        Self {
+            tick_secs: 60,
+            last_tick_at_ms: None,
+        }
+    }
+}
+
+/// Contract states that wait on a person rather than on the host: a proposal
+/// needs approval before it may open, a blocked case needs an owner input, and
+/// a review-state case needs the PR looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttentionKind {
+    Proposal,
+    Blocked,
+    Review,
+}
+
+impl AttentionKind {
+    fn label<'a>(self, text: &'a ShellText) -> &'a str {
+        match self {
+            Self::Proposal => &text.the_host_need_proposal,
+            Self::Blocked => &text.the_host_need_blocked,
+            Self::Review => &text.the_host_need_review,
+        }
+    }
+
+    fn tone(self) -> CaseStateTone {
+        match self {
+            Self::Proposal => CaseStateTone::Warning,
+            Self::Blocked => CaseStateTone::Danger,
+            Self::Review => CaseStateTone::Info,
+        }
+    }
+}
+
+fn attention_kind(state: WorkCaseState) -> Option<AttentionKind> {
+    match state {
+        WorkCaseState::Proposed => Some(AttentionKind::Proposal),
+        WorkCaseState::Blocked => Some(AttentionKind::Blocked),
+        WorkCaseState::Review => Some(AttentionKind::Review),
+        _ => None,
+    }
+}
+
+/// The human-attention queue, in the v2 order: PR review first (ready to act),
+/// then blocked (needs input), then proposals (need approval). Within one kind
+/// the snapshot order stays (newest updated first).
+pub(crate) fn attention_cases(cases: &[WorkCase]) -> Vec<(AttentionKind, &WorkCase)> {
+    let mut rows = Vec::new();
+    for kind in [
+        AttentionKind::Review,
+        AttentionKind::Blocked,
+        AttentionKind::Proposal,
+    ] {
+        rows.extend(
+            cases
+                .iter()
+                .filter(|case| attention_kind(case.state) == Some(kind))
+                .map(|case| (kind, case)),
+        );
+    }
+    rows
+}
+
+/// CI badge label. `Unknown` is a first-class answer: it renders its own label
+/// and never borrows the green success tone.
+fn main_ci_label(state: MainCiState, text: &ShellText) -> &str {
+    match state {
+        MainCiState::Green => &text.the_host_ci_green,
+        MainCiState::Red => &text.the_host_ci_red,
+        MainCiState::Unknown => &text.the_host_ci_unknown,
+    }
+}
+
+fn main_ci_tone(state: MainCiState) -> CaseStateTone {
+    match state {
+        MainCiState::Green => CaseStateTone::Success,
+        MainCiState::Red => CaseStateTone::Danger,
+        MainCiState::Unknown => CaseStateTone::Warning,
+    }
+}
+
+/// Next pulse = the last completed tick plus one interval. `None` while the
+/// loop is paused or before the first tick; the strip renders that state in
+/// words instead of guessing a time.
+pub(crate) fn next_pulse_at_ms(on_duty: bool, status: TheHostLoopStatus) -> Option<i64> {
+    if !on_duty {
+        return None;
+    }
+    status
+        .last_tick_at_ms
+        .map(|at_ms| at_ms + (status.tick_secs as i64) * 1000)
+}
+
 /// Everything the workbench card renders. Owned by the shell window (one
 /// page state per window, like the task board).
 #[derive(Debug, Clone)]
@@ -499,10 +699,19 @@ pub(crate) struct TheHostPageState {
     pub blacklist: Vec<BlacklistEntry>,
     /// The subject's on-duty switch; pausing skips repair-loop ticks.
     pub on_duty: bool,
-    /// The case whose detail view is open within the workbench scene; `None`
+    /// The case whose detail view is open within the workbench section; `None`
     /// renders the board. The page keeps the board ↔ detail switch local
     /// (like the task board's day panel) instead of minting a second scene.
     pub selected_case: Option<String>,
+    /// Overview (总览) or workbench (工作台). Overview is the scene's front
+    /// page; the M5 nav grouping will give each a sidebar row.
+    pub section: TheHostSection,
+    /// The last main-branch CI observation the loop published. `None` means
+    /// no observation yet (bootstrap, degraded host), which renders as an
+    /// explicit `Unknown`, never as green.
+    pub main_ci: Option<MainCiSignal>,
+    /// Tick interval and last tick, from the shell-local loop.
+    pub loop_status: TheHostLoopStatus,
     /// `true` once the host service projected a real snapshot. `false` means
     /// the page still shows the embedded demo fixture (unit tests, degraded
     /// bootstrap) and must say so.
@@ -510,17 +719,22 @@ pub(crate) struct TheHostPageState {
 }
 
 impl TheHostPageState {
-    /// Adopts the live host projection. Toggles stay where the user put them;
-    /// only the ledger, orders, and cron enable state are replaced.
+    /// Adopts the live host projection. Toggles and the open section stay
+    /// where the user put them; only the ledger, orders, cron enable state,
+    /// CI observation, and loop clock are replaced.
     pub(crate) fn apply_host_snapshot(
         &mut self,
         snapshot: WorkboardSnapshot,
         standing_orders: Vec<StandingOrder>,
         standing_order_enabled: BTreeMap<String, bool>,
+        main_ci: Option<MainCiSignal>,
+        loop_status: TheHostLoopStatus,
     ) {
         self.snapshot = snapshot;
         self.standing_orders = standing_orders;
         self.standing_order_enabled = standing_order_enabled;
+        self.main_ci = main_ci;
+        self.loop_status = loop_status;
         self.live = true;
     }
 }
@@ -539,6 +753,15 @@ impl Default for TheHostPageState {
             blacklist: fixture_blacklist(),
             on_duty: true,
             selected_case: None,
+            section: TheHostSection::default(),
+            main_ci: Some(
+                serde_json::from_str(FIXTURE_MAIN_CI)
+                    .expect("embedded the-host fixture CI signal is valid JSON"),
+            ),
+            loop_status: TheHostLoopStatus {
+                tick_secs: 60,
+                last_tick_at_ms: Some(FIXTURE_LAST_TICK_AT_MS),
+            },
             live: false,
         }
     }
@@ -571,16 +794,40 @@ fn badge(label: String, tone: gpui_kit::Hsla, cx: &App) -> gpui_kit::Div {
         .child(label)
 }
 
-/// The workbench page: header with the on-duty switch, the ledger overview,
-/// one card per case family, the standing orders, and the blacklist.
-pub(crate) fn render_page(
+/// The on-duty switch shared by the workbench header and the overview status
+/// strip. Renders exactly once per section, so the element id never collides.
+fn duty_switch(
+    view: WeakEntity<ShellWindow>,
+    checked: bool,
+    element_id: &'static str,
+) -> gpui_kit::component::switch::Switch {
+    Switch::new(SharedString::from(element_id))
+        .checked(checked)
+        .on_click(move |checked: &bool, _window, cx| {
+            let Some(shell) = view.upgrade() else {
+                return;
+            };
+            let next = *checked;
+            shell.update(cx, |shell, cx| {
+                shell.the_host.on_duty = next;
+                // The switch is the loop's pause control: it stays
+                // process-lifetime, the switch only skips ticks.
+                if let Some(handle) = crate::runtime::runtime_handle() {
+                    handle.set_the_host_on_duty(next);
+                }
+                cx.notify();
+            });
+        })
+}
+
+/// The workbench header's duty text + switch pair.
+fn duty_control(
     state: &TheHostPageState,
     view: WeakEntity<ShellWindow>,
     text: &ShellText,
     cx: &App,
-) -> gpui_kit::AnyElement {
-    let duty_view = view.clone();
-    let duty_state = div()
+) -> gpui_kit::Div {
+    div()
         .flex()
         .flex_row()
         .items_center()
@@ -600,26 +847,29 @@ pub(crate) fn render_page(
                     text.the_host_duty_off.clone()
                 }),
         )
-        .child(
-            Switch::new(SharedString::from("the-host-duty"))
-                .checked(state.on_duty)
-                .on_click(move |checked: &bool, _window, cx| {
-                    let Some(shell) = duty_view.upgrade() else {
-                        return;
-                    };
-                    let next = *checked;
-                    shell.update(cx, |shell, cx| {
-                        shell.the_host.on_duty = next;
-                        // The switch is the loop's pause control: it stays
-                        // process-lifetime, the switch only skips ticks.
-                        if let Some(handle) = crate::runtime::runtime_handle() {
-                            handle.set_the_host_on_duty(next);
-                        }
-                        cx.notify();
-                    });
-                }),
-        );
-    let header = div()
+        .child(duty_switch(view, state.on_duty, "the-host-duty"))
+}
+
+/// The page header: the section's own title and description. The duty control
+/// lives in the header on the workbench; the overview's status strip owns it
+/// there.
+fn render_header(
+    state: &TheHostPageState,
+    view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::Div {
+    let (title, subtitle) = match state.section {
+        TheHostSection::Overview => (
+            text.the_host_section_overview.clone(),
+            text.the_host_overview_page_desc.clone(),
+        ),
+        TheHostSection::Workbench => (
+            text.the_host_section_workbench.clone(),
+            text.the_host_subtitle.clone(),
+        ),
+    };
+    let mut header = div()
         .flex()
         .flex_row()
         .items_start()
@@ -636,17 +886,729 @@ pub(crate) fn render_page(
                         .text_lg()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(cx.theme().foreground)
-                        .child(text.the_host_title.clone()),
+                        .child(title),
                 )
                 .child(
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child(text.the_host_subtitle.clone()),
+                        .child(subtitle),
                 ),
-        )
-        .child(duty_state);
+        );
+    if state.section == TheHostSection::Workbench {
+        header = header.child(duty_control(state, view, text, cx));
+    }
+    header
+}
 
+/// One section tab (总览 / 工作台). Selecting the workbench always lands on
+/// its board: the tab is a nav destination, while a case detail is entered
+/// from a row.
+fn section_tab(
+    section: TheHostSection,
+    current: TheHostSection,
+    view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> impl IntoElement {
+    let selector: &'static str = match section {
+        TheHostSection::Overview => "the-host-section-overview",
+        TheHostSection::Workbench => "the-host-section-workbench",
+    };
+    let label = match section {
+        TheHostSection::Overview => text.the_host_section_overview.clone(),
+        TheHostSection::Workbench => text.the_host_section_workbench.clone(),
+    };
+    let active = section == current;
+    let tab_view = view;
+    let tab = div()
+        .id(SharedString::from(selector))
+        .debug_selector(move || selector.to_string())
+        .cursor_pointer()
+        .px_3()
+        .py_1p5()
+        .rounded(cx.theme().radius)
+        .text_sm()
+        .when(active, |this| {
+            this.bg(cx.theme().selection)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cx.theme().foreground)
+        })
+        .when(!active, |this| {
+            this.text_color(cx.theme().muted_foreground)
+                .hover(|style| style.bg(cx.theme().muted))
+        })
+        .on_click(move |_, _, cx| {
+            let Some(shell) = tab_view.upgrade() else {
+                return;
+            };
+            shell.update(cx, |shell, cx| {
+                shell.the_host.section = section;
+                if section == TheHostSection::Workbench {
+                    shell.the_host.selected_case = None;
+                }
+                cx.notify();
+            });
+        })
+        .child(label);
+    #[cfg(test)]
+    let tab = tab.test_support();
+    tab
+}
+
+fn render_section_tabs(
+    state: &TheHostPageState,
+    view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::Div {
+    div()
+        .debug_selector(|| "the-host-section-tabs".to_string())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(section_tab(
+            TheHostSection::Overview,
+            state.section,
+            view.clone(),
+            text,
+            cx,
+        ))
+        .child(section_tab(
+            TheHostSection::Workbench,
+            state.section,
+            view,
+            text,
+            cx,
+        ))
+}
+
+/// The overview status strip: on-duty switch, repair-loop tick, next pulse,
+/// and the main-branch CI tri-state. Every value is a projection of the live
+/// loop status or the last CI observation; a missing observation renders as
+/// `Unknown` with its reason, never as green.
+fn render_status_strip(
+    state: &TheHostPageState,
+    view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let separator = |cx: &App| {
+        div()
+            .flex_shrink_0()
+            .w(px(1.))
+            .h(px(16.))
+            .bg(cx.theme().border)
+    };
+    let duty_color = if state.on_duty {
+        cx.theme().success
+    } else {
+        cx.theme().muted_foreground
+    };
+    let duty = div()
+        .debug_selector(|| "the-host-status-duty".to_string())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_shrink_0()
+                .size(px(7.))
+                .rounded_full()
+                .bg(duty_color),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(duty_color)
+                .child(if state.on_duty {
+                    text.the_host_duty_on.clone()
+                } else {
+                    text.the_host_duty_off.clone()
+                }),
+        );
+    let tick = div()
+        .debug_selector(|| "the-host-status-tick".to_string())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(text.the_host_status_tick_label.clone()),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cx.theme().foreground)
+                .child(format!("{}s tick", state.loop_status.tick_secs)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(text.the_host_status_tick_stop.clone()),
+        );
+    let (next_value, next_tone) = match next_pulse_at_ms(state.on_duty, state.loop_status) {
+        Some(at_ms) => (
+            crate::tasks::format_occurrence_datetime(at_ms),
+            cx.theme().foreground,
+        ),
+        None if !state.on_duty => (
+            text.the_host_status_next_paused.clone(),
+            cx.theme().muted_foreground,
+        ),
+        None => (
+            text.the_host_status_next_waiting.clone(),
+            cx.theme().muted_foreground,
+        ),
+    };
+    let next = div()
+        .debug_selector(|| "the-host-status-next".to_string())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(text.the_host_status_next.clone()),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(next_tone)
+                .child(next_value),
+        );
+    let ci = {
+        let (label, tone, message) = match state.main_ci.as_ref() {
+            Some(signal) => (
+                main_ci_label(signal.state, text).to_string(),
+                main_ci_tone(signal.state).color(cx),
+                signal
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| text.the_host_ci_ok.clone()),
+            ),
+            None => (
+                text.the_host_ci_unknown.clone(),
+                main_ci_tone(MainCiState::Unknown).color(cx),
+                text.the_host_ci_waiting.clone(),
+            ),
+        };
+        div()
+            .debug_selector(|| "the-host-status-ci".to_string())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text.the_host_status_ci.clone()),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "the-host-status-ci-value".to_string())
+                    .flex_shrink_0()
+                    .child(badge(label, tone, cx)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "the-host-status-ci-message".to_string())
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(message),
+            )
+    };
+    div()
+        .debug_selector(|| "the-host-status-strip".to_string())
+        .w_full()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .bg(cx.theme().group_box)
+        .border_1()
+        .border_color(cx.theme().border)
+        .rounded(cx.theme().radius_lg)
+        .child(duty)
+        .child(separator(cx))
+        .child(tick)
+        .child(separator(cx))
+        .child(next)
+        .child(separator(cx))
+        .child(ci)
+        .child(
+            div()
+                .debug_selector(|| "the-host-status-duty-switch".to_string())
+                .ml_auto()
+                .child(duty_switch(
+                    view,
+                    state.on_duty,
+                    "the-host-status-duty-switch",
+                )),
+        )
+        .into_any_element()
+}
+
+/// One overview row that opens the case detail: the only real action the
+/// contract supports until case CRUD lands with R1. The detail lives in the
+/// workbench section, so the click switches there too.
+fn case_open_row(
+    case_id: String,
+    view: WeakEntity<ShellWindow>,
+    element_id: String,
+    selector: String,
+    divider: bool,
+    body: gpui_kit::AnyElement,
+    cx: &App,
+) -> impl IntoElement {
+    let open = div()
+        .id(SharedString::from(element_id))
+        .debug_selector(move || selector.clone())
+        .cursor_pointer()
+        .occlude()
+        .hover(|style| style.bg(cx.theme().sidebar_accent))
+        .on_click(move |_, _, cx| {
+            let Some(shell) = view.upgrade() else {
+                return;
+            };
+            let case_id = case_id.clone();
+            shell.update(cx, |shell, cx| {
+                shell.the_host.section = TheHostSection::Workbench;
+                shell.the_host.selected_case = Some(case_id);
+                cx.notify();
+            });
+        })
+        .child(body);
+    #[cfg(test)]
+    let open = open.test_support();
+    scene_card_row(divider, cx).child(open)
+}
+
+/// 进行中: every `active` case with its contract next action. The full board
+/// stays one click away on the workbench tab.
+fn render_now_card(
+    state: &TheHostPageState,
+    view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let active: Vec<&WorkCase> = state
+        .snapshot
+        .cases
+        .iter()
+        .filter(|case| case.state == WorkCaseState::Active)
+        .collect();
+    let mut card = scene_card("the-host-now", cx).child(scene_card_head(
+        format!("{} ({})", text.the_host_now_title, active.len()),
+        Some(text.the_host_now_desc.clone()),
+        None,
+        cx,
+    ));
+    if active.is_empty() {
+        card = card.child(
+            scene_card_row(false, cx)
+                .debug_selector(|| "the-host-now-empty".to_string())
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_now_empty.clone()),
+                ),
+        );
+    }
+    for (index, case) in active.iter().enumerate() {
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(case.id.clone()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child(case.title.clone()),
+                    )
+                    .child(div().flex_1())
+                    .child(div().flex_shrink_0().child(badge(
+                        case_state_label(case.state, text).to_string(),
+                        case_state_tone(case.state).color(cx),
+                        cx,
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(text.the_host_case_next.clone()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(cx.theme().foreground)
+                            .child(
+                                case.next_action
+                                    .clone()
+                                    .unwrap_or_else(|| text.the_host_case_awaiting_owner.clone()),
+                            ),
+                    ),
+            );
+        card = card.child(case_open_row(
+            case.id.clone(),
+            view.clone(),
+            format!("the-host-now-case-open-{}", case.id),
+            format!("the-host-now-case-{}", case.id),
+            index > 0,
+            body.into_any_element(),
+            cx,
+        ));
+    }
+    card.into_any_element()
+}
+
+/// 需要你: the human-attention queue over the contract states that wait on a
+/// person (review, blocked, proposed). Review rows carry their linked draft
+/// PR as a real link; every row opens the case detail.
+fn render_needs_card(
+    state: &TheHostPageState,
+    view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let rows = attention_cases(&state.snapshot.cases);
+    let count = div()
+        .debug_selector(|| "the-host-need-count".to_string())
+        .child(badge(
+            format!("{} {}", rows.len(), text.the_host_need_unit),
+            CaseStateTone::Warning.color(cx),
+            cx,
+        ));
+    let mut card = scene_card("the-host-needs", cx)
+        .border_color(cx.theme().warning.opacity(0.45))
+        .child(scene_card_head(
+            text.the_host_need_title.clone(),
+            Some(text.the_host_need_desc.clone()),
+            Some(count.into_any_element()),
+            cx,
+        ));
+    if rows.is_empty() {
+        card = card.child(
+            scene_card_row(false, cx)
+                .debug_selector(|| "the-host-need-empty".to_string())
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_need_empty.clone()),
+                ),
+        );
+    }
+    for (index, (kind, case)) in rows.iter().enumerate() {
+        let kind_selector = format!("the-host-need-kind-{}", case.id);
+        let mut body = div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_3()
+            .min_w_0()
+            .child(
+                div()
+                    .debug_selector(move || kind_selector.clone())
+                    .flex_shrink_0()
+                    .child(badge(
+                        kind.label(text).to_string(),
+                        kind.tone().color(cx),
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(case.id.clone()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .child(case.title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                case.next_action
+                                    .clone()
+                                    .unwrap_or_else(|| text.the_host_case_awaiting_owner.clone()),
+                            ),
+                    ),
+            );
+        if *kind == AttentionKind::Review {
+            if let Some(url) = case_pull_request_url(&case.id, &state.snapshot.recent_events) {
+                let open = url.to_string();
+                let label = url.to_string();
+                let pr_selector = format!("the-host-need-pr-{}", case.id);
+                body = body.child(
+                    div()
+                        .debug_selector(move || pr_selector.clone())
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("the-host-need-pr-{}", case.id)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(cx.theme().info)
+                                .truncate()
+                                .hover(|style| style.underline())
+                                .on_click(move |_, _, cx| {
+                                    crate::markdown::open_external(&open);
+                                    cx.stop_propagation();
+                                })
+                                .child(label),
+                        ),
+                );
+            }
+        }
+        card = card.child(case_open_row(
+            case.id.clone(),
+            view.clone(),
+            format!("the-host-need-open-{}", case.id),
+            format!("the-host-need-{}", case.id),
+            index > 0,
+            body.into_any_element(),
+            cx,
+        ));
+    }
+    card.into_any_element()
+}
+
+/// 职责: the mandate record has no contract fields yet (v2 marks it R1), so
+/// the card is an explicit dashed placeholder instead of invented goals and
+/// metrics.
+fn render_mandate_card(text: &ShellText, cx: &App) -> gpui_kit::AnyElement {
+    let chip = div()
+        .debug_selector(|| "the-host-mandate-r1".to_string())
+        .flex_shrink_0()
+        .px_1p5()
+        .py_0p5()
+        .rounded(cx.theme().radius)
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.the_host_mandate_chip.clone());
+    scene_card("the-host-mandate", cx)
+        .border_dashed()
+        .border_color(cx.theme().border)
+        .child(scene_card_head(
+            text.the_host_mandate_title.clone(),
+            Some(text.the_host_mandate_desc.clone()),
+            Some(chip.into_any_element()),
+            cx,
+        ))
+        .into_any_element()
+}
+
+/// 节律: the managed standing orders (the subject's cron rhythm) with their
+/// schedule reference, prompt, and the cron-side enable state. Read-only: the
+/// workbench's orders card owns the toggles.
+fn render_rhythm_card(
+    state: &TheHostPageState,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let mut card = scene_card("the-host-rhythm", cx).child(scene_card_head(
+        text.the_host_rhythm_title.clone(),
+        Some(text.the_host_rhythm_desc.clone()),
+        None,
+        cx,
+    ));
+    if state.standing_orders.is_empty() {
+        card = card.child(
+            scene_card_row(false, cx)
+                .debug_selector(|| "the-host-rhythm-empty".to_string())
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_rhythm_empty.clone()),
+                ),
+        );
+    }
+    for (index, order) in state.standing_orders.iter().enumerate() {
+        let enabled = state
+            .standing_order_enabled
+            .get(&order.cron_job_id)
+            .copied()
+            .unwrap_or(true);
+        let selector = format!("the-host-rhythm-{}", order.id);
+        let (label, tone) = if enabled {
+            (
+                text.the_host_order_running.clone(),
+                CaseStateTone::Success.color(cx),
+            )
+        } else {
+            (
+                text.the_host_order_paused.clone(),
+                CaseStateTone::Muted.color(cx),
+            )
+        };
+        card = card.child(
+            scene_card_row(index > 0, cx)
+                .debug_selector(move || selector.clone())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_sm()
+                                                .text_color(cx.theme().foreground)
+                                                .child(order.id.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(order.schedule_ref.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(order.prompt.clone()),
+                                ),
+                        )
+                        .child(div().flex_shrink_0().child(badge(label, tone, cx))),
+                ),
+        );
+    }
+    card.into_any_element()
+}
+
+/// The overview body: 进行中, 需要你, 职责, 节律 — the v2 duo's left and right
+/// columns stacked in one column (the shell has no two-column page grid yet).
+fn render_overview_body(
+    state: &TheHostPageState,
+    view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    div()
+        .debug_selector(|| "the-host-overview-body".to_string())
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(render_now_card(state, view.clone(), text, cx))
+        .child(render_needs_card(state, view.clone(), text, cx))
+        .child(render_mandate_card(text, cx))
+        .child(render_rhythm_card(state, text, cx))
+        .into_any_element()
+}
+
+/// The page: a section switch (总览 / 工作台) over the shared provenance
+/// banner. The overview carries the loop status strip and the human-attention
+/// surface; the workbench keeps the R0 board/detail, standing orders, and
+/// blacklist.
+pub(crate) fn render_page(
+    state: &TheHostPageState,
+    view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
     let mut column = div()
         .w_full()
         .flex()
@@ -654,7 +1616,8 @@ pub(crate) fn render_page(
         .gap_3()
         .p_4()
         .debug_selector(|| "the-host-page-content".to_string())
-        .child(header)
+        .child(render_header(state, view.clone(), text, cx))
+        .child(render_section_tabs(state, view.clone(), text, cx))
         .child(
             // Loud provenance banner: live host projection once the service
             // published a snapshot, demo fixture before that. The page never
@@ -670,21 +1633,30 @@ pub(crate) fn render_page(
                 }),
         );
 
-    // Board ↔ detail is a page-local switch (the v2 board-list ↔ case-detail
-    // pair): the header, provenance banner, and duty control stay put, the
-    // body swaps. A selection the live snapshot no longer carries falls back
-    // to the board instead of rendering a void.
-    let detail_case = state
-        .selected_case
-        .as_deref()
-        .and_then(|case_id| state.snapshot.cases.iter().find(|case| case.id == case_id));
-    if let Some(case) = detail_case {
-        column = column.child(render_case_detail(state, case, view, text, cx));
-    } else {
-        column = column.child(render_overview(state, text, cx));
-        column = column.child(render_cases(state, view.clone(), text, cx));
-        column = column.child(render_standing_orders(state, view.clone(), text, cx));
-        column = column.child(render_blacklist(state, text, cx));
+    match state.section {
+        TheHostSection::Overview => {
+            column = column
+                .child(render_status_strip(state, view.clone(), text, cx))
+                .child(render_overview_body(state, view, text, cx));
+        }
+        TheHostSection::Workbench => {
+            // Board ↔ detail is a page-local switch (the v2 board-list ↔
+            // case-detail pair): the header, section tabs, and provenance
+            // banner stay put, the body swaps. A selection the live snapshot
+            // no longer carries falls back to the board instead of a void.
+            let detail_case = state
+                .selected_case
+                .as_deref()
+                .and_then(|case_id| state.snapshot.cases.iter().find(|case| case.id == case_id));
+            if let Some(case) = detail_case {
+                column = column.child(render_case_detail(state, case, view, text, cx));
+            } else {
+                column = column.child(render_overview(state, text, cx));
+                column = column.child(render_cases(state, view.clone(), text, cx));
+                column = column.child(render_standing_orders(state, view.clone(), text, cx));
+                column = column.child(render_blacklist(state, text, cx));
+            }
+        }
     }
 
     column.into_any_element()
@@ -1897,10 +2869,10 @@ mod tests {
     #[test]
     fn fixture_parses_the_contract_wire_shape() {
         let state = TheHostPageState::default();
-        assert_eq!(state.snapshot.counts.total_cases, 5);
-        assert_eq!(state.snapshot.counts.open_cases, 4);
+        assert_eq!(state.snapshot.counts.total_cases, 6);
+        assert_eq!(state.snapshot.counts.open_cases, 5);
         assert_eq!(state.snapshot.counts.cases_awaiting_verification, 1);
-        assert_eq!(state.snapshot.cases.len(), 5);
+        assert_eq!(state.snapshot.cases.len(), 6);
         // The snapshot keeps the read model's newest-updated-first order.
         let ids: Vec<&str> = state
             .snapshot
@@ -1912,6 +2884,7 @@ mod tests {
             ids,
             [
                 "CASE-0007",
+                "CASE-0008",
                 "CASE-0004",
                 "CASE-0006",
                 "CASE-0005",
@@ -1934,16 +2907,26 @@ mod tests {
             state.snapshot.cases[0].standing_order_id.as_deref(),
             Some("so-main-red")
         );
-        assert_eq!(state.snapshot.cases[2].standing_order_id, None);
+        assert_eq!(state.snapshot.cases[3].standing_order_id, None);
         // The fixture exercises in-flight and terminal badge tones alike.
-        assert_eq!(state.snapshot.cases[1].state, WorkCaseState::Proposed);
-        assert_eq!(state.snapshot.cases[4].state, WorkCaseState::Closed);
+        assert_eq!(state.snapshot.cases[2].state, WorkCaseState::Proposed);
+        assert_eq!(state.snapshot.cases[5].state, WorkCaseState::Closed);
         assert!(state.snapshot.recent_events.iter().any(|event| {
             event.kind == WorkCaseEventKind::PullRequestLinked && event.case_id == "CASE-0006"
         }));
+        // The second review case supplies the attention queue's second PR
+        // review row (v2: proposal + blocked + two PR reviews).
+        assert!(state.snapshot.recent_events.iter().any(|event| {
+            event.kind == WorkCaseEventKind::PullRequestLinked
+                && event.case_id == "CASE-0008"
+                && event
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.ends_with("/pull/3820"))
+        }));
         // The fixture exercises every one of the eight contract event kinds, so
         // the detail timeline has a badge for each without inventing rows.
-        assert_eq!(state.snapshot.recent_events.len(), 11);
+        assert_eq!(state.snapshot.recent_events.len(), 14);
         let kinds: std::collections::BTreeSet<&str> = state
             .snapshot
             .recent_events
@@ -1967,6 +2950,13 @@ mod tests {
         );
         assert_eq!(state.standing_orders.len(), 2);
         assert_eq!(state.blacklist.len(), 17);
+        // The fixture status strip carries a real tri-state signal and a tick
+        // clock; the section opens on the overview.
+        let ci = state.main_ci.as_ref().expect("fixture carries a CI signal");
+        assert_eq!(ci.state, MainCiState::Red);
+        assert_eq!(state.loop_status.tick_secs, 60);
+        assert!(state.loop_status.last_tick_at_ms.is_some());
+        assert_eq!(state.section, TheHostSection::Overview);
     }
 
     #[test]
@@ -2193,14 +3183,86 @@ mod tests {
         let mut state = TheHostPageState::default();
         assert!(!state.live);
 
-        state.apply_host_snapshot(WorkboardSnapshot::default(), Vec::new(), BTreeMap::new());
+        state.apply_host_snapshot(
+            WorkboardSnapshot::default(),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+            TheHostLoopStatus::default(),
+        );
 
         assert!(state.live);
         assert_eq!(state.snapshot.counts.total_cases, 0);
         assert!(state.snapshot.cases.is_empty());
         assert!(state.standing_orders.is_empty());
         assert!(state.standing_order_enabled.is_empty());
+        // No observation yet is `None` (rendered as Unknown), never the
+        // fixture's red signal carried over as if it were live.
+        assert!(state.main_ci.is_none());
+        assert_eq!(state.loop_status.last_tick_at_ms, None);
         // The blacklist is the contract's compiled default, not page state.
         assert_eq!(state.blacklist.len(), default_blacklist_entries().len());
+    }
+
+    #[test]
+    fn attention_queue_covers_review_blocked_and_proposed() {
+        let state = TheHostPageState::default();
+        let rows = attention_cases(&state.snapshot.cases);
+        let ids: Vec<&str> = rows.iter().map(|(_, case)| case.id.as_str()).collect();
+        // v2 order: the two PR reviews first (snapshot order inside the kind),
+        // then the blocked case, then the proposal.
+        assert_eq!(ids, ["CASE-0008", "CASE-0006", "CASE-0005", "CASE-0004"]);
+        assert_eq!(
+            rows.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            [
+                AttentionKind::Review,
+                AttentionKind::Review,
+                AttentionKind::Blocked,
+                AttentionKind::Proposal
+            ]
+        );
+        // Terminal and active cases never enter the queue.
+        assert!(!ids.contains(&"CASE-0007"));
+        assert!(!ids.contains(&"CASE-0003"));
+    }
+
+    #[test]
+    fn main_ci_badges_cover_the_three_contract_states() {
+        use openbitfun_core::service::i18n::LocaleId;
+
+        let text = gpui_foundation::i18n::fallback_text(LocaleId::EnUS);
+        assert_eq!(main_ci_label(MainCiState::Green, &text), "Green");
+        assert_eq!(main_ci_label(MainCiState::Red, &text), "Red");
+        assert_eq!(main_ci_label(MainCiState::Unknown, &text), "Unknown");
+        assert_eq!(main_ci_tone(MainCiState::Green), CaseStateTone::Success);
+        assert_eq!(main_ci_tone(MainCiState::Red), CaseStateTone::Danger);
+        // Unknown must never borrow the green success tone.
+        assert_eq!(main_ci_tone(MainCiState::Unknown), CaseStateTone::Warning);
+        assert_ne!(
+            main_ci_tone(MainCiState::Unknown),
+            main_ci_tone(MainCiState::Green)
+        );
+    }
+
+    #[test]
+    fn next_pulse_is_the_last_tick_plus_one_interval() {
+        let status = TheHostLoopStatus {
+            tick_secs: 60,
+            last_tick_at_ms: Some(1_000_000),
+        };
+        assert_eq!(next_pulse_at_ms(true, status), Some(1_060_000));
+        // Paused: no next pulse, the strip says so in words.
+        assert_eq!(next_pulse_at_ms(false, status), None);
+        // Before the first tick there is no pulse to project yet.
+        assert_eq!(
+            next_pulse_at_ms(
+                true,
+                TheHostLoopStatus {
+                    tick_secs: 60,
+                    last_tick_at_ms: None
+                }
+            ),
+            None
+        );
     }
 }

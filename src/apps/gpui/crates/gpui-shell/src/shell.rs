@@ -1395,11 +1395,15 @@ impl ShellWindow {
                 snapshot,
                 standing_orders,
                 standing_order_enabled,
+                main_ci,
+                loop_status,
             } => {
                 self.the_host.apply_host_snapshot(
                     snapshot,
                     standing_orders,
                     standing_order_enabled,
+                    main_ci,
+                    loop_status,
                 );
                 cx.notify();
             }

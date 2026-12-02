@@ -2500,6 +2500,9 @@ fn the_host_page_renders_the_case_card_contract_facts(cx: &mut gpui_kit::TestApp
     window.update(|_window, cx| {
         shell.update(cx, |shell, cx| {
             shell.tabs.open(TabKind::Scene(tabs::SceneId::TheHost));
+            // T4 made the overview the scene's front page; the board and its
+            // card facts live on the workbench tab.
+            shell.the_host.section = crate::the_host::TheHostSection::Workbench;
             cx.notify();
         });
     });
@@ -2572,6 +2575,95 @@ fn the_host_page_renders_the_case_card_contract_facts(cx: &mut gpui_kit::TestApp
     bounds_of(&mut window, "the-host-blacklist-entry-0");
 }
 
+/// T4 (M2 总览): the scene opens on the overview — the loop status strip
+/// (on-duty switch / 60s tick / next pulse / main-CI tri-state), the
+/// active-case card, the human-attention queue with all four v2 rows (two PR
+/// reviews, one blocked case, one proposal), the R1 mandate placeholder, and
+/// the rhythm card over the managed standing orders. Clicking a queue row
+/// opens that case's detail on the workbench.
+#[gpui_kit::test]
+fn the_host_overview_renders_status_strip_and_attention_queue(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    install_shell_globals(cx);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (shell, window) = cx.add_window_view(|window, cx| ShellWindow::new(tx, rx, window, cx));
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.tabs.open(TabKind::Scene(tabs::SceneId::TheHost));
+            cx.notify();
+        });
+    });
+    // The overview stacks the status strip and four cards; a tall frame keeps
+    // every assertion below inside the rendered (and hit-testable) area.
+    window.simulate_resize(size(px(1200.), px(1800.)));
+    window.update(|window, cx| window.render_frame(cx));
+
+    assert!(
+        window.debug_bounds("the-host-case-CASE-0007").is_none(),
+        "the overview does not mount the workbench board"
+    );
+    for selector in [
+        "the-host-section-overview",
+        "the-host-section-workbench",
+        "the-host-status-strip",
+        "the-host-status-duty",
+        "the-host-status-tick",
+        "the-host-status-next",
+        "the-host-status-ci",
+        "the-host-status-ci-value",
+        "the-host-status-ci-message",
+        "the-host-status-duty-switch",
+        "scene-card-the-host-now",
+        "the-host-now-case-CASE-0007",
+        "scene-card-the-host-needs",
+        "the-host-need-count",
+        "the-host-need-CASE-0008",
+        "the-host-need-CASE-0006",
+        "the-host-need-CASE-0005",
+        "the-host-need-CASE-0004",
+        "the-host-need-kind-CASE-0008",
+        "the-host-need-kind-CASE-0006",
+        "the-host-need-kind-CASE-0005",
+        "the-host-need-kind-CASE-0004",
+        "the-host-need-pr-CASE-0008",
+        "the-host-need-pr-CASE-0006",
+        "scene-card-the-host-mandate",
+        "the-host-mandate-r1",
+        "scene-card-the-host-rhythm",
+        "the-host-rhythm-so-main-red",
+        "the-host-rhythm-so-weekly-summary",
+    ] {
+        let bounds = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders on the overview"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+
+    // The status strip's switch is the loop pause control.
+    window.update(|window, cx| window.click("the-host-status-duty-switch", cx));
+    window.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|_, cx| {
+        assert!(
+            !shell.update(cx, |shell, _| shell.the_host.on_duty),
+            "the overview switch pauses the loop"
+        );
+    });
+
+    // A queue row opens that case's detail on the workbench. The element id
+    // is the observation path; the debug selector stays the frame handle.
+    window.update(|window, cx| window.click("the-host-need-open-CASE-0004", cx));
+    window.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    assert!(
+        window.debug_bounds("the-host-case-detail").is_some(),
+        "the attention row opens the case detail"
+    );
+}
+
 /// T3 (M1 案子详情): clicking a board case row opens the case detail in the
 /// same workbench scene — lifecycle strip over the seven contract states,
 /// closure conditions and work items, the event timeline with one badge per
@@ -2588,6 +2680,8 @@ fn the_host_case_detail_opens_from_the_board_and_returns(cx: &mut gpui_kit::Test
     window.update(|_, cx| {
         shell.update(cx, |shell, cx| {
             shell.tabs.open(TabKind::Scene(tabs::SceneId::TheHost));
+            // The workbench tab owns the board; the scene opens on overview.
+            shell.the_host.section = crate::the_host::TheHostSection::Workbench;
             cx.notify();
         });
     });
@@ -2693,6 +2787,7 @@ fn the_host_case_detail_renders_explicit_empty_associations(cx: &mut gpui_kit::T
     window.update(|_window, cx| {
         shell.update(cx, |shell, cx| {
             shell.tabs.open(TabKind::Scene(tabs::SceneId::TheHost));
+            shell.the_host.section = crate::the_host::TheHostSection::Workbench;
             shell.the_host.selected_case = Some("CASE-0004".to_string());
             cx.notify();
         });
