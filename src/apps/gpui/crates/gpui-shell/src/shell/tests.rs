@@ -2520,16 +2520,6 @@ fn the_host_page_renders_the_case_card_contract_facts(cx: &mut gpui_kit::TestApp
             .unwrap_or_else(|| panic!("{selector} renders on the workbench page"))
     };
 
-    // The scene scrolls its card column (the blacklist alone is 17 rows).
-    let container = bounds_of(&mut window, "the-host-page");
-    let content = bounds_of(&mut window, "the-host-page-content");
-    assert!(
-        content.size.height > container.size.height,
-        "the workbench keeps a scroll extent: content height {} vs container height {}",
-        content.size.height,
-        container.size.height
-    );
-
     // The contract facts, all on the active case row.
     for selector in [
         "the-host-case-CASE-0007",
@@ -2566,13 +2556,125 @@ fn the_host_page_renders_the_case_card_contract_facts(cx: &mut gpui_kit::TestApp
     bounds_of(&mut window, "the-host-case-state-CASE-0004");
     bounds_of(&mut window, "the-host-case-state-CASE-0003");
 
-    // Subject controls and the read-only safety surface.
+    // Subject controls and the read-only safety surface. T6 moved the
+    // blacklist card to the boundary section; the workbench keeps the orders.
     bounds_of(&mut window, "the-host-duty-state");
     bounds_of(&mut window, "scene-card-the-host-orders");
     bounds_of(&mut window, "the-host-order-toggle-so-main-red");
     bounds_of(&mut window, "the-host-order-toggle-so-weekly-summary");
-    bounds_of(&mut window, "scene-card-the-host-blacklist");
-    bounds_of(&mut window, "the-host-blacklist-entry-0");
+}
+
+/// T6 (M4 边界): the boundary section owns the three semantic zones, the
+/// moved-in contract blacklist (all 17 entries), the ledger event tail as the
+/// audit stream (the fixture's blacklist hit carries its audit number), the R4
+/// budget placeholder, and the stop controls — the duty switch pair plus the
+/// one-click pause.
+#[gpui_kit::test]
+fn the_host_boundary_renders_zones_blacklist_and_audit_stream(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    install_shell_globals(cx);
+    let (tx, rx) = mpsc::unbounded_channel();
+    // The shell must be the window's ROOT view: `click` re-renders the window
+    // pipeline, so an ad-hoc `draw` frame would be replaced mid-click.
+    let (shell, window) = cx.add_window_view(|window, cx| ShellWindow::new(tx, rx, window, cx));
+
+    window.update(|_window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.tabs.open(TabKind::Scene(tabs::SceneId::TheHost));
+            shell.the_host.section = crate::the_host::TheHostSection::Boundary;
+            cx.notify();
+        });
+    });
+    window.simulate_resize(size(px(1200.), px(1800.)));
+    window.update(|window, cx| window.render_frame(cx));
+
+    // The safety page scrolls: zones + 17 blacklist rows + the audit stream
+    // exceed the viewport.
+    let container = window
+        .debug_bounds("the-host-page")
+        .expect("the boundary page renders inside its scroll container");
+    let content = window
+        .debug_bounds("the-host-page-content")
+        .expect("the boundary page column renders");
+    assert!(
+        content.size.height > container.size.height,
+        "the boundary keeps a scroll extent: content height {} vs container height {}",
+        content.size.height,
+        container.size.height
+    );
+
+    for selector in [
+        "the-host-section-overview",
+        "the-host-section-workbench",
+        "the-host-section-boundary",
+        "the-host-boundary-body",
+        "scene-card-the-host-zones",
+        "the-host-zone-free",
+        "the-host-zone-report",
+        "the-host-zone-forbid",
+        "scene-card-the-host-blacklist",
+        "scene-card-the-host-audit",
+        "the-host-audit-body",
+        "the-host-audit-e-4",
+        "the-host-audit-number-e-4",
+        "scene-card-the-host-budget",
+        "the-host-boundary-duty-state",
+        "the-host-boundary-duty-switch",
+        "the-host-boundary-pause",
+    ] {
+        let bounds = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders on the boundary page"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+
+    // The contract's own default entries: the frame pass asserts all 17 rows,
+    // the component test pins the same full list.
+    for index in 0..17 {
+        let selector: &'static str =
+            Box::leak(format!("the-host-blacklist-entry-{index}").into_boxed_str());
+        let bounds = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders on the boundary page"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+
+    // One-click pause: the button sets the duty switch, the switch resumes.
+    window.update(|_, cx| {
+        assert!(
+            shell.update(cx, |shell, _| shell.the_host.on_duty),
+            "the fixture starts on duty"
+        );
+    });
+    window.update(|window, cx| window.click("the-host-boundary-pause", cx));
+    window.run_until_parked();
+    window.update(|_, cx| {
+        assert!(
+            !shell.update(cx, |shell, _| shell.the_host.on_duty),
+            "one click pauses the loop"
+        );
+    });
+
+    // The blacklist card migrated: the workbench no longer mounts it.
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.the_host.section = crate::the_host::TheHostSection::Workbench;
+            cx.notify();
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+    assert!(
+        window
+            .debug_bounds("scene-card-the-host-blacklist")
+            .is_none(),
+        "the blacklist lives on the boundary, not the workbench"
+    );
 }
 
 /// T4 (M2 总览): the scene opens on the overview — the loop status strip

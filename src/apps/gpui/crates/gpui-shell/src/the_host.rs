@@ -19,8 +19,9 @@
 use std::collections::BTreeMap;
 
 use gpui_foundation::i18n::ShellText;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
 use gpui_kit::InteractiveElement as _;
 // `test_support()` registers the plain-div actions (case entry, back) with the
 // UI test observation layer; the wrapper exists only in test builds, so the
@@ -587,15 +588,18 @@ pub(crate) fn case_timeline_events<'a>(
 }
 
 /// Which the-host section the page shows. The scene keeps one `SceneId`; the
-/// overview/workbench split is page-local until the M5 nav grouping lifts the
-/// rows into the sidebar.
+/// overview/workbench/boundary split is page-local until the M5 nav grouping
+/// lifts the rows into the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum TheHostSection {
     /// 总览: what is happening now and what needs the owner.
     #[default]
     Overview,
-    /// 工作台: the case board, case detail, standing orders, and blacklist.
+    /// 工作台: the case board, case detail, and standing orders.
     Workbench,
+    /// 边界: the three-zone boundary, the danger-operation blacklist, the
+    /// blacklist-hit audit stream, and the subject's stop controls.
+    Boundary,
 }
 
 /// The shell-local repair-loop status published with the workboard snapshot.
@@ -970,14 +974,15 @@ pub(crate) fn badge(label: String, tone: gpui_kit::Hsla, cx: &App) -> gpui_kit::
         .child(label)
 }
 
-/// The on-duty switch shared by the workbench header and the overview status
-/// strip. Renders exactly once per section, so the element id never collides.
+/// The on-duty switch shared by the workbench header, the overview status
+/// strip, and the boundary header. Renders exactly once per section, so the
+/// element id never collides.
 fn duty_switch(
     view: WeakEntity<ShellWindow>,
     checked: bool,
-    element_id: &'static str,
+    element_id: SharedString,
 ) -> gpui_kit::component::switch::Switch {
-    Switch::new(SharedString::from(element_id))
+    Switch::new(element_id)
         .checked(checked)
         .on_click(move |checked: &bool, _window, cx| {
             let Some(shell) = view.upgrade() else {
@@ -996,13 +1001,17 @@ fn duty_switch(
         })
 }
 
-/// The workbench header's duty text + switch pair.
+/// The header's duty text + switch pair. The id prefix keeps the element ids
+/// unique per section while the visual shape stays one control.
 fn duty_control(
     state: &TheHostPageState,
     view: WeakEntity<ShellWindow>,
     text: &ShellText,
+    id_prefix: &'static str,
     cx: &App,
 ) -> gpui_kit::Div {
+    let state_selector = format!("{id_prefix}-state");
+    let switch_selector = format!("{id_prefix}-switch");
     div()
         .flex()
         .flex_row()
@@ -1010,7 +1019,7 @@ fn duty_control(
         .gap_2()
         .child(
             div()
-                .debug_selector(|| "the-host-duty-state".to_string())
+                .debug_selector(move || state_selector.clone())
                 .text_sm()
                 .text_color(if state.on_duty {
                     cx.theme().success
@@ -1023,12 +1032,20 @@ fn duty_control(
                     text.the_host_duty_off.clone()
                 }),
         )
-        .child(duty_switch(view, state.on_duty, "the-host-duty"))
+        .child(
+            div()
+                .debug_selector(move || switch_selector.clone())
+                .child(duty_switch(
+                    view,
+                    state.on_duty,
+                    SharedString::from(format!("{id_prefix}-switch")),
+                )),
+        )
 }
 
 /// The page header: the section's own title and description. The duty control
-/// lives in the header on the workbench; the overview's status strip owns it
-/// there.
+/// lives in the header on the workbench and on the boundary; the overview's
+/// status strip owns it there.
 fn render_header(
     state: &TheHostPageState,
     view: WeakEntity<ShellWindow>,
@@ -1043,6 +1060,10 @@ fn render_header(
         TheHostSection::Workbench => (
             text.the_host_section_workbench.clone(),
             text.the_host_subtitle.clone(),
+        ),
+        TheHostSection::Boundary => (
+            text.the_host_section_boundary.clone(),
+            text.the_host_boundary_page_desc.clone(),
         ),
     };
     let mut header = div()
@@ -1071,14 +1092,66 @@ fn render_header(
                         .child(subtitle),
                 ),
         );
-    if state.section == TheHostSection::Workbench {
-        header = header.child(duty_control(state, view, text, cx));
+    match state.section {
+        TheHostSection::Workbench => {
+            header = header.child(duty_control(state, view, text, "the-host-duty", cx));
+        }
+        TheHostSection::Boundary => {
+            header = header.child(boundary_duty_control(state, view, text, cx));
+        }
+        TheHostSection::Overview => {}
     }
     header
 }
 
-/// One section tab (总览 / 工作台). Selecting the workbench always lands on
-/// its board: the tab is a nav destination, while a case detail is entered
+/// The boundary header's stop controls: the same on-duty switch pair plus the
+/// explicit one-click pause. One click sets `on_duty` false and synchronizes
+/// the shell-local repair loop; the switch stays the resume path.
+fn boundary_duty_control(
+    state: &TheHostPageState,
+    view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::Div {
+    let pause_view = view.clone();
+    let pause = Button::new("the-host-boundary-pause")
+        .label(text.the_host_boundary_pause.clone())
+        .small()
+        .with_variant(ButtonVariant::Danger)
+        .disabled(!state.on_duty)
+        .on_click(move |_, _, cx| {
+            let Some(shell) = pause_view.upgrade() else {
+                return;
+            };
+            shell.update(cx, |shell, cx| {
+                shell.the_host.on_duty = false;
+                if let Some(handle) = crate::runtime::runtime_handle() {
+                    handle.set_the_host_on_duty(false);
+                }
+                cx.notify();
+            });
+        });
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .child(duty_control(
+            state,
+            view,
+            text,
+            "the-host-boundary-duty",
+            cx,
+        ))
+        .child(
+            div()
+                .debug_selector(|| "the-host-boundary-pause".to_string())
+                .child(pause),
+        )
+}
+
+/// One section tab (总览 / 工作台 / 边界). Selecting the workbench always lands
+/// on its board: the tab is a nav destination, while a case detail is entered
 /// from a row.
 fn section_tab(
     section: TheHostSection,
@@ -1090,10 +1163,12 @@ fn section_tab(
     let selector: &'static str = match section {
         TheHostSection::Overview => "the-host-section-overview",
         TheHostSection::Workbench => "the-host-section-workbench",
+        TheHostSection::Boundary => "the-host-section-boundary",
     };
     let label = match section {
         TheHostSection::Overview => text.the_host_section_overview.clone(),
         TheHostSection::Workbench => text.the_host_section_workbench.clone(),
+        TheHostSection::Boundary => text.the_host_section_boundary.clone(),
     };
     let active = section == current;
     let tab_view = view;
@@ -1153,6 +1228,13 @@ fn render_section_tabs(
         ))
         .child(section_tab(
             TheHostSection::Workbench,
+            state.section,
+            view.clone(),
+            text,
+            cx,
+        ))
+        .child(section_tab(
+            TheHostSection::Boundary,
             state.section,
             view,
             text,
@@ -1339,7 +1421,7 @@ fn render_status_strip(
                 .child(duty_switch(
                     view,
                     state.on_duty,
-                    "the-host-status-duty-switch",
+                    SharedString::from("the-host-status-duty-switch"),
                 )),
         )
         .into_any_element()
@@ -1775,10 +1857,11 @@ fn render_overview_body(
         .into_any_element()
 }
 
-/// The page: a section switch (总览 / 工作台) over the shared provenance
+/// The page: a section switch (总览 / 工作台 / 边界) over the shared provenance
 /// banner. The overview carries the loop status strip and the human-attention
-/// surface; the workbench keeps the R0 board/detail, standing orders, and
-/// blacklist.
+/// surface; the workbench keeps the R0 board/detail and standing orders; the
+/// boundary owns the three semantic zones, the danger-operation blacklist, the
+/// blacklist-hit audit stream, and the subject's stop controls.
 pub(crate) fn render_page(
     state: &TheHostPageState,
     view: WeakEntity<ShellWindow>,
@@ -1829,9 +1912,11 @@ pub(crate) fn render_page(
             } else {
                 column = column.child(render_overview(state, text, cx));
                 column = column.child(render_cases(state, view.clone(), text, cx));
-                column = column.child(render_standing_orders(state, view.clone(), text, cx));
-                column = column.child(render_blacklist(state, text, cx));
+                column = column.child(render_standing_orders(state, view, text, cx));
             }
+        }
+        TheHostSection::Boundary => {
+            column = column.child(render_boundary_body(state, view, text, cx));
         }
     }
 
@@ -2974,7 +3059,39 @@ fn render_standing_orders(
     card.into_any_element()
 }
 
+/// Entry counts by contract kind: (command, path, external action). The
+/// boundary card's head badges read this instead of hardcoding the split.
+pub(crate) fn blacklist_kind_counts(entries: &[BlacklistEntry]) -> (usize, usize, usize) {
+    let count = |kind: BlacklistKind| entries.iter().filter(|entry| entry.kind == kind).count();
+    (
+        count(BlacklistKind::Command),
+        count(BlacklistKind::Path),
+        count(BlacklistKind::ExternalAction),
+    )
+}
+
 fn render_blacklist(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui_kit::AnyElement {
+    let (commands, paths, external) = blacklist_kind_counts(&state.blacklist);
+    let kind_badge =
+        |label: &str, count: usize| badge(format!("{label} {count}"), cx.theme().danger, cx);
+    let counts = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .child(kind_badge(
+            blacklist_kind_label(BlacklistKind::Command, text),
+            commands,
+        ))
+        .child(kind_badge(
+            blacklist_kind_label(BlacklistKind::Path, text),
+            paths,
+        ))
+        .child(kind_badge(
+            blacklist_kind_label(BlacklistKind::ExternalAction, text),
+            external,
+        ));
     let mut card = scene_card("the-host-blacklist", cx)
         .child(scene_card_head(
             format!(
@@ -2983,7 +3100,7 @@ fn render_blacklist(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpu
                 state.blacklist.len()
             ),
             Some(text.the_host_blacklist_desc.clone()),
-            None,
+            Some(counts.into_any_element()),
             cx,
         ))
         .child(
@@ -3036,6 +3153,408 @@ fn render_blacklist(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpu
         );
     }
     card.into_any_element()
+}
+
+/// The boundary page body: the three semantic zones (11-29 decision copy),
+/// the moved-in danger-operation blacklist, the ledger event tail as the audit
+/// stream (blacklist hits carry their audit number), and the R4 planning card.
+fn render_boundary_body(
+    state: &TheHostPageState,
+    _view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    div()
+        .debug_selector(|| "the-host-boundary-body".to_string())
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(render_zones(text, cx))
+        .child(render_blacklist(state, text, cx))
+        .child(render_audit_stream(state, text, cx))
+        .child(render_budget_card(text, cx))
+        .into_any_element()
+}
+
+/// One zone column's copy, borrowed from [`ShellText`].
+struct ZoneCopy<'a> {
+    id: &'static str,
+    title: &'a str,
+    badge_text: &'a str,
+    desc: &'a str,
+    items: [&'a str; 4],
+    tone: CaseStateTone,
+}
+
+/// The three boundary zones in the v2 order. The copy is the 11-29 decision
+/// semantics (report = after-the-fact notice, no pre-approval); the contract
+/// carries no zone data, so the card invents no per-zone state.
+fn boundary_zones(text: &ShellText) -> [ZoneCopy<'_>; 3] {
+    [
+        ZoneCopy {
+            id: "free",
+            title: &text.the_host_zone_free,
+            badge_text: &text.the_host_zone_free_badge,
+            desc: &text.the_host_zone_free_desc,
+            items: [
+                &text.the_host_zone_free_item_1,
+                &text.the_host_zone_free_item_2,
+                &text.the_host_zone_free_item_3,
+                &text.the_host_zone_free_item_4,
+            ],
+            tone: CaseStateTone::Success,
+        },
+        ZoneCopy {
+            id: "report",
+            title: &text.the_host_zone_report,
+            badge_text: &text.the_host_zone_report_badge,
+            desc: &text.the_host_zone_report_desc,
+            items: [
+                &text.the_host_zone_report_item_1,
+                &text.the_host_zone_report_item_2,
+                &text.the_host_zone_report_item_3,
+                &text.the_host_zone_report_item_4,
+            ],
+            tone: CaseStateTone::Warning,
+        },
+        ZoneCopy {
+            id: "forbid",
+            title: &text.the_host_zone_forbid,
+            badge_text: &text.the_host_zone_forbid_badge,
+            desc: &text.the_host_zone_forbid_desc,
+            items: [
+                &text.the_host_zone_forbid_item_1,
+                &text.the_host_zone_forbid_item_2,
+                &text.the_host_zone_forbid_item_3,
+                &text.the_host_zone_forbid_item_4,
+            ],
+            tone: CaseStateTone::Danger,
+        },
+    ]
+}
+
+fn render_zones(text: &ShellText, cx: &App) -> gpui_kit::AnyElement {
+    let mut body = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_start()
+        .gap_4()
+        .px_4()
+        .pb_4();
+    for zone in boundary_zones(text) {
+        let selector = format!("the-host-zone-{}", zone.id);
+        let tone = zone.tone.color(cx);
+        let mut items = div().flex().flex_col().gap_1();
+        for item in zone.items {
+            items = items.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("·"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(item.to_string()),
+                    ),
+            );
+        }
+        body = body.child(
+            div()
+                .debug_selector(move || selector.clone())
+                .flex_1()
+                .min_w(px(220.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(zone.title.to_string()),
+                        )
+                        .child(badge(zone.badge_text.to_string(), tone, cx)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(zone.desc.to_string()),
+                )
+                .child(items),
+        );
+    }
+    scene_card("the-host-zones", cx)
+        .child(scene_card_head(
+            text.the_host_zones_title.clone(),
+            Some(text.the_host_zones_desc.clone()),
+            None,
+            cx,
+        ))
+        .child(body)
+        .into_any_element()
+}
+
+/// How many ledger events the audit stream shows. The snapshot already caps
+/// its tail at the contract limit; the page keeps the visible slice shorter so
+/// the safety page stays scannable.
+const AUDIT_STREAM_LIMIT: usize = 20;
+
+/// The audit stream: the ledger's newest-first event tail. Every row is a
+/// fact ("事件即审计"); a `blacklist_hit` row additionally names the entry's
+/// audit number — the event id the core audit wrote (`evt_xxxx`).
+fn render_audit_stream(
+    state: &TheHostPageState,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let events: Vec<&WorkCaseEvent> = state
+        .snapshot
+        .recent_events
+        .iter()
+        .take(AUDIT_STREAM_LIMIT)
+        .collect();
+    let tags = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(badge(text.the_host_audit_r0.clone(), cx.theme().info, cx))
+        .child(badge(
+            text.the_host_audit_r4.clone(),
+            cx.theme().muted_foreground,
+            cx,
+        ));
+    let card = scene_card("the-host-audit", cx).child(scene_card_head(
+        format!("{} ({})", text.the_host_audit_title, events.len()),
+        Some(text.the_host_audit_desc.clone()),
+        Some(tags.into_any_element()),
+        cx,
+    ));
+    let mut rows = div()
+        .debug_selector(|| "the-host-audit-body".to_string())
+        .flex()
+        .flex_col();
+    if events.is_empty() {
+        rows = rows.child(
+            scene_card_row(false, cx)
+                .debug_selector(|| "the-host-audit-empty".to_string())
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_audit_empty.clone()),
+                ),
+        );
+    }
+    for (index, event) in events.iter().enumerate() {
+        let selector = format!("the-host-audit-{}", event.id);
+        let tone = event_kind_tone(event.kind).color(cx);
+        let kind_label = event_kind_label(event.kind, text).to_string();
+        let hit = event.kind == WorkCaseEventKind::BlacklistHit;
+        let mut meta = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(event.case_id.clone()),
+            );
+        if let Some(run_id) = event.run_id.as_ref() {
+            meta = meta
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("·"),
+                )
+                .child(
+                    div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(run_id.clone()),
+                );
+        }
+        if hit {
+            let audit_id = event.id.clone();
+            meta = meta
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("·"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_audit_number.clone()),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("the-host-audit-number-{audit_id}"))
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(format!("#{}", event.id)),
+                );
+        }
+        let body = match event.detail.as_deref() {
+            Some(detail) => div()
+                .min_w_0()
+                .text_sm()
+                .text_color(cx.theme().foreground)
+                .child(detail.to_string())
+                .into_any_element(),
+            None => div()
+                .min_w_0()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(event.kind.as_str().to_string())
+                .into_any_element(),
+        };
+        rows = rows.child(
+            scene_card_row(index > 0, cx)
+                .debug_selector(move || selector.clone())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_3()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(84.))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(crate::tasks::format_occurrence_datetime(event.at_ms)),
+                        )
+                        .child(div().flex_shrink_0().child(badge(kind_label, tone, cx)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(body)
+                                .child(meta),
+                        ),
+                ),
+        );
+    }
+    card.child(rows).into_any_element()
+}
+
+/// The R4 planning card: budget and quiet hours are placeholders (the
+/// contract carries neither yet), while the stop means row names what really
+/// stops the loop today.
+fn render_budget_card(text: &ShellText, cx: &App) -> gpui_kit::AnyElement {
+    let row =
+        |label: &str, value: &str, divider: bool, extra: Option<gpui_kit::AnyElement>, cx: &App| {
+            scene_card_row(divider, cx).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .child(label.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(value.to_string()),
+                            ),
+                    )
+                    .children(extra),
+            )
+        };
+    scene_card("the-host-budget", cx)
+        .child(scene_card_head(
+            text.the_host_budget_title.clone(),
+            Some(text.the_host_budget_desc.clone()),
+            Some(
+                div()
+                    .child(badge(
+                        text.the_host_budget_plan.clone(),
+                        cx.theme().muted_foreground,
+                        cx,
+                    ))
+                    .into_any_element(),
+            ),
+            cx,
+        ))
+        .child(row(
+            &text.the_host_budget_case,
+            &text.the_host_budget_case_value,
+            false,
+            None,
+            cx,
+        ))
+        .child(row(
+            &text.the_host_budget_quiet,
+            &text.the_host_budget_quiet_value,
+            true,
+            None,
+            cx,
+        ))
+        .child(row(
+            &text.the_host_budget_stop,
+            &text.the_host_budget_stop_value,
+            true,
+            Some(
+                badge(
+                    text.the_host_budget_available.clone(),
+                    cx.theme().success,
+                    cx,
+                )
+                .into_any_element(),
+            ),
+            cx,
+        ))
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -3658,5 +4177,28 @@ mod tests {
             ]
         );
         assert_eq!(run_verified_count(case), (1, 3));
+    }
+
+    #[test]
+    fn blacklist_kind_counts_split_the_contract_defaults() {
+        let entries = fixture_blacklist();
+        assert_eq!(entries.len(), 17, "the contract ships 17 default entries");
+        assert_eq!(
+            blacklist_kind_counts(&entries),
+            (9, 7, 1),
+            "command 9 / path 7 / external action 1"
+        );
+
+        // Empty and single-kind lists stay correct: the counts are derived,
+        // never hardcoded.
+        assert_eq!(blacklist_kind_counts(&[]), (0, 0, 0));
+        assert_eq!(
+            blacklist_kind_counts(&[BlacklistEntry {
+                kind: BlacklistKind::Path,
+                pattern: "/etc/*".to_string(),
+                reason: "r".to_string(),
+            }]),
+            (0, 1, 0)
+        );
     }
 }

@@ -1575,3 +1575,47 @@ gpui-shell-the-host-run-steps-empty = This case has no work items yet.
 gpui-shell-the-host-run-open-case = Open case
 gpui-shell-the-host-run-rail-title = Case context
 gpui-shell-the-host-run-rail-empty = This session is not attributed to a case.
+
+# T6 boundary section
+gpui-shell-the-host-section-boundary = Boundary
+gpui-shell-the-host-boundary-page-desc = Full permissions + the danger-operation blacklist (11-29 decision): outside the blacklist actions are audited without interruption; inside it they are hard-blocked. The boundary is configuration, not a prompt per action.
+gpui-shell-the-host-boundary-pause = Pause the loop
+gpui-shell-the-host-zones-title = Three zones
+gpui-shell-the-host-zones-desc = Report = after-the-fact notice that can be rolled back; there is no pre-approval (11-29 decision).
+gpui-shell-the-host-zone-free = Free zone
+gpui-shell-the-host-zone-free-badge = Audit only
+gpui-shell-the-host-zone-free-desc = Inside the scope, autonomous.
+gpui-shell-the-host-zone-free-item-1 = Read, write, and edit files inside the workspace
+gpui-shell-the-host-zone-free-item-2 = Run tests, builds, searches, and docs reads
+gpui-shell-the-host-zone-free-item-3 = Create branches, commit, open draft PRs
+gpui-shell-the-host-zone-free-item-4 = Internal notes and knowledge drafts
+gpui-shell-the-host-zone-report = Report zone
+gpui-shell-the-host-zone-report-badge = Report after
+gpui-shell-the-host-zone-report-desc = Allowed, but people must know; notify by default and keep it reversible.
+gpui-shell-the-host-zone-report-item-1 = Merge to main, change protected branches
+gpui-shell-the-host-zone-report-item-2 = Deploy to staging, change shared config
+gpui-shell-the-host-zone-report-item-3 = Send external messages, publish docs
+gpui-shell-the-host-zone-report-item-4 = Bulk rewrites, cross-project changes
+gpui-shell-the-host-zone-forbid = Forbidden zone
+gpui-shell-the-host-zone-forbid-badge = Hard block
+gpui-shell-the-host-zone-forbid-desc = Forbidden zone = the blacklist: a hit blocks and audits.
+gpui-shell-the-host-zone-forbid-item-1 = Force push / delete branches or tags
+gpui-shell-the-host-zone-forbid-item-2 = Read or write credential and secret files
+gpui-shell-the-host-zone-forbid-item-3 = Recursive deletion / disk wiping
+gpui-shell-the-host-zone-forbid-item-4 = Change CI or release config, publish outward
+gpui-shell-the-host-audit-title = Audit stream
+gpui-shell-the-host-audit-desc = Events are the audit: the ledger event tail; blacklist hits carry their audit number.
+gpui-shell-the-host-audit-r0 = Hit audit R0
+gpui-shell-the-host-audit-r4 = All actions R4
+gpui-shell-the-host-audit-empty = No audit events yet.
+gpui-shell-the-host-audit-number = audit
+gpui-shell-the-host-budget-title = Budget and quiet hours
+gpui-shell-the-host-budget-desc = Per-mandate token / money / time caps with a hard stop (contract not landed; planned).
+gpui-shell-the-host-budget-plan = Plan · R4
+gpui-shell-the-host-budget-case = Per-case budget
+gpui-shell-the-host-budget-case-value = Planned: a hard stop and report when exceeded (evaluated with the R1 case contract)
+gpui-shell-the-host-budget-quiet = Quiet hours
+gpui-shell-the-host-budget-quiet-value = Planned: 23:00-07:30 runs read-only pulses only, no deep work dispatch
+gpui-shell-the-host-budget-stop = Stop means in effect today
+gpui-shell-the-host-budget-stop-value = On-duty switch (pause the loop) · blacklist hard block · case Blocked/Cancelled
+gpui-shell-the-host-budget-available = Available

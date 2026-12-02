@@ -1558,3 +1558,47 @@ gpui-shell-the-host-run-steps-empty = 本案暂无工作项
 gpui-shell-the-host-run-open-case = 打开案子
 gpui-shell-the-host-run-rail-title = 案子上下文
 gpui-shell-the-host-run-rail-empty = 本会话未归属案子
+
+# T6 boundary section
+gpui-shell-the-host-section-boundary = 边界
+gpui-shell-the-host-boundary-page-desc = 权限全开 + 危险操作黑名单（11-29 拍板）：黑名单外只审计不打断，黑名单内硬拦。边界是配置，不是每次弹窗。
+gpui-shell-the-host-boundary-pause = 一键暂停环路
+gpui-shell-the-host-zones-title = 三区语义
+gpui-shell-the-host-zones-desc = 报备 = 事后通知可回滚，不再事前审批（11-29 拍板）。
+gpui-shell-the-host-zone-free = 自由区
+gpui-shell-the-host-zone-free-badge = 只审计
+gpui-shell-the-host-zone-free-desc = 在范围内，自主。
+gpui-shell-the-host-zone-free-item-1 = 工作区内读写、编辑、临时文件
+gpui-shell-the-host-zone-free-item-2 = 跑测试、构建、搜索、读文档
+gpui-shell-the-host-zone-free-item-3 = 建分支、提交、开 draft PR
+gpui-shell-the-host-zone-free-item-4 = 内部笔记、知识草案
+gpui-shell-the-host-zone-report = 报备区
+gpui-shell-the-host-zone-report-badge = 事后报告
+gpui-shell-the-host-zone-report-desc = 可以做，但要让人知道；默认通知 + 可回滚。
+gpui-shell-the-host-zone-report-item-1 = 合并主干、改 protected branch
+gpui-shell-the-host-zone-report-item-2 = 部署 staging、改共享配置
+gpui-shell-the-host-zone-report-item-3 = 对外发消息、发布文档
+gpui-shell-the-host-zone-report-item-4 = 批量改写、跨项目变更
+gpui-shell-the-host-zone-forbid = 禁区
+gpui-shell-the-host-zone-forbid-badge = 硬拦
+gpui-shell-the-host-zone-forbid-desc = 禁区 = 黑名单 · 命中即阻断并审计。
+gpui-shell-the-host-zone-forbid-item-1 = 强推 / 删分支删 tag
+gpui-shell-the-host-zone-forbid-item-2 = 凭据与密钥文件读写
+gpui-shell-the-host-zone-forbid-item-3 = 递归删除 / 磁盘写零
+gpui-shell-the-host-zone-forbid-item-4 = 改 CI / 发布配置、对外发布
+gpui-shell-the-host-audit-title = 审计流
+gpui-shell-the-host-audit-desc = 事件即审计：账本事件尾部 · 黑名单命中附审计号
+gpui-shell-the-host-audit-r0 = 命中审计 R0
+gpui-shell-the-host-audit-r4 = 全动作 R4
+gpui-shell-the-host-audit-empty = 暂无审计事件
+gpui-shell-the-host-audit-number = 审计
+gpui-shell-the-host-budget-title = 预算与静默
+gpui-shell-the-host-budget-desc = 每个职责 token / 钱 / 时间上限 · 硬停止（契约未落，先立约定）
+gpui-shell-the-host-budget-plan = 规划 · R4
+gpui-shell-the-host-budget-case = 单案预算
+gpui-shell-the-host-budget-case-value = 规划：超限硬停并报备（R1+ 评估）
+gpui-shell-the-host-budget-quiet = 静默时段
+gpui-shell-the-host-budget-quiet-value = 规划：23:00–07:30 只跑只读脉冲，不派发深工作
+gpui-shell-the-host-budget-stop = 当前生效的停止手段
+gpui-shell-the-host-budget-stop-value = 在岗开关（环路暂停）· 黑名单硬拦 · 案子 Blocked/Cancelled
+gpui-shell-the-host-budget-available = 可用

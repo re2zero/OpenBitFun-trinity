@@ -1558,3 +1558,47 @@ gpui-shell-the-host-run-steps-empty = 本案尚無工作項
 gpui-shell-the-host-run-open-case = 開啟案子
 gpui-shell-the-host-run-rail-title = 案子上下文
 gpui-shell-the-host-run-rail-empty = 本工作階段未歸屬案子
+
+# T6 boundary section
+gpui-shell-the-host-section-boundary = 邊界
+gpui-shell-the-host-boundary-page-desc = 權限全開 + 危險操作黑名單（11-29 拍板）：黑名單外只審計不阻斷，黑名單內硬攔。邊界是配置，不是每次彈窗。
+gpui-shell-the-host-boundary-pause = 一鍵暫停環路
+gpui-shell-the-host-zones-title = 三區語義
+gpui-shell-the-host-zones-desc = 報備 = 事後通知可回滾，不再事前審批（11-29 拍板）。
+gpui-shell-the-host-zone-free = 自由區
+gpui-shell-the-host-zone-free-badge = 只審計
+gpui-shell-the-host-zone-free-desc = 在範圍內，自主。
+gpui-shell-the-host-zone-free-item-1 = 工作區內讀寫、編輯、臨時檔案
+gpui-shell-the-host-zone-free-item-2 = 跑測試、建置、搜尋、讀文件
+gpui-shell-the-host-zone-free-item-3 = 建分支、提交、開 draft PR
+gpui-shell-the-host-zone-free-item-4 = 內部筆記、知識草案
+gpui-shell-the-host-zone-report = 報備區
+gpui-shell-the-host-zone-report-badge = 事後報告
+gpui-shell-the-host-zone-report-desc = 可以做，但要讓人知道；預設通知 + 可回滾。
+gpui-shell-the-host-zone-report-item-1 = 合併主幹、改 protected branch
+gpui-shell-the-host-zone-report-item-2 = 部署 staging、改共享設定
+gpui-shell-the-host-zone-report-item-3 = 對外發訊息、發布文件
+gpui-shell-the-host-zone-report-item-4 = 批次改寫、跨專案變更
+gpui-shell-the-host-zone-forbid = 禁區
+gpui-shell-the-host-zone-forbid-badge = 硬攔
+gpui-shell-the-host-zone-forbid-desc = 禁區 = 黑名單 · 命中即阻斷並審計。
+gpui-shell-the-host-zone-forbid-item-1 = 強推 / 刪分支刪 tag
+gpui-shell-the-host-zone-forbid-item-2 = 憑據與金鑰檔案讀寫
+gpui-shell-the-host-zone-forbid-item-3 = 遞迴刪除 / 磁碟寫零
+gpui-shell-the-host-zone-forbid-item-4 = 改 CI / 發布設定、對外發布
+gpui-shell-the-host-audit-title = 審計流
+gpui-shell-the-host-audit-desc = 事件即審計：帳本事件尾部 · 黑名單命中附審計號
+gpui-shell-the-host-audit-r0 = 命中審計 R0
+gpui-shell-the-host-audit-r4 = 全動作 R4
+gpui-shell-the-host-audit-empty = 暫無審計事件
+gpui-shell-the-host-audit-number = 審計
+gpui-shell-the-host-budget-title = 預算與靜默
+gpui-shell-the-host-budget-desc = 每個職責 token / 錢 / 時間上限 · 硬停止（契約未落，先立約定）
+gpui-shell-the-host-budget-plan = 規劃 · R4
+gpui-shell-the-host-budget-case = 單案預算
+gpui-shell-the-host-budget-case-value = 規劃：超限硬停並報備（R1+ 評估）
+gpui-shell-the-host-budget-quiet = 靜默時段
+gpui-shell-the-host-budget-quiet-value = 規劃：23:00–07:30 只跑唯讀脈衝，不派發深工作
+gpui-shell-the-host-budget-stop = 目前生效的停止手段
+gpui-shell-the-host-budget-stop-value = 在崗開關（環路暫停）· 黑名單硬攔 · 案子 Blocked/Cancelled
+gpui-shell-the-host-budget-available = 可用
