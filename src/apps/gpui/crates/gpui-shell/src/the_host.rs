@@ -26,6 +26,7 @@ use gpui_kit::InteractiveElement as _;
 // `test_support()` registers the plain-div actions (case entry, back) with the
 // UI test observation layer; the wrapper exists only in test builds, so the
 // production shell links no observation machinery.
+use gpui_kit::assets::IconName;
 #[cfg(test)]
 use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::{div, prelude::*, px, App, FontWeight, IntoElement, SharedString, WeakEntity};
@@ -35,7 +36,7 @@ use openbitfun_product_domains::the_host::{
     WorkboardSnapshot,
 };
 
-use crate::shell::{scene_card, scene_card_head, scene_card_row, ShellWindow};
+use crate::shell::{brand_empty_card, scene_card, scene_card_head, scene_card_row, ShellWindow};
 
 /// Fixture snapshot in the T3 `workboard_snapshot` wire shape (`camelCase`).
 /// Cases are ordered newest-updated first, like the read model's own sort.
@@ -587,9 +588,9 @@ pub(crate) fn case_timeline_events<'a>(
     timeline
 }
 
-/// Which the-host section the page shows. The scene keeps one `SceneId`; the
-/// overview/workbench/boundary split is page-local until the M5 nav grouping
-/// lifts the rows into the sidebar.
+/// Which the-host section the page shows. The scene keeps one `SceneId`; since
+/// M5 the five sections are the sidebar nav rows under the 主理人 THE-HOST
+/// group (v2), and the page no longer carries its own section tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum TheHostSection {
     /// 总览: what is happening now and what needs the owner.
@@ -597,9 +598,47 @@ pub(crate) enum TheHostSection {
     Overview,
     /// 工作台: the case board, case detail, and standing orders.
     Workbench,
+    /// 知识: the R2 route page (claims with provenance/confidence, memory
+    /// layers, subject-bundle migration). Renders an honest empty card — the
+    /// page never shows demo data.
+    Knowledge,
+    /// 能力: the R3 route page (skill slots, trust/envelope/eval, the
+    /// registration gate). The skill behavior itself exists (R0 tool closure);
+    /// the page renders an honest empty card plus the real skills destination.
+    Capability,
     /// 边界: the three-zone boundary, the danger-operation blacklist, the
     /// blacklist-hit audit stream, and the subject's stop controls.
     Boundary,
+}
+
+impl TheHostSection {
+    /// The section's nav/page label (also the scene tab's suffix).
+    pub(crate) fn label<'a>(self, text: &'a ShellText) -> &'a str {
+        match self {
+            Self::Overview => &text.the_host_section_overview,
+            Self::Workbench => &text.the_host_section_workbench,
+            Self::Knowledge => &text.the_host_section_knowledge,
+            Self::Capability => &text.the_host_section_capability,
+            Self::Boundary => &text.the_host_section_boundary,
+        }
+    }
+
+    /// The sidebar nav row glyph (v2: home / board / book / plug / shield).
+    pub(crate) fn icon(self) -> IconName {
+        match self {
+            Self::Overview => IconName::House,
+            Self::Workbench => IconName::Kanban,
+            Self::Knowledge => IconName::BookOpen,
+            Self::Capability => IconName::Plug,
+            Self::Boundary => IconName::Shield,
+        }
+    }
+
+    /// Whether the section is a planned (R2/R3) route page rather than a
+    /// live projection.
+    fn is_route(self) -> bool {
+        matches!(self, Self::Knowledge | Self::Capability)
+    }
 }
 
 /// The shell-local repair-loop status published with the workboard snapshot.
@@ -1061,11 +1100,40 @@ fn render_header(
             text.the_host_section_workbench.clone(),
             text.the_host_subtitle.clone(),
         ),
+        TheHostSection::Knowledge => (
+            text.the_host_section_knowledge.clone(),
+            text.the_host_knowledge_page_desc.clone(),
+        ),
+        TheHostSection::Capability => (
+            text.the_host_section_capability.clone(),
+            text.the_host_capability_page_desc.clone(),
+        ),
         TheHostSection::Boundary => (
             text.the_host_section_boundary.clone(),
             text.the_host_boundary_page_desc.clone(),
         ),
     };
+    let route_chip = match state.section {
+        TheHostSection::Knowledge => Some(text.the_host_knowledge_route.clone()),
+        TheHostSection::Capability => Some(text.the_host_capability_route.clone()),
+        _ => None,
+    };
+    let mut title_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .min_w_0()
+        .child(
+            div()
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(cx.theme().foreground)
+                .child(title),
+        );
+    if let Some(route_chip) = route_chip {
+        title_row = title_row.child(badge(route_chip, cx.theme().info, cx));
+    }
     let mut header = div()
         .flex()
         .flex_row()
@@ -1078,13 +1146,7 @@ fn render_header(
                 .flex_col()
                 .gap_0p5()
                 .min_w_0()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(cx.theme().foreground)
-                        .child(title),
-                )
+                .child(title_row)
                 .child(
                     div()
                         .text_sm()
@@ -1099,7 +1161,7 @@ fn render_header(
         TheHostSection::Boundary => {
             header = header.child(boundary_duty_control(state, view, text, cx));
         }
-        TheHostSection::Overview => {}
+        TheHostSection::Overview | TheHostSection::Knowledge | TheHostSection::Capability => {}
     }
     header
 }
@@ -1148,98 +1210,6 @@ fn boundary_duty_control(
                 .debug_selector(|| "the-host-boundary-pause".to_string())
                 .child(pause),
         )
-}
-
-/// One section tab (总览 / 工作台 / 边界). Selecting the workbench always lands
-/// on its board: the tab is a nav destination, while a case detail is entered
-/// from a row.
-fn section_tab(
-    section: TheHostSection,
-    current: TheHostSection,
-    view: WeakEntity<ShellWindow>,
-    text: &ShellText,
-    cx: &App,
-) -> impl IntoElement {
-    let selector: &'static str = match section {
-        TheHostSection::Overview => "the-host-section-overview",
-        TheHostSection::Workbench => "the-host-section-workbench",
-        TheHostSection::Boundary => "the-host-section-boundary",
-    };
-    let label = match section {
-        TheHostSection::Overview => text.the_host_section_overview.clone(),
-        TheHostSection::Workbench => text.the_host_section_workbench.clone(),
-        TheHostSection::Boundary => text.the_host_section_boundary.clone(),
-    };
-    let active = section == current;
-    let tab_view = view;
-    let tab = div()
-        .id(SharedString::from(selector))
-        .debug_selector(move || selector.to_string())
-        .cursor_pointer()
-        .px_3()
-        .py_1p5()
-        .rounded(cx.theme().radius)
-        .text_sm()
-        .when(active, |this| {
-            this.bg(cx.theme().selection)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(cx.theme().foreground)
-        })
-        .when(!active, |this| {
-            this.text_color(cx.theme().muted_foreground)
-                .hover(|style| style.bg(cx.theme().muted))
-        })
-        .on_click(move |_, _, cx| {
-            let Some(shell) = tab_view.upgrade() else {
-                return;
-            };
-            shell.update(cx, |shell, cx| {
-                shell.the_host.section = section;
-                if section == TheHostSection::Workbench {
-                    shell.the_host.selected_case = None;
-                }
-                cx.notify();
-            });
-        })
-        .child(label);
-    #[cfg(test)]
-    let tab = tab.test_support();
-    tab
-}
-
-fn render_section_tabs(
-    state: &TheHostPageState,
-    view: WeakEntity<ShellWindow>,
-    text: &ShellText,
-    cx: &App,
-) -> gpui_kit::Div {
-    div()
-        .debug_selector(|| "the-host-section-tabs".to_string())
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .child(section_tab(
-            TheHostSection::Overview,
-            state.section,
-            view.clone(),
-            text,
-            cx,
-        ))
-        .child(section_tab(
-            TheHostSection::Workbench,
-            state.section,
-            view.clone(),
-            text,
-            cx,
-        ))
-        .child(section_tab(
-            TheHostSection::Boundary,
-            state.section,
-            view,
-            text,
-            cx,
-        ))
 }
 
 /// The overview status strip: on-duty switch, repair-loop tick, next pulse,
@@ -1857,11 +1827,14 @@ fn render_overview_body(
         .into_any_element()
 }
 
-/// The page: a section switch (总览 / 工作台 / 边界) over the shared provenance
-/// banner. The overview carries the loop status strip and the human-attention
-/// surface; the workbench keeps the R0 board/detail and standing orders; the
-/// boundary owns the three semantic zones, the danger-operation blacklist, the
-/// blacklist-hit audit stream, and the subject's stop controls.
+/// The page: the shared provenance banner plus the active section body. The
+/// five sections are the sidebar nav destinations (M5 lifts the T4-T6 page
+/// switch into the 主理人 THE-HOST nav group). The overview carries the loop
+/// status strip and the human-attention surface; the workbench keeps the R0
+/// board/detail and standing orders; knowledge and capability are the R2/R3
+/// route pages and render honest empty cards; the boundary owns the three
+/// semantic zones, the danger-operation blacklist, the blacklist-hit audit
+/// stream, and the subject's stop controls.
 pub(crate) fn render_page(
     state: &TheHostPageState,
     view: WeakEntity<ShellWindow>,
@@ -1875,12 +1848,14 @@ pub(crate) fn render_page(
         .gap_3()
         .p_4()
         .debug_selector(|| "the-host-page-content".to_string())
-        .child(render_header(state, view.clone(), text, cx))
-        .child(render_section_tabs(state, view.clone(), text, cx))
-        .child(
-            // Loud provenance banner: live host projection once the service
-            // published a snapshot, demo fixture before that. The page never
-            // passes fixture cases off as host history.
+        .child(render_header(state, view.clone(), text, cx));
+    if !state.section.is_route() {
+        // Loud provenance banner: live host projection once the service
+        // published a snapshot, demo fixture before that. The page never
+        // passes fixture cases off as host history. Route pages show no
+        // ledger data at all, so they omit the banner instead of claiming a
+        // projection they do not have.
+        column = column.child(
             div()
                 .debug_selector(|| "the-host-fixture-note".to_string())
                 .text_xs()
@@ -1891,6 +1866,7 @@ pub(crate) fn render_page(
                     text.the_host_fixture_note.clone()
                 }),
         );
+    }
 
     match state.section {
         TheHostSection::Overview => {
@@ -1900,9 +1876,9 @@ pub(crate) fn render_page(
         }
         TheHostSection::Workbench => {
             // Board ↔ detail is a page-local switch (the v2 board-list ↔
-            // case-detail pair): the header, section tabs, and provenance
-            // banner stay put, the body swaps. A selection the live snapshot
-            // no longer carries falls back to the board instead of a void.
+            // case-detail pair): the header and provenance banner stay put,
+            // the body swaps. A selection the live snapshot no longer carries
+            // falls back to the board instead of a void.
             let detail_case = state
                 .selected_case
                 .as_deref()
@@ -1915,12 +1891,80 @@ pub(crate) fn render_page(
                 column = column.child(render_standing_orders(state, view, text, cx));
             }
         }
+        TheHostSection::Knowledge | TheHostSection::Capability => {
+            column = column.child(render_route_empty(state.section, view, text, cx));
+        }
         TheHostSection::Boundary => {
             column = column.child(render_boundary_body(state, view, text, cx));
         }
     }
 
     column.into_any_element()
+}
+
+/// A planned-route page (R2 knowledge / R3 capability): one honest empty card
+/// over the scene canvas — the design's full pages are not implemented, so the
+/// page says so instead of rendering demo claims or invented skills. The
+/// capability card carries the one real destination that exists today (the
+/// skills settings page); the knowledge card stays actionless because no
+/// knowledge surface exists yet.
+fn render_route_empty(
+    section: TheHostSection,
+    view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let (selector, icon, title, description) = match section {
+        TheHostSection::Knowledge => (
+            "the-host-knowledge-route",
+            IconName::BookOpen,
+            &text.the_host_knowledge_empty_title,
+            &text.the_host_knowledge_empty_desc,
+        ),
+        TheHostSection::Capability => (
+            "the-host-capability-route",
+            IconName::Plug,
+            &text.the_host_capability_empty_title,
+            &text.the_host_capability_empty_desc,
+        ),
+        // The route renderer only serves the two planned sections.
+        TheHostSection::Overview | TheHostSection::Workbench | TheHostSection::Boundary => {
+            return div().into_any_element();
+        }
+    };
+    let action = if section == TheHostSection::Capability {
+        let open = view;
+        Some(
+            Button::new("the-host-capability-open-skills")
+                .debug_selector(|| "the-host-capability-open-skills".to_string())
+                .label(text.the_host_capability_open_skills.clone())
+                .small()
+                .with_variant(ButtonVariant::Secondary)
+                .on_click(move |_, window, cx| {
+                    let Some(shell) = open.upgrade() else {
+                        return;
+                    };
+                    shell.update(cx, |shell, cx| {
+                        shell.open_settings_entry(
+                            crate::settings::SettingsEntry::Skills,
+                            window,
+                            cx,
+                        );
+                    });
+                })
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
+    div()
+        .debug_selector(move || selector.to_string())
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(brand_empty_card(icon, title, description, action, cx))
+        .into_any_element()
 }
 
 fn render_overview(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui_kit::AnyElement {

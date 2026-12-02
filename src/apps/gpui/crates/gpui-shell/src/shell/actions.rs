@@ -303,7 +303,14 @@ impl ShellWindow {
                 }
                 cx.notify();
             }
-            NavAction::TheHost => {
+            NavAction::TheHost(section) => {
+                // Each the-host nav row is a section destination of the single
+                // scene: the row sets the section (the workbench row always
+                // lands on the board; a case detail is entered from a row).
+                self.the_host.section = section;
+                if section == crate::the_host::TheHostSection::Workbench {
+                    self.the_host.selected_case = None;
+                }
                 self.tabs.open(TabKind::Scene(SceneId::TheHost));
                 // The card is a live projection: refresh it on open instead of
                 // waiting for the next repair-loop tick.
@@ -312,7 +319,6 @@ impl ShellWindow {
                 }
                 cx.notify();
             }
-            NavAction::Tasks => self.toggle_tasks_view(cx),
             NavAction::MiniApps => {
                 self.tabs.open(TabKind::Scene(SceneId::MiniApps));
                 cx.notify();
@@ -600,6 +606,7 @@ impl ShellWindow {
             Q::Terminal => self.toggle_terminal_panel(window, cx),
             Q::Git => self.toggle_git_view(window, cx),
             Q::Files => self.toggle_files_view(window, cx),
+            Q::Tasks => self.toggle_tasks_view(cx),
             Q::Insights => self.toggle_insights_view(cx),
             Q::Settings => self.open_settings_view(cx),
         }

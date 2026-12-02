@@ -39,6 +39,10 @@ pub struct ShellText {
     /// (智能助理/认知体/任务看板), not the scene titles their tabs show.
     pub nav_assistant: String,
     pub nav_tasks: String,
+    /// Sidebar nav group headings (M5): 主理人 THE-HOST over the five the-host
+    /// section rows, 其他 over the desktop scenes the design leaves as-is.
+    pub nav_group_the_host: String,
+    pub nav_group_other: String,
     pub sessions_reload: String,
     pub sessions_new: String,
     pub sessions_show_archived: String,
@@ -1424,6 +1428,19 @@ pub struct ShellText {
     // the human-attention queue, the mandate placeholder, and the rhythm card.
     pub the_host_section_overview: String,
     pub the_host_section_workbench: String,
+    // M5 nav grouping: the two planned route sections and their empty cards
+    // (R2 knowledge / R3 capability). The pages show no demo data.
+    pub the_host_section_knowledge: String,
+    pub the_host_section_capability: String,
+    pub the_host_knowledge_page_desc: String,
+    pub the_host_knowledge_route: String,
+    pub the_host_knowledge_empty_title: String,
+    pub the_host_knowledge_empty_desc: String,
+    pub the_host_capability_page_desc: String,
+    pub the_host_capability_route: String,
+    pub the_host_capability_empty_title: String,
+    pub the_host_capability_empty_desc: String,
+    pub the_host_capability_open_skills: String,
     pub the_host_overview_page_desc: String,
     pub the_host_status_tick_label: String,
     pub the_host_status_tick_stop: String,
@@ -2658,6 +2675,8 @@ pub fn fallback_text(locale: LocaleId) -> ShellText {
         sessions_empty: "No sessions in this workspace yet.".to_string(),
         nav_assistant: "AI Assistant".to_string(),
         nav_tasks: "Task Board".to_string(),
+        nav_group_the_host: "THE-HOST".to_string(),
+        nav_group_other: "Other".to_string(),
         sessions_reload: "Reload".to_string(),
         sessions_new: "New session".to_string(),
         sessions_show_archived: "Show archived sessions".to_string(),
@@ -4178,6 +4197,25 @@ pub fn fallback_text(locale: LocaleId) -> ShellText {
         the_host_event_note: "Note".to_string(),
         the_host_section_overview: "Overview".to_string(),
         the_host_section_workbench: "Workbench".to_string(),
+        the_host_section_knowledge: "Knowledge".to_string(),
+        the_host_section_capability: "Capabilities".to_string(),
+        the_host_knowledge_page_desc:
+            "Memory is the raw material, knowledge the product. The page makes every claim traceable to its source, confidence, and conflicts."
+                .to_string(),
+        the_host_knowledge_route: "R2 · page route".to_string(),
+        the_host_knowledge_empty_title: "The knowledge page is on the R2 route".to_string(),
+        the_host_knowledge_empty_desc:
+            "Claims with provenance, confidence, and conflicts, the memory layers, and subject-bundle migration are not implemented yet; this page renders no demo data."
+                .to_string(),
+        the_host_capability_page_desc:
+            "Skill slots, not a skill pile. The behavior exists in R0 (tool closure); the contract (trust/envelope/eval) lands with R3."
+                .to_string(),
+        the_host_capability_route: "R3 · page route".to_string(),
+        the_host_capability_empty_title: "The capability page is on the R3 route".to_string(),
+        the_host_capability_empty_desc:
+            "Config templates, envelope, eval, and the registration gate are not contracted yet; the behavior today rides the R0 tool closure and the blacklist hard block. This page renders no demo data."
+                .to_string(),
+        the_host_capability_open_skills: "Open skill management".to_string(),
         the_host_overview_page_desc:
             "What is happening now and what needs you.".to_string(),
         the_host_status_tick_label: "Repair loop".to_string(),
@@ -4309,6 +4347,8 @@ fn fetch_text(cx: &App, locale: LocaleId) -> ShellText {
         sessions_empty: t("gpui-shell-sessions-empty"),
         nav_assistant: t("gpui-shell-nav-assistant"),
         nav_tasks: t("gpui-shell-nav-tasks"),
+        nav_group_the_host: t("gpui-shell-nav-group-the-host"),
+        nav_group_other: t("gpui-shell-nav-group-other"),
         sessions_reload: t("gpui-shell-sessions-reload"),
         sessions_new: t("gpui-shell-sessions-new"),
         sessions_add_group: t("gpui-shell-sessions-add-group"),
@@ -5696,6 +5736,17 @@ fn fetch_text(cx: &App, locale: LocaleId) -> ShellText {
         the_host_event_note: t("gpui-shell-the-host-event-note"),
         the_host_section_overview: t("gpui-shell-the-host-section-overview"),
         the_host_section_workbench: t("gpui-shell-the-host-section-workbench"),
+        the_host_section_knowledge: t("gpui-shell-the-host-section-knowledge"),
+        the_host_section_capability: t("gpui-shell-the-host-section-capability"),
+        the_host_knowledge_page_desc: t("gpui-shell-the-host-knowledge-page-desc"),
+        the_host_knowledge_route: t("gpui-shell-the-host-knowledge-route"),
+        the_host_knowledge_empty_title: t("gpui-shell-the-host-knowledge-empty-title"),
+        the_host_knowledge_empty_desc: t("gpui-shell-the-host-knowledge-empty-desc"),
+        the_host_capability_page_desc: t("gpui-shell-the-host-capability-page-desc"),
+        the_host_capability_route: t("gpui-shell-the-host-capability-route"),
+        the_host_capability_empty_title: t("gpui-shell-the-host-capability-empty-title"),
+        the_host_capability_empty_desc: t("gpui-shell-the-host-capability-empty-desc"),
+        the_host_capability_open_skills: t("gpui-shell-the-host-capability-open-skills"),
         the_host_overview_page_desc: t("gpui-shell-the-host-overview-page-desc"),
         the_host_status_tick_label: t("gpui-shell-the-host-status-tick-label"),
         the_host_status_tick_stop: t("gpui-shell-the-host-status-tick-stop"),

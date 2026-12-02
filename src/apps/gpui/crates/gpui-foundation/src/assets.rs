@@ -34,7 +34,9 @@ gpui_kit::assets::icon_assets!(
     // (web nav.sessions.viewToggle + viewMenu), all outside the default set.
     // CalendarClock/CalendarDays are the tasks board's row and editor glyphs
     // (E4-b2); the default bundle only ships plain `calendar`. Bot is the
-    // the-host workbench nav glyph (R0-12).
+    // the-host workbench nav glyph (R0-12); Kanban is the M5 the-host workbench
+    // nav row glyph (the five section rows use house/kanban/book-open/plug/
+    // shield).
     [
         Activity,
         Archive,
@@ -46,6 +48,7 @@ gpui_kit::assets::icon_assets!(
         ChartColumn,
         Funnel,
         FolderPlus,
+        Kanban,
         LayoutDashboard,
         List,
         ListTodo,

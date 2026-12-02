@@ -48,12 +48,19 @@ impl ShellWindow {
                             self.plugin_scene_icon(*reference),
                             self.plugin_scene_label(*reference, text),
                         ),
-                        _ => (
-                            def.map(|row| row.icon).unwrap_or(IconName::Square),
-                            crate::tabs::scene_title(*scene, text)
+                        _ => {
+                            let mut label = crate::tabs::scene_title(*scene, text)
                                 .unwrap_or_default()
-                                .to_string(),
-                        ),
+                                .to_string();
+                            // M5: the the-host scene keeps one tab while its
+                            // five sections are nav destinations, so the tab
+                            // names the active section (v2: 主理人 · 总览).
+                            if *scene == SceneId::TheHost {
+                                label =
+                                    format!("{} · {}", label, self.the_host.section.label(text));
+                            }
+                            (def.map(|row| row.icon).unwrap_or(IconName::Square), label)
+                        }
                     };
                     (
                         icon,

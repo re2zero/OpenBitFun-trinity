@@ -985,22 +985,29 @@ impl ShellWindow {
                         .child("Ctrl K"),
                 ),
         );
-        // Nav rows above the sessions section (web-ui NavPanel order: top
-        // scenes above the session list), rendered in place of the list.
-        let nav_entries: Vec<SidebarEntry> = nav_actions()
-            .into_iter()
-            .map(|action| SidebarEntry::Nav {
-                action,
-                label: SharedString::from(nav_label(action, text)),
-                active: action.is_active(&self.tabs),
-                view: cx.entity().downgrade(),
-            })
-            .collect();
-        let mut nav_rows: Vec<gpui_kit::AnyElement> = Vec::with_capacity(nav_entries.len());
-        for (ix, entry) in nav_entries.into_iter().enumerate() {
-            // Per-row id: gpui rejects duplicate ids inside one frame.
-            let id = ElementId::Name(SharedString::from(format!("nav-row-{ix}")));
-            nav_rows.push(entry.render(id, window, cx).into_any_element());
+        // Nav rows above the sessions section (the R1 IA, v2 mockup: the
+        // assistant row, the 主理人 THE-HOST group with its five section
+        // rows, then the 其他 group), rendered in place of the list.
+        let mut nav_rows: Vec<gpui_kit::AnyElement> = Vec::new();
+        for (ix, entry) in nav_entries().into_iter().enumerate() {
+            let row = match entry {
+                NavEntry::Group(group) => nav_group_header(group, text, cx),
+                NavEntry::Row(action) => SidebarEntry::Nav {
+                    action,
+                    key: action.key(),
+                    label: SharedString::from(nav_label(action, text)),
+                    active: action.is_active(&self.tabs, self.the_host.section),
+                    view: cx.entity().downgrade(),
+                }
+                // Per-row id: gpui rejects duplicate ids inside one frame.
+                .render(
+                    ElementId::Name(SharedString::from(format!("nav-row-{ix}"))),
+                    window,
+                    cx,
+                )
+                .into_any_element(),
+            };
+            nav_rows.push(row);
         }
         let header = header.children(nav_rows).child(session_section_header_row(
             SharedString::from("shell-sidebar-sessions-header"),

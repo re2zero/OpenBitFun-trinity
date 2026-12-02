@@ -2604,9 +2604,9 @@ fn the_host_boundary_renders_zones_blacklist_and_audit_stream(cx: &mut gpui_kit:
     );
 
     for selector in [
-        "the-host-section-overview",
-        "the-host-section-workbench",
-        "the-host-section-boundary",
+        "nav-the-host-overview",
+        "nav-the-host-workbench",
+        "nav-the-host-boundary",
         "the-host-boundary-body",
         "scene-card-the-host-zones",
         "the-host-zone-free",
@@ -2705,8 +2705,8 @@ fn the_host_overview_renders_status_strip_and_attention_queue(cx: &mut gpui_kit:
         "the overview does not mount the workbench board"
     );
     for selector in [
-        "the-host-section-overview",
-        "the-host-section-workbench",
+        "nav-the-host-overview",
+        "nav-the-host-workbench",
         "the-host-status-strip",
         "the-host-status-duty",
         "the-host-status-tick",
@@ -6523,29 +6523,46 @@ fn attachment_payload_carries_a_self_contained_data_url() {
     );
 }
 
-/// R1b sidebar nav over the R1a tab model: the row set is the desktop
-/// top-scene set in NavPanel order (assistant / the-host / tasks / mini-apps
-/// / extensions — the last two degrade to honest empty-card scenes), and
-/// The-host's workbench is the R0-12 scene. Exactly one row lights up per
-/// active tab (Settings activates none — its own footer button keeps the
-/// raised variant). Files and git stay workbench panels that light no row;
-/// they live in the search palette. Insights has owned its row since E4
-/// batch ①. A session tab lights the Chat row; no tabs light it too (the
-/// resting empty state).
+/// R1b sidebar nav over the R1a tab model, regrouped by M5 (v2 IA): the
+/// assistant row, then the 主理人 THE-HOST group — 总览/工作台/知识/能力/边界
+/// as section destinations of the single the-host scene — then the 其他 group
+/// (mini-apps / extensions / insights). Exactly one row lights up per active
+/// tab; the the-host rows resolve the page section, so exactly one of the five
+/// lights. Files and git stay workbench panels that light no row. The task
+/// board is no longer a nav row (IA①: the workbench is the task board; the
+/// cron board keeps its search quick action), so its tab lights none. Settings
+/// keeps its footer button and lights none. A session tab (or no tabs) lights
+/// the Chat row.
 #[test]
-fn nav_rows_map_active_state_to_tabs() {
-    let actions = nav_actions();
+fn nav_groups_map_active_state_to_tabs_and_sections() {
+    use crate::the_host::TheHostSection;
+    let entries = nav_entries();
     assert_eq!(
-        actions,
+        entries,
         vec![
-            NavAction::Chat,
-            NavAction::TheHost,
-            NavAction::Tasks,
-            NavAction::MiniApps,
-            NavAction::Extensions,
-            NavAction::Insights,
+            NavEntry::Row(NavAction::Chat),
+            NavEntry::Group(NavGroup::TheHost),
+            NavEntry::Row(NavAction::TheHost(TheHostSection::Overview)),
+            NavEntry::Row(NavAction::TheHost(TheHostSection::Workbench)),
+            NavEntry::Row(NavAction::TheHost(TheHostSection::Knowledge)),
+            NavEntry::Row(NavAction::TheHost(TheHostSection::Capability)),
+            NavEntry::Row(NavAction::TheHost(TheHostSection::Boundary)),
+            NavEntry::Group(NavGroup::Other),
+            NavEntry::Row(NavAction::MiniApps),
+            NavEntry::Row(NavAction::Extensions),
+            NavEntry::Row(NavAction::Insights),
         ]
     );
+    let rows: Vec<NavAction> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            NavEntry::Row(action) => Some(*action),
+            NavEntry::Group(_) => None,
+        })
+        .collect();
+    // 1 assistant + 5 the-host sections + 3 other scenes.
+    assert_eq!(rows.len(), 9);
+
     let mut tabs = TabsState::default();
     for kind in [
         TabKind::Session("s-1".to_string()),
@@ -6554,17 +6571,21 @@ fn nav_rows_map_active_state_to_tabs() {
         TabKind::Scene(tabs::SceneId::Insights),
         TabKind::Scene(tabs::SceneId::Tasks),
         TabKind::Scene(tabs::SceneId::TheHost),
+        TabKind::Scene(tabs::SceneId::MiniApps),
+        TabKind::Scene(tabs::SceneId::Extensions),
     ] {
         let kind_label = format!("{kind:?}");
         tabs.open(kind.clone());
-        let lit: Vec<&NavAction> = actions
+        let lit: Vec<&NavAction> = rows
             .iter()
-            .filter(|candidate| candidate.is_active(&tabs))
+            .filter(|candidate| candidate.is_active(&tabs, TheHostSection::Overview))
             .collect();
         match kind {
-            // Files and git stay workbench panels without a nav row;
-            // insights has its own row since E4 batch ①.
-            TabKind::Scene(tabs::SceneId::Files) | TabKind::Scene(tabs::SceneId::Git) => {
+            // Files and git stay workbench panels without a nav row; the
+            // task board lost its row with IA①; insights has its own row.
+            TabKind::Scene(tabs::SceneId::Files)
+            | TabKind::Scene(tabs::SceneId::Git)
+            | TabKind::Scene(tabs::SceneId::Tasks) => {
                 assert!(lit.is_empty(), "tab {kind_label} must light no nav row");
             }
             _ => {
@@ -6576,16 +6597,174 @@ fn nav_rows_map_active_state_to_tabs() {
             }
         }
     }
+    // The five the-host rows resolve their section: opening the scene lights
+    // exactly the row of the section the page shows.
+    let mut tabs = TabsState::default();
+    tabs.open(TabKind::Scene(tabs::SceneId::TheHost));
+    for section in [
+        TheHostSection::Overview,
+        TheHostSection::Workbench,
+        TheHostSection::Knowledge,
+        TheHostSection::Capability,
+        TheHostSection::Boundary,
+    ] {
+        let lit: Vec<NavAction> = rows
+            .iter()
+            .copied()
+            .filter(|candidate| candidate.is_active(&tabs, section))
+            .collect();
+        assert_eq!(
+            lit,
+            vec![NavAction::TheHost(section)],
+            "the {section:?} section lights only its own row"
+        );
+    }
     // Settings keeps its footer-button variant, no nav row.
     tabs.open(TabKind::Scene(tabs::SceneId::Settings));
-    let active = actions
+    let active = rows
         .iter()
-        .filter(|candidate| candidate.is_active(&tabs))
+        .filter(|candidate| candidate.is_active(&tabs, TheHostSection::Overview))
         .count();
     assert_eq!(active, 0, "the settings tab lights no nav row");
     // The resting empty state is chat.
     let empty = TabsState::default();
-    assert!(NavAction::Chat.is_active(&empty));
+    assert!(NavAction::Chat.is_active(&empty, TheHostSection::Overview));
+}
+
+/// T7 (M5 导航与空态收口): the sidebar renders the v2 nav groups — the
+/// 主理人 THE-HOST heading over the five the-host section rows, the 其他
+/// heading over the untouched scenes — and the task board no longer has a row
+/// (IA①). Clicking a the-host row opens the single scene at that section;
+/// knowledge/capability are honest R2/R3 route pages (R-route chip + empty
+/// card, no ledger banner), and the capability card's real action lands on the
+/// skills settings page.
+#[gpui_kit::test]
+fn the_host_nav_groups_route_rows_and_empty_pages(cx: &mut gpui_kit::TestAppContext) {
+    use crate::the_host::TheHostSection;
+    use gpui_kit::test::TestWindowExt as _;
+    install_shell_globals(cx);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (shell, window) = cx.add_window_view(|window, cx| ShellWindow::new(tx, rx, window, cx));
+    window.simulate_resize(size(px(1200.), px(1600.)));
+    window.update(|window, cx| window.render_frame(cx));
+
+    // The grouped nav block: two headings, one assistant row, five the-host
+    // section rows, three other-scene rows.
+    for selector in [
+        "nav-group-the-host",
+        "nav-group-other",
+        "nav-chat",
+        "nav-the-host-overview",
+        "nav-the-host-workbench",
+        "nav-the-host-knowledge",
+        "nav-the-host-capability",
+        "nav-the-host-boundary",
+        "nav-miniapps",
+        "nav-extensions",
+        "nav-insights",
+    ] {
+        let bounds = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders in the sidebar nav"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+    assert!(
+        window.debug_bounds("nav-tasks").is_none(),
+        "IA①: the task board owns no nav row (the workbench is the task board)"
+    );
+
+    // The 知识 row opens the scene at the R2 route page: no ledger banner, the
+    // honest route chip and empty card instead.
+    window.update(|window, cx| window.click("nav-the-host-knowledge", cx));
+    window.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|_, cx| {
+        let shell = shell.read(cx);
+        assert_eq!(
+            shell.tabs.active_kind(),
+            Some(&TabKind::Scene(tabs::SceneId::TheHost)),
+            "the 知识 row opens the the-host scene"
+        );
+        assert_eq!(
+            shell.the_host.section,
+            TheHostSection::Knowledge,
+            "the 知识 row selects the knowledge section"
+        );
+    });
+    assert!(
+        window.debug_bounds("the-host-knowledge-route").is_some(),
+        "the knowledge route page lays out its empty card"
+    );
+    assert!(
+        window.debug_bounds("brand-empty-card").is_some(),
+        "the knowledge route page uses the shared empty card"
+    );
+    assert!(
+        window.debug_bounds("the-host-fixture-note").is_none(),
+        "route pages make no ledger projection claim"
+    );
+    // The page keeps no in-page section tabs: the nav rows are the switch.
+    assert!(
+        window.debug_bounds("the-host-section-overview").is_none(),
+        "M5 lifts the section switch into the sidebar"
+    );
+
+    // The 能力 row: same treatment plus the one real destination (the skills
+    // settings page the copy names).
+    window.update(|window, cx| window.click("nav-the-host-capability", cx));
+    window.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|_, cx| {
+        let shell = shell.read(cx);
+        assert_eq!(shell.the_host.section, TheHostSection::Capability);
+    });
+    assert!(
+        window.debug_bounds("the-host-capability-route").is_some(),
+        "the capability route page lays out its empty card"
+    );
+    window
+        .debug_bounds("the-host-capability-open-skills")
+        .expect("the capability card carries the skills action");
+    window.update(|window, cx| window.click("the-host-capability-open-skills", cx));
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let shell = shell.read(cx);
+        assert_eq!(
+            shell.tabs.active_kind(),
+            Some(&TabKind::Scene(tabs::SceneId::Settings)),
+            "the skills action opens the settings scene"
+        );
+        assert_eq!(
+            shell.settings_page,
+            settings::SettingsEntry::Skills,
+            "the skills action lands on the skills page"
+        );
+    });
+
+    // Clicking 工作台 is a nav destination: it always lands on the board, even
+    // when a case detail was open. (The settings scene swaps the sidebar to
+    // its own tree, so come back to the the-host scene first.)
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.apply_nav(NavAction::TheHost(TheHostSection::Overview), cx);
+            shell.the_host.selected_case = Some("CASE-0007".to_string());
+            cx.notify();
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+    window.update(|window, cx| window.click("nav-the-host-workbench", cx));
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let shell = shell.read(cx);
+        assert_eq!(shell.the_host.section, TheHostSection::Workbench);
+        assert_eq!(
+            shell.the_host.selected_case, None,
+            "the workbench nav row lands on the board, not a stale detail"
+        );
+    });
 }
 
 /// E4 batch ①: the extensions scene degrades onto the branded empty card

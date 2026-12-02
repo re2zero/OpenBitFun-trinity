@@ -4,16 +4,26 @@
 
 use super::*;
 
-/// Sidebar navigation destinations (R1b): the desktop top-scene rows in
-/// NavPanel order. Files and git stay workbench panels opened through the
-/// global search palette's quick actions; E4 batch ① re-homes only insights —
-/// the report page is a standalone scene like the task board, so it gets the
-/// fifth nav row.
+use crate::the_host::TheHostSection;
+
+// The plain-div nav rows register with the UI test observation layer through
+// `test_support()`, so component tests can click them by id; the wrapper only
+// exists in test builds.
+#[cfg(test)]
+use gpui_kit::test::TestSupportExt as _;
+
+/// Sidebar navigation destinations (R1b, grouped by M5). Files and git stay
+/// workbench panels opened through the global search palette's quick actions;
+/// E4 batch ① re-homed insights. The task board (IA①: merged into the
+/// workbench, cron demoted to a trigger) is no longer a nav row; its scene
+/// stays reachable from the search palette like git/files/settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NavAction {
     Chat,
-    TheHost,
-    Tasks,
+    /// One the-host section row. The scene keeps a single `SceneId`; each row
+    /// opens it and selects its section (v2: 总览/工作台/知识/能力/边界 under
+    /// 主理人 THE-HOST).
+    TheHost(TheHostSection),
     MiniApps,
     Extensions,
     Insights,
@@ -23,24 +33,42 @@ impl NavAction {
     pub(super) fn icon(self) -> IconName {
         match self {
             NavAction::Chat => IconName::Sparkles,
-            NavAction::TheHost => IconName::Bot,
-            NavAction::Tasks => IconName::Calendar,
+            NavAction::TheHost(section) => section.icon(),
             NavAction::MiniApps => IconName::LayoutDashboard,
             NavAction::Extensions => IconName::Puzzle,
             NavAction::Insights => IconName::ChartPie,
         }
     }
 
+    /// Stable row key: the element id suffix, the debug selector, and the
+    /// component-test handle for this destination.
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            NavAction::Chat => "chat",
+            NavAction::TheHost(TheHostSection::Overview) => "the-host-overview",
+            NavAction::TheHost(TheHostSection::Workbench) => "the-host-workbench",
+            NavAction::TheHost(TheHostSection::Knowledge) => "the-host-knowledge",
+            NavAction::TheHost(TheHostSection::Capability) => "the-host-capability",
+            NavAction::TheHost(TheHostSection::Boundary) => "the-host-boundary",
+            NavAction::MiniApps => "miniapps",
+            NavAction::Extensions => "extensions",
+            NavAction::Insights => "insights",
+        }
+    }
+
     /// Whether the row is the active surface. Sessions resolve through the
     /// tab bar (any open session tab makes Chat the active nav row); a scene
-    /// row is active while its scene tab is the active tab.
-    pub(super) fn is_active(self, tabs: &TabsState) -> bool {
+    /// row is active while its scene tab is the active tab — and, for the
+    /// the-host rows, while the page shows that section.
+    pub(super) fn is_active(self, tabs: &TabsState, the_host_section: TheHostSection) -> bool {
         match self {
             NavAction::Chat => tabs
                 .active_kind()
                 .is_none_or(|kind| matches!(kind, TabKind::Session(_))),
-            NavAction::TheHost => tabs.active_kind() == Some(&TabKind::Scene(SceneId::TheHost)),
-            NavAction::Tasks => tabs.active_kind() == Some(&TabKind::Scene(SceneId::Tasks)),
+            NavAction::TheHost(section) => {
+                tabs.active_kind() == Some(&TabKind::Scene(SceneId::TheHost))
+                    && the_host_section == section
+            }
             NavAction::MiniApps => tabs.active_kind() == Some(&TabKind::Scene(SceneId::MiniApps)),
             NavAction::Extensions => {
                 tabs.active_kind() == Some(&TabKind::Scene(SceneId::Extensions))
@@ -48,6 +76,49 @@ impl NavAction {
             NavAction::Insights => tabs.active_kind() == Some(&TabKind::Scene(SceneId::Insights)),
         }
     }
+}
+
+/// The two sidebar nav groups of the R1 IA (v2 mockup). The assistant row
+/// above them stays ungrouped (the first entry point).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NavGroup {
+    /// 主理人 THE-HOST: the five section rows of the single the-host scene.
+    TheHost,
+    /// 其他: the desktop scenes the design leaves as-is.
+    Other,
+}
+
+impl NavGroup {
+    /// Group glyph; the 其他 heading carries no icon (v2 `.group-h`).
+    pub(super) fn icon(self) -> Option<IconName> {
+        match self {
+            NavGroup::TheHost => Some(IconName::Shield),
+            NavGroup::Other => None,
+        }
+    }
+
+    pub(super) fn label<'a>(self, text: &'a ShellText) -> &'a str {
+        match self {
+            NavGroup::TheHost => &text.nav_group_the_host,
+            NavGroup::Other => &text.nav_group_other,
+        }
+    }
+
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            NavGroup::TheHost => "the-host",
+            NavGroup::Other => "other",
+        }
+    }
+}
+
+/// One sidebar nav block entry: a group heading or a destination row, in
+/// display order. A pure projection so tests pin the grouping without a
+/// window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NavEntry {
+    Group(NavGroup),
+    Row(NavAction),
 }
 
 /// Branded empty state (M23): the component `Empty` layout with an icon in a
@@ -117,30 +188,68 @@ pub(crate) fn brand_empty_card(
         .into_any_element()
 }
 
-/// All nav rows in display order (desktop NavPanel top-scene order); a pure
-/// projection so tests can pin the active-state wiring without a window.
-pub(super) fn nav_actions() -> Vec<NavAction> {
+/// All nav block entries in display order: the assistant row, the 主理人
+/// THE-HOST group (five section rows, v2 order), then the 其他 group. A pure
+/// projection so tests pin the IA without a window.
+pub(super) fn nav_entries() -> Vec<NavEntry> {
     vec![
-        NavAction::Chat,
-        NavAction::TheHost,
-        NavAction::Tasks,
-        NavAction::MiniApps,
-        NavAction::Extensions,
-        NavAction::Insights,
+        NavEntry::Row(NavAction::Chat),
+        NavEntry::Group(NavGroup::TheHost),
+        NavEntry::Row(NavAction::TheHost(TheHostSection::Overview)),
+        NavEntry::Row(NavAction::TheHost(TheHostSection::Workbench)),
+        NavEntry::Row(NavAction::TheHost(TheHostSection::Knowledge)),
+        NavEntry::Row(NavAction::TheHost(TheHostSection::Capability)),
+        NavEntry::Row(NavAction::TheHost(TheHostSection::Boundary)),
+        NavEntry::Group(NavGroup::Other),
+        NavEntry::Row(NavAction::MiniApps),
+        NavEntry::Row(NavAction::Extensions),
+        NavEntry::Row(NavAction::Insights),
     ]
 }
 
-/// Row label for a nav destination: the desktop nav nouns (智能助理/认知体/
-/// 任务看板/小应用/扩展与兼容/洞察), not the scene titles the tabs show.
+/// Row label for a nav destination: the desktop nav nouns (智能助理/总览/
+/// 工作台/知识/能力/边界/小应用/扩展与兼容/洞察), not the scene titles the
+/// tabs show.
 pub(super) fn nav_label<'a>(action: NavAction, text: &'a ShellText) -> &'a str {
     match action {
         NavAction::Chat => &text.nav_assistant,
-        NavAction::TheHost => &text.the_host_nav,
-        NavAction::Tasks => &text.nav_tasks,
+        NavAction::TheHost(section) => section.label(text),
         NavAction::MiniApps => &text.miniapps_title,
         NavAction::Extensions => &text.extensions_title,
         NavAction::Insights => &text.insights_title,
     }
+}
+
+/// The sidebar group heading (v2 `.group-h`): a small glyph (when the group
+/// has one), the label, and a hairline filling the rest of the row. Inert: no
+/// fold and no destination — the rows under it carry the clicks.
+pub(super) fn nav_group_header(
+    group: NavGroup,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let mut row = div()
+        .debug_selector(move || format!("nav-group-{}", group.key()))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_x_2()
+        .mt_3()
+        .mb_1()
+        .px_2()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(cx.theme().muted_foreground);
+    if let Some(icon) = group.icon() {
+        row = row.child(Icon::new(icon).small());
+    }
+    row.child(
+        div()
+            .truncate()
+            .child(SharedString::from(group.label(text))),
+    )
+    .child(div().flex_1().h(px(1.)).bg(cx.theme().border))
+    .into_any_element()
 }
 
 /// One `Sidebar` content entry: a session row (root or indented child, R1c),
@@ -193,6 +302,8 @@ pub(super) enum SidebarEntry {
     },
     Nav {
         action: NavAction,
+        /// Stable row key (`NavAction::key`): element id and debug selector.
+        key: &'static str,
         label: SharedString,
         active: bool,
         view: WeakEntity<ShellWindow>,
@@ -488,13 +599,14 @@ impl SidebarItem for SidebarEntry {
             }
             SidebarEntry::Nav {
                 action,
+                key,
                 label,
                 active,
                 view,
             } => {
-                let id = SharedString::from(format!("nav-{:?}", action));
-                div()
-                    .id(id)
+                let row = div()
+                    .id(SharedString::from(format!("nav-{key}")))
+                    .debug_selector(move || format!("nav-{key}"))
                     .on_click(move |_, _, cx| {
                         if let Some(view) = view.upgrade() {
                             view.update(cx, |this, cx| this.apply_nav(action, cx));
@@ -518,8 +630,10 @@ impl SidebarItem for SidebarEntry {
                         this.hover(|style| style.bg(cx.theme().muted))
                     })
                     .child(Icon::new(action.icon()))
-                    .child(div().truncate().child(label))
-                    .into_any_element()
+                    .child(div().truncate().child(label));
+                #[cfg(test)]
+                let row = row.test_support();
+                row.into_any_element()
             }
             SidebarEntry::More {
                 remaining,

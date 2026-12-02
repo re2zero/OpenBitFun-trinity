@@ -99,13 +99,16 @@ pub(crate) fn flatten_content_hits(
 }
 
 /// Palette quick actions (empty-query state). Terminal/Git/Files/Insights are
-/// also the stopgap entry points for the scenes whose nav rows R1b removed.
+/// also the stopgap entry points for the scenes whose nav rows R1b removed;
+/// M5 demoted the cron task board (IA①: the workbench is the task board) the
+/// same way, so it keeps a quick action instead of a nav row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SearchQuickAction {
     NewSession,
     Terminal,
     Files,
     Git,
+    Tasks,
     Insights,
     Settings,
 }
@@ -117,6 +120,7 @@ pub(crate) const QUICK_ACTIONS: &[SearchQuickAction] = &[
     SearchQuickAction::Terminal,
     SearchQuickAction::Files,
     SearchQuickAction::Git,
+    SearchQuickAction::Tasks,
     SearchQuickAction::Insights,
     SearchQuickAction::Settings,
 ];
@@ -128,6 +132,7 @@ impl SearchQuickAction {
             SearchQuickAction::Terminal => IconName::SquareTerminal,
             SearchQuickAction::Files => IconName::FolderOpen,
             SearchQuickAction::Git => IconName::GitBranch,
+            SearchQuickAction::Tasks => IconName::Calendar,
             SearchQuickAction::Insights => IconName::ChartPie,
             SearchQuickAction::Settings => IconName::Settings,
         }
@@ -139,6 +144,7 @@ impl SearchQuickAction {
             SearchQuickAction::Terminal => &text.terminal_title,
             SearchQuickAction::Files => &text.files_title,
             SearchQuickAction::Git => &text.git_title,
+            SearchQuickAction::Tasks => &text.nav_tasks,
             SearchQuickAction::Insights => &text.insights_title,
             SearchQuickAction::Settings => &text.settings_title,
         }
