@@ -16,6 +16,11 @@ use gpui_foundation::i18n::ShellText;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::InteractiveElement as _;
+// `test_support()` registers the plain-div actions (case entry, back) with the
+// UI test observation layer; the wrapper exists only in test builds, so the
+// production shell links no observation machinery.
+#[cfg(test)]
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::{div, prelude::*, px, App, FontWeight, IntoElement, SharedString, WeakEntity};
 use openbitfun_product_domains::the_host::{
     default_blacklist_entries, BlacklistEntry, BlacklistKind, StandingOrder, WorkCase,
@@ -134,24 +139,11 @@ const FIXTURE_SNAPSHOT: &str = r#"{
   ],
   "recentEvents": [
     {
-      "id": "e-1",
+      "id": "e-5",
       "caseId": "CASE-0007",
-      "kind": "created",
-      "atMs": 1764409200000
-    },
-    {
-      "id": "e-2",
-      "caseId": "CASE-0007",
-      "kind": "run_linked",
-      "atMs": 1764411000000,
-      "runId": "run-31"
-    },
-    {
-      "id": "e-3",
-      "caseId": "CASE-0007",
-      "kind": "item_verified",
-      "atMs": 1764412800000,
-      "detail": "cargo test -p openbitfun-core --lib the_host_ -> 69 passed"
+      "kind": "state_changed",
+      "atMs": 1764416400000,
+      "detail": "proposed -> active"
     },
     {
       "id": "e-4",
@@ -162,11 +154,45 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "detail": "rm -rf build/ denied (forced recursive deletion)"
     },
     {
-      "id": "e-5",
+      "id": "e-3",
       "caseId": "CASE-0007",
+      "kind": "item_verified",
+      "atMs": 1764412800000,
+      "detail": "cargo test -p openbitfun-core --lib the_host_ -> 69 passed"
+    },
+    {
+      "id": "e-11",
+      "caseId": "CASE-0007",
+      "kind": "item_failed",
+      "atMs": 1764411900000,
+      "runId": "run-31",
+      "detail": "cargo test -p openbitfun-core --lib the_host_ -> runner timeout"
+    },
+    {
+      "id": "e-2",
+      "caseId": "CASE-0007",
+      "kind": "run_linked",
+      "atMs": 1764411000000,
+      "runId": "run-31"
+    },
+    {
+      "id": "e-9",
+      "caseId": "CASE-0004",
+      "kind": "created",
+      "atMs": 1764411000000
+    },
+    {
+      "id": "e-1",
+      "caseId": "CASE-0007",
+      "kind": "created",
+      "atMs": 1764409200000
+    },
+    {
+      "id": "e-7",
+      "caseId": "CASE-0006",
       "kind": "state_changed",
-      "atMs": 1764416400000,
-      "detail": "proposed -> active"
+      "atMs": 1764340500000,
+      "detail": "active -> review"
     },
     {
       "id": "e-6",
@@ -177,24 +203,11 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "detail": "https://github.com/example/bitfun/pull/3811"
     },
     {
-      "id": "e-7",
-      "caseId": "CASE-0006",
-      "kind": "state_changed",
-      "atMs": 1764340500000,
-      "detail": "active -> review"
-    },
-    {
       "id": "e-8",
       "caseId": "CASE-0005",
       "kind": "note",
       "atMs": 1764331200000,
       "detail": "gh token invalid; CI probe returns Unknown until re-login"
-    },
-    {
-      "id": "e-9",
-      "caseId": "CASE-0004",
-      "kind": "created",
-      "atMs": 1764411000000
     },
     {
       "id": "e-10",
@@ -339,6 +352,141 @@ fn blacklist_kind_label(kind: BlacklistKind, text: &ShellText) -> &str {
     }
 }
 
+/// Work-item badge tone. The verification boundary stays visible: a
+/// not-yet-verified item is a warning, a failed item is danger, and only the
+/// host verifier's stamp earns success.
+fn work_item_state_tone(state: WorkItemState) -> CaseStateTone {
+    match state {
+        WorkItemState::Pending => CaseStateTone::Muted,
+        WorkItemState::InProgress => CaseStateTone::Info,
+        WorkItemState::NeedsVerification => CaseStateTone::Warning,
+        WorkItemState::Verified => CaseStateTone::Success,
+        WorkItemState::Failed => CaseStateTone::Danger,
+    }
+}
+
+fn work_item_state_label(state: WorkItemState, text: &ShellText) -> &str {
+    match state {
+        WorkItemState::Pending => &text.the_host_item_pending,
+        WorkItemState::InProgress => &text.the_host_item_in_progress,
+        WorkItemState::NeedsVerification => &text.the_host_verify_needs,
+        WorkItemState::Verified => &text.the_host_verify_verified,
+        WorkItemState::Failed => &text.the_host_item_failed,
+    }
+}
+
+/// Event-kind badge label and tone — one row per contract kind, so the eight
+/// values a ledger can append never collapse into a generic "event" chip.
+fn event_kind_label(kind: WorkCaseEventKind, text: &ShellText) -> &str {
+    match kind {
+        WorkCaseEventKind::Created => &text.the_host_event_created,
+        WorkCaseEventKind::StateChanged => &text.the_host_event_state_changed,
+        WorkCaseEventKind::RunLinked => &text.the_host_event_run_linked,
+        WorkCaseEventKind::ItemVerified => &text.the_host_event_item_verified,
+        WorkCaseEventKind::ItemFailed => &text.the_host_event_item_failed,
+        WorkCaseEventKind::BlacklistHit => &text.the_host_event_blacklist_hit,
+        WorkCaseEventKind::PullRequestLinked => &text.the_host_event_pull_request_linked,
+        WorkCaseEventKind::Note => &text.the_host_event_note,
+    }
+}
+
+fn event_kind_tone(kind: WorkCaseEventKind) -> CaseStateTone {
+    match kind {
+        WorkCaseEventKind::Created => CaseStateTone::Info,
+        WorkCaseEventKind::StateChanged => CaseStateTone::Info,
+        WorkCaseEventKind::RunLinked => CaseStateTone::Muted,
+        WorkCaseEventKind::ItemVerified => CaseStateTone::Success,
+        WorkCaseEventKind::ItemFailed => CaseStateTone::Danger,
+        WorkCaseEventKind::BlacklistHit => CaseStateTone::Danger,
+        WorkCaseEventKind::PullRequestLinked => CaseStateTone::Info,
+        WorkCaseEventKind::Note => CaseStateTone::Muted,
+    }
+}
+
+/// How one lifecycle position renders in the state-machine strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LifecycleMark {
+    /// The case has already moved through this state.
+    Hit,
+    /// The case sits here now.
+    Current,
+    /// The case has not reached this state.
+    Future,
+}
+
+/// The contract's state machine as a renderable strip: the five-step main
+/// path plus the `Blocked` pause and the `Cancelled` early exit on the
+/// bypass lane. The contract has no READY/FAILED states, so the strip never
+/// draws them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CaseLifecycle {
+    /// `[Proposed, Active, Review, Closed, Archived]`.
+    pub main: [LifecycleMark; 5],
+    pub blocked: LifecycleMark,
+    pub cancelled: LifecycleMark,
+}
+
+/// Positions the seven-state machine for one current state. `Blocked` is an
+/// `Active` pause, so `Active` reads as already hit there; a cancelled case
+/// certainly passed `Proposed`, but the ledger state alone does not say
+/// whether it was ever `Active` — the later main-path chips stay future.
+fn case_lifecycle(state: WorkCaseState) -> CaseLifecycle {
+    use LifecycleMark::{Current, Future, Hit};
+    match state {
+        WorkCaseState::Proposed => CaseLifecycle {
+            main: [Current, Future, Future, Future, Future],
+            blocked: Future,
+            cancelled: Future,
+        },
+        WorkCaseState::Active => CaseLifecycle {
+            main: [Hit, Current, Future, Future, Future],
+            blocked: Future,
+            cancelled: Future,
+        },
+        WorkCaseState::Blocked => CaseLifecycle {
+            main: [Hit, Hit, Future, Future, Future],
+            blocked: Current,
+            cancelled: Future,
+        },
+        WorkCaseState::Review => CaseLifecycle {
+            main: [Hit, Hit, Current, Future, Future],
+            blocked: Future,
+            cancelled: Future,
+        },
+        WorkCaseState::Closed => CaseLifecycle {
+            main: [Hit, Hit, Hit, Current, Future],
+            blocked: Future,
+            cancelled: Future,
+        },
+        WorkCaseState::Archived => CaseLifecycle {
+            main: [Hit, Hit, Hit, Hit, Current],
+            blocked: Future,
+            cancelled: Future,
+        },
+        WorkCaseState::Cancelled => CaseLifecycle {
+            main: [Hit, Future, Future, Future, Future],
+            blocked: Future,
+            cancelled: Current,
+        },
+    }
+}
+
+/// One case's timeline rows, newest first. The snapshot already ships the
+/// newest-first tail, but events land here from fixtures and tests too, so
+/// the helper sorts defensively; the stable sort keeps the ledger's append
+/// order for equal timestamps.
+pub(crate) fn case_timeline_events<'a>(
+    case_id: &str,
+    events: &'a [WorkCaseEvent],
+) -> Vec<&'a WorkCaseEvent> {
+    let mut timeline: Vec<&WorkCaseEvent> = events
+        .iter()
+        .filter(|event| event.case_id == case_id)
+        .collect();
+    timeline.sort_by(|left, right| right.at_ms.cmp(&left.at_ms));
+    timeline
+}
+
 /// Everything the workbench card renders. Owned by the shell window (one
 /// page state per window, like the task board).
 #[derive(Debug, Clone)]
@@ -351,6 +499,10 @@ pub(crate) struct TheHostPageState {
     pub blacklist: Vec<BlacklistEntry>,
     /// The subject's on-duty switch; pausing skips repair-loop ticks.
     pub on_duty: bool,
+    /// The case whose detail view is open within the workbench scene; `None`
+    /// renders the board. The page keeps the board ↔ detail switch local
+    /// (like the task board's day panel) instead of minting a second scene.
+    pub selected_case: Option<String>,
     /// `true` once the host service projected a real snapshot. `false` means
     /// the page still shows the embedded demo fixture (unit tests, degraded
     /// bootstrap) and must say so.
@@ -386,6 +538,7 @@ impl Default for TheHostPageState {
                 .collect(),
             blacklist: fixture_blacklist(),
             on_duty: true,
+            selected_case: None,
             live: false,
         }
     }
@@ -517,11 +670,22 @@ pub(crate) fn render_page(
                 }),
         );
 
-    column = column.child(render_overview(state, text, cx));
-    column = column.child(render_cases(state, text, cx));
-
-    column = column.child(render_standing_orders(state, view.clone(), text, cx));
-    column = column.child(render_blacklist(state, text, cx));
+    // Board ↔ detail is a page-local switch (the v2 board-list ↔ case-detail
+    // pair): the header, provenance banner, and duty control stay put, the
+    // body swaps. A selection the live snapshot no longer carries falls back
+    // to the board instead of rendering a void.
+    let detail_case = state
+        .selected_case
+        .as_deref()
+        .and_then(|case_id| state.snapshot.cases.iter().find(|case| case.id == case_id));
+    if let Some(case) = detail_case {
+        column = column.child(render_case_detail(state, case, view, text, cx));
+    } else {
+        column = column.child(render_overview(state, text, cx));
+        column = column.child(render_cases(state, view.clone(), text, cx));
+        column = column.child(render_standing_orders(state, view.clone(), text, cx));
+        column = column.child(render_blacklist(state, text, cx));
+    }
 
     column.into_any_element()
 }
@@ -575,17 +739,34 @@ fn render_overview(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui
         .into_any_element()
 }
 
-fn render_cases(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui_kit::AnyElement {
-    let mut card = scene_card("the-host-cases", cx).child(scene_card_head(
-        format!(
-            "{} ({})",
-            text.the_host_cases_title,
-            state.snapshot.cases.len()
-        ),
-        Some(text.the_host_cases_desc.clone()),
-        None,
-        cx,
-    ));
+fn render_cases(
+    state: &TheHostPageState,
+    view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let mut card = scene_card("the-host-cases", cx)
+        .child(scene_card_head(
+            format!(
+                "{} ({})",
+                text.the_host_cases_title,
+                state.snapshot.cases.len()
+            ),
+            Some(text.the_host_cases_desc.clone()),
+            None,
+            cx,
+        ))
+        // The rows are the detail entry; the hint keeps that discoverable
+        // without inventing a toolbar (the v2 board's click-to-open hint).
+        .child(
+            div()
+                .debug_selector(|| "the-host-cases-hint".to_string())
+                .px_4()
+                .pb_2()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(text.the_host_cases_hint.clone()),
+        );
     for (index, case) in state.snapshot.cases.iter().enumerate() {
         let selector = format!("the-host-case-{}", case.id);
         let badge_tone = case_state_tone(case.state).color(cx);
@@ -611,6 +792,9 @@ fn render_cases(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui_ki
         let runs_selector = format!("the-host-case-runs-{}", case.id);
         let order_selector = format!("the-host-case-order-{}", case.id);
         let updated_selector = format!("the-host-case-updated-{}", case.id);
+        let open_selector = format!("the-host-case-open-{}", case.id);
+        let open_case_id = case.id.clone();
+        let open_view = view.clone();
 
         // A terminal case no longer waits on anyone: it reports its outcome
         // instead of a next action (the v2 board's 结果 row).
@@ -636,6 +820,24 @@ fn render_cases(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui_ki
         };
         let updated_text = crate::tasks::format_occurrence_datetime(case.updated_at_ms);
         let body = div()
+            .id(SharedString::from(format!(
+                "the-host-case-open-{}",
+                case.id
+            )))
+            .debug_selector(move || open_selector.clone())
+            .cursor_pointer()
+            .occlude()
+            .hover(|style| style.bg(cx.theme().sidebar_accent))
+            .on_click(move |_, _window, cx| {
+                let Some(shell) = open_view.upgrade() else {
+                    return;
+                };
+                let case_id = open_case_id.clone();
+                shell.update(cx, |shell, cx| {
+                    shell.the_host.selected_case = Some(case_id);
+                    cx.notify();
+                });
+            })
             .flex()
             .flex_col()
             .gap_1()
@@ -851,6 +1053,9 @@ fn render_cases(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui_ki
                     ),
             );
 
+        #[cfg(test)]
+        let body = body.test_support();
+
         card = card.child(
             scene_card_row(index > 0, cx)
                 .debug_selector(move || selector.clone())
@@ -858,6 +1063,654 @@ fn render_cases(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui_ki
         );
     }
     card.into_any_element()
+}
+
+/// The case detail body (v2 case-detail): lifecycle strip, closure
+/// conditions and work items, the event timeline, and the run/standing-order
+/// association card. The page header, provenance banner, and duty control
+/// stay above it, so the detail keeps the same live/fixture caveat.
+fn render_case_detail(
+    state: &TheHostPageState,
+    case: &WorkCase,
+    view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    div()
+        .debug_selector(|| "the-host-case-detail".to_string())
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(render_detail_head(case, view, text, cx))
+        .child(render_lifecycle(case, text, cx))
+        .child(render_work_items(case, text, cx))
+        .child(render_timeline(state, case, text, cx))
+        .child(render_runs(state, case, text, cx))
+        .into_any_element()
+}
+
+fn render_detail_head(
+    case: &WorkCase,
+    view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::Div {
+    let back_view = view;
+    let back = div()
+        .id("the-host-detail-back")
+        .debug_selector(|| "the-host-detail-back".to_string())
+        .cursor_pointer()
+        .text_sm()
+        .text_color(cx.theme().info)
+        .hover(|style| style.underline())
+        .on_click(move |_, _window, cx| {
+            let Some(shell) = back_view.upgrade() else {
+                return;
+            };
+            shell.update(cx, |shell, cx| {
+                shell.the_host.selected_case = None;
+                cx.notify();
+            });
+        })
+        .child(text.the_host_detail_back.clone());
+    #[cfg(test)]
+    let back = back.test_support();
+    let state_tone = case_state_tone(case.state).color(cx);
+    div()
+        .debug_selector(|| "the-host-case-detail-head".to_string())
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(back)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .debug_selector(|| "the-host-case-detail-id".to_string())
+                        .flex_shrink_0()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(case.id.clone()),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "the-host-case-detail-title".to_string())
+                        .min_w_0()
+                        .truncate()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().foreground)
+                        .child(case.title.clone()),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "the-host-case-detail-state".to_string())
+                        .flex_shrink_0()
+                        .child(badge(
+                            case_state_label(case.state, text).to_string(),
+                            state_tone,
+                            cx,
+                        )),
+                ),
+        )
+}
+
+/// One state chip on the lifecycle strip: `Current` carries the state's own
+/// tone, `Hit` is outlined, `Future` stays muted. All seven contract states
+/// render; the strip never invents READY/FAILED.
+fn lifecycle_chip(
+    state: WorkCaseState,
+    mark: LifecycleMark,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::Div {
+    let selector = format!("the-host-detail-lifecycle-{}", state.as_str());
+    let label = case_state_label(state, text).to_string();
+    let tone = case_state_tone(state).color(cx);
+    let chip = div()
+        .debug_selector(move || selector.clone())
+        .flex_shrink_0()
+        .px_2()
+        .py_0p5()
+        .rounded(cx.theme().radius)
+        .text_xs();
+    match mark {
+        LifecycleMark::Current => chip
+            .bg(tone.opacity(0.14))
+            .text_color(tone)
+            .font_weight(FontWeight::MEDIUM),
+        LifecycleMark::Hit => chip
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_color(cx.theme().foreground),
+        LifecycleMark::Future => chip.text_color(cx.theme().muted_foreground),
+    }
+    .child(label)
+}
+
+fn render_lifecycle(case: &WorkCase, text: &ShellText, cx: &App) -> gpui_kit::AnyElement {
+    use WorkCaseState::{Active, Archived, Closed, Proposed, Review};
+    const MAIN_PATH: [WorkCaseState; 5] = [Proposed, Active, Review, Closed, Archived];
+    let lifecycle = case_lifecycle(case.state);
+    let mut flow = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .px_4()
+        .pb_3();
+    for (index, state) in MAIN_PATH.iter().enumerate() {
+        if index > 0 {
+            flow = flow.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("→"),
+            );
+        }
+        flow = flow.child(lifecycle_chip(*state, lifecycle.main[index], text, cx));
+    }
+    let bypass = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .px_4()
+        .pb_4()
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(text.the_host_detail_bypass.clone()),
+        )
+        .child(lifecycle_chip(
+            WorkCaseState::Blocked,
+            lifecycle.blocked,
+            text,
+            cx,
+        ))
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("·"),
+        )
+        .child(lifecycle_chip(
+            WorkCaseState::Cancelled,
+            lifecycle.cancelled,
+            text,
+            cx,
+        ));
+    scene_card("the-host-detail-lifecycle", cx)
+        .child(scene_card_head(
+            text.the_host_detail_lifecycle_title.clone(),
+            Some(format!(
+                "{} {} · {} {}",
+                text.the_host_detail_created,
+                crate::tasks::format_occurrence_datetime(case.created_at_ms),
+                text.the_host_detail_revision,
+                case.revision
+            )),
+            None,
+            cx,
+        ))
+        .child(flow)
+        .child(bypass)
+        .into_any_element()
+}
+
+fn render_work_items(case: &WorkCase, text: &ShellText, cx: &App) -> gpui_kit::AnyElement {
+    let mut card =
+        scene_card("the-host-detail-items", cx)
+            .child(scene_card_head(
+                text.the_host_detail_items_title.clone(),
+                Some(text.the_host_detail_items_desc.clone()),
+                None,
+                cx,
+            ))
+            // The closure condition: what closing the case must make true.
+            .child(
+                scene_card_row(false, cx)
+                    .debug_selector(|| "the-host-detail-outcome".to_string())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("outcome"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(cx.theme().foreground)
+                                    .child(case.outcome.clone().unwrap_or_else(|| {
+                                        text.the_host_case_outcome_none.clone()
+                                    })),
+                            ),
+                    ),
+            );
+    if case.work_items.is_empty() {
+        card = card.child(
+            scene_card_row(true, cx)
+                .debug_selector(|| "the-host-detail-items-empty".to_string())
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_detail_items_empty.clone()),
+                ),
+        );
+    }
+    for (index, item) in case.work_items.iter().enumerate() {
+        let selector = format!("the-host-detail-item-{}", item.id);
+        let tone = work_item_state_tone(item.state).color(cx);
+        let label = work_item_state_label(item.state, text).to_string();
+        let acceptance = item.acceptance.as_ref().map(|command| {
+            div()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("acceptance: {command}"))
+        });
+        let verified_at = item.verified_at_ms.map(|at_ms| {
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(crate::tasks::format_occurrence_datetime(at_ms))
+        });
+        card = card.child(
+            scene_card_row(true, cx)
+                .debug_selector(move || selector.clone())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_3()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(20.))
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child((index + 1).to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(cx.theme().foreground)
+                                        .child(item.title.clone()),
+                                )
+                                .children(acceptance),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .items_end()
+                                .gap_0p5()
+                                .child(badge(label, tone, cx))
+                                .children(verified_at),
+                        ),
+                ),
+        );
+    }
+    card.into_any_element()
+}
+
+/// The case's own timeline: only events carrying this case id, newest first,
+/// one badge per contract kind. The detail renders the event payload the
+/// ledger stored — it never synthesizes prose the events do not carry.
+fn render_timeline(
+    state: &TheHostPageState,
+    case: &WorkCase,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let timeline = case_timeline_events(&case.id, &state.snapshot.recent_events);
+    let mut card = scene_card("the-host-detail-timeline", cx)
+        .child(scene_card_head(
+            text.the_host_detail_timeline_title.clone(),
+            Some(text.the_host_detail_timeline_desc.clone()),
+            None,
+            cx,
+        ))
+        .child(
+            div()
+                .debug_selector(|| "the-host-detail-timeline-body".to_string())
+                .flex()
+                .flex_col(),
+        );
+    if timeline.is_empty() {
+        card = card.child(
+            scene_card_row(false, cx)
+                .debug_selector(|| "the-host-detail-timeline-empty".to_string())
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_detail_timeline_empty.clone()),
+                ),
+        );
+    }
+    for (index, event) in timeline.iter().enumerate() {
+        let selector = format!("the-host-detail-event-{}", event.id);
+        let tone = event_kind_tone(event.kind).color(cx);
+        let kind_label = event_kind_label(event.kind, text).to_string();
+        let wire_kind = event.kind.as_str().to_string();
+        let run_chip = event.run_id.as_ref().map(|run_id| {
+            div()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(run_id.clone())
+        });
+        let is_pr_link = event.kind == WorkCaseEventKind::PullRequestLinked
+            && event
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("http"));
+        let body = match (&event.detail, is_pr_link) {
+            (Some(detail), true) => {
+                let open = detail.clone();
+                let label = detail.clone();
+                let pr_selector = format!("the-host-detail-pr-{}", event.id);
+                div()
+                    .id(SharedString::from(format!(
+                        "the-host-detail-pr-{}",
+                        event.id
+                    )))
+                    .debug_selector(move || pr_selector.clone())
+                    .cursor_pointer()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(cx.theme().info)
+                    .truncate()
+                    .hover(|style| style.underline())
+                    .on_click(move |_, _window, cx| {
+                        crate::markdown::open_external(&open);
+                        cx.stop_propagation();
+                    })
+                    .child(label)
+                    .into_any_element()
+            }
+            (Some(detail), false) => div()
+                .min_w_0()
+                .text_sm()
+                .text_color(cx.theme().foreground)
+                .child(detail.clone())
+                .into_any_element(),
+            (None, _) => div()
+                .min_w_0()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(wire_kind.clone())
+                .into_any_element(),
+        };
+        let meta = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(wire_kind),
+            )
+            .children(run_chip.map(|chip| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("·"),
+                    )
+                    .child(chip)
+            }));
+        card = card.child(
+            scene_card_row(index > 0, cx)
+                .debug_selector(move || selector.clone())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_3()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(84.))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(crate::tasks::format_occurrence_datetime(event.at_ms)),
+                        )
+                        .child(div().flex_shrink_0().child(badge(kind_label, tone, cx)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(body)
+                                .child(meta),
+                        ),
+                ),
+        );
+    }
+    card.into_any_element()
+}
+
+/// Runs and standing-order association: every run id the case carries (newest
+/// last in the contract, newest first here) with how many of the case's
+/// events name it, plus the standing order that keeps producing runs. The
+/// run-scene jump lands with M3; this card only projects the contract facts.
+fn render_runs(
+    state: &TheHostPageState,
+    case: &WorkCase,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let timeline = case_timeline_events(&case.id, &state.snapshot.recent_events);
+    let mut card = scene_card("the-host-detail-runs", cx).child(scene_card_head(
+        text.the_host_detail_runs_title.clone(),
+        Some(text.the_host_detail_runs_desc.clone()),
+        None,
+        cx,
+    ));
+    if case.run_ids.is_empty() {
+        card = card.child(
+            scene_card_row(false, cx)
+                .debug_selector(|| "the-host-detail-runs-empty".to_string())
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_detail_runs_empty.clone()),
+                ),
+        );
+    }
+    for (index, run_id) in case.run_ids.iter().rev().enumerate() {
+        let selector = format!("the-host-detail-run-{run_id}");
+        let event_count = timeline
+            .iter()
+            .filter(|event| event.run_id.as_deref() == Some(run_id.as_str()))
+            .count();
+        card = card.child(
+            scene_card_row(index > 0, cx)
+                .debug_selector(move || selector.clone())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_sm()
+                                .text_color(cx.theme().foreground)
+                                .child(run_id.clone()),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "{} {}",
+                                    event_count, text.the_host_detail_runs_events
+                                )),
+                        ),
+                ),
+        );
+    }
+    // The standing-order row is the association target of
+    // WorkCase.standingOrderId; enablement comes from the cron-side map, and
+    // the schedule/prompt from the registry record when it synced.
+    let order_row = match case.standing_order_id.as_deref() {
+        Some(order_id) => {
+            let order = state
+                .standing_orders
+                .iter()
+                .find(|order| order.id == order_id);
+            let (schedule, prompt, enabled) = match order {
+                Some(order) => {
+                    let enabled = state
+                        .standing_order_enabled
+                        .get(&order.cron_job_id)
+                        .copied()
+                        .unwrap_or(true);
+                    (
+                        Some(order.schedule_ref.clone()),
+                        Some(order.prompt.clone()),
+                        Some(enabled),
+                    )
+                }
+                None => (None, None, None),
+            };
+            let enabled_label = match enabled {
+                Some(true) => Some((
+                    text.the_host_order_running.clone(),
+                    CaseStateTone::Success.color(cx),
+                )),
+                Some(false) => Some((
+                    text.the_host_order_paused.clone(),
+                    CaseStateTone::Muted.color(cx),
+                )),
+                None => None,
+            };
+            scene_card_row(!case.run_ids.is_empty(), cx)
+                .debug_selector(|| "the-host-detail-order".to_string())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(text.the_host_case_order.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_sm()
+                                                .text_color(cx.theme().foreground)
+                                                .child(order_id.to_string()),
+                                        )
+                                        .children(schedule.map(|schedule| {
+                                            div()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .truncate()
+                                                .child(schedule)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(prompt.unwrap_or_else(|| {
+                                            text.the_host_detail_order_missing.clone()
+                                        })),
+                                ),
+                        )
+                        .children(enabled_label.map(|(label, tone)| {
+                            div().flex_shrink_0().child(badge(label, tone, cx))
+                        })),
+                )
+        }
+        None => scene_card_row(!case.run_ids.is_empty(), cx)
+            .debug_selector(|| "the-host-detail-order-none".to_string())
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text.the_host_detail_order_none.clone()),
+            ),
+    };
+    card.child(order_row).into_any_element()
 }
 
 fn render_standing_orders(
@@ -1088,8 +1941,145 @@ mod tests {
         assert!(state.snapshot.recent_events.iter().any(|event| {
             event.kind == WorkCaseEventKind::PullRequestLinked && event.case_id == "CASE-0006"
         }));
+        // The fixture exercises every one of the eight contract event kinds, so
+        // the detail timeline has a badge for each without inventing rows.
+        assert_eq!(state.snapshot.recent_events.len(), 11);
+        let kinds: std::collections::BTreeSet<&str> = state
+            .snapshot
+            .recent_events
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "created",
+                "state_changed",
+                "run_linked",
+                "item_verified",
+                "item_failed",
+                "blacklist_hit",
+                "pull_request_linked",
+                "note",
+            ]
+            .into_iter()
+            .collect()
+        );
         assert_eq!(state.standing_orders.len(), 2);
         assert_eq!(state.blacklist.len(), 17);
+    }
+
+    #[test]
+    fn case_lifecycle_marks_the_contract_path_and_bypass() {
+        use LifecycleMark::{Current, Future, Hit};
+        let lifecycle = case_lifecycle(WorkCaseState::Proposed);
+        assert_eq!(lifecycle.main, [Current, Future, Future, Future, Future]);
+        assert_eq!((lifecycle.blocked, lifecycle.cancelled), (Future, Future));
+
+        let lifecycle = case_lifecycle(WorkCaseState::Active);
+        assert_eq!(lifecycle.main, [Hit, Current, Future, Future, Future]);
+
+        // Blocked is an Active pause: Active reads as hit, Blocked current.
+        let lifecycle = case_lifecycle(WorkCaseState::Blocked);
+        assert_eq!(lifecycle.main, [Hit, Hit, Future, Future, Future]);
+        assert_eq!(lifecycle.blocked, Current);
+        assert_eq!(lifecycle.cancelled, Future);
+
+        let lifecycle = case_lifecycle(WorkCaseState::Review);
+        assert_eq!(lifecycle.main, [Hit, Hit, Current, Future, Future]);
+
+        let lifecycle = case_lifecycle(WorkCaseState::Closed);
+        assert_eq!(lifecycle.main, [Hit, Hit, Hit, Current, Future]);
+
+        let lifecycle = case_lifecycle(WorkCaseState::Archived);
+        assert_eq!(lifecycle.main, [Hit, Hit, Hit, Hit, Current]);
+
+        // Cancelled is the early exit; the current state alone only proves the
+        // case was opened, so the later main-path chips stay future.
+        let lifecycle = case_lifecycle(WorkCaseState::Cancelled);
+        assert_eq!(lifecycle.main, [Hit, Future, Future, Future, Future]);
+        assert_eq!(lifecycle.blocked, Future);
+        assert_eq!(lifecycle.cancelled, Current);
+    }
+
+    #[test]
+    fn work_item_badges_cover_the_five_contract_states() {
+        use openbitfun_core::service::i18n::LocaleId;
+        use WorkItemState::{Failed, InProgress, NeedsVerification, Pending, Verified};
+
+        assert_eq!(work_item_state_tone(Pending), CaseStateTone::Muted);
+        assert_eq!(work_item_state_tone(InProgress), CaseStateTone::Info);
+        assert_eq!(
+            work_item_state_tone(NeedsVerification),
+            CaseStateTone::Warning
+        );
+        assert_eq!(work_item_state_tone(Verified), CaseStateTone::Success);
+        assert_eq!(work_item_state_tone(Failed), CaseStateTone::Danger);
+
+        let text = gpui_foundation::i18n::fallback_text(LocaleId::EnUS);
+        assert_eq!(work_item_state_label(Pending, &text), "Pending");
+        assert_eq!(work_item_state_label(InProgress, &text), "In progress");
+        assert_eq!(
+            work_item_state_label(NeedsVerification, &text),
+            "Needs verification"
+        );
+        assert_eq!(work_item_state_label(Verified, &text), "Verified");
+        assert_eq!(work_item_state_label(Failed, &text), "Failed");
+    }
+
+    #[test]
+    fn event_kind_badges_cover_the_eight_contract_kinds() {
+        use openbitfun_core::service::i18n::LocaleId;
+        use WorkCaseEventKind::{
+            BlacklistHit, Created, ItemFailed, ItemVerified, Note, PullRequestLinked, RunLinked,
+            StateChanged,
+        };
+
+        let text = gpui_foundation::i18n::fallback_text(LocaleId::EnUS);
+        for (kind, label) in [
+            (Created, "Open"),
+            (StateChanged, "State"),
+            (RunLinked, "Run"),
+            (ItemVerified, "Verified"),
+            (ItemFailed, "Failed"),
+            (BlacklistHit, "Blocked"),
+            (PullRequestLinked, "PR"),
+            (Note, "Note"),
+        ] {
+            assert_eq!(event_kind_label(kind, &text), label);
+        }
+        assert_eq!(event_kind_tone(Created), CaseStateTone::Info);
+        assert_eq!(event_kind_tone(StateChanged), CaseStateTone::Info);
+        assert_eq!(event_kind_tone(RunLinked), CaseStateTone::Muted);
+        assert_eq!(event_kind_tone(ItemVerified), CaseStateTone::Success);
+        assert_eq!(event_kind_tone(ItemFailed), CaseStateTone::Danger);
+        assert_eq!(event_kind_tone(BlacklistHit), CaseStateTone::Danger);
+        assert_eq!(event_kind_tone(PullRequestLinked), CaseStateTone::Info);
+        assert_eq!(event_kind_tone(Note), CaseStateTone::Muted);
+    }
+
+    #[test]
+    fn case_timeline_filters_to_the_case_and_orders_newest_first() {
+        let event = |id: &str, case_id: &str, at_ms: i64| WorkCaseEvent {
+            id: id.to_string(),
+            case_id: case_id.to_string(),
+            kind: WorkCaseEventKind::Note,
+            at_ms,
+            run_id: None,
+            detail: None,
+        };
+        let events = vec![
+            event("old", "CASE-1", 10),
+            event("other", "CASE-2", 50),
+            event("new", "CASE-1", 30),
+            event("tie-a", "CASE-1", 30),
+            event("tie-b", "CASE-1", 30),
+        ];
+        let timeline = case_timeline_events("CASE-1", &events);
+        let ids: Vec<&str> = timeline.iter().map(|event| event.id.as_str()).collect();
+        // Newest first; the stable sort keeps ledger append order on ties.
+        assert_eq!(ids, ["new", "tie-a", "tie-b", "old"]);
+        assert!(case_timeline_events("CASE-3", &events).is_empty());
     }
 
     #[test]

@@ -2572,6 +2572,153 @@ fn the_host_page_renders_the_case_card_contract_facts(cx: &mut gpui_kit::TestApp
     bounds_of(&mut window, "the-host-blacklist-entry-0");
 }
 
+/// T3 (M1 案子详情): clicking a board case row opens the case detail in the
+/// same workbench scene — lifecycle strip over the seven contract states,
+/// closure conditions and work items, the event timeline with one badge per
+/// stored contract kind, and the run/standing-order association — and the
+/// back action returns to the board.
+#[gpui_kit::test]
+fn the_host_case_detail_opens_from_the_board_and_returns(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    install_shell_globals(cx);
+    let (tx, rx) = mpsc::unbounded_channel();
+    // The shell must be the window's ROOT view: `click` re-renders the window
+    // pipeline, so an ad-hoc `draw` frame would be replaced mid-click.
+    let (shell, window) = cx.add_window_view(|window, cx| ShellWindow::new(tx, rx, window, cx));
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.tabs.open(TabKind::Scene(tabs::SceneId::TheHost));
+            cx.notify();
+        });
+    });
+    // The board is taller than the default test window; a 1600px frame keeps
+    // the first case row inside the hit-testable area for `click`.
+    window.simulate_resize(size(px(1200.), px(1600.)));
+    window.update(|window, cx| window.render_frame(cx));
+    window
+        .debug_bounds("the-host-case-open-CASE-0007")
+        .expect("the board renders the case card entry");
+    assert!(
+        window.debug_bounds("the-host-case-detail").is_none(),
+        "the board is the default workbench state"
+    );
+
+    window.update(|window, cx| window.click("the-host-case-open-CASE-0007", cx));
+    window.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+
+    // Head and lifecycle: all seven contract states render; the strip has no
+    // READY/FAILED chips to invent.
+    window
+        .debug_bounds("the-host-case-detail")
+        .expect("the detail body replaces the board");
+    window
+        .debug_bounds("the-host-case-detail-title")
+        .expect("the detail head carries the case title");
+    window
+        .debug_bounds("the-host-case-detail-state")
+        .expect("the detail head carries the state badge");
+    for state in [
+        "proposed",
+        "active",
+        "review",
+        "closed",
+        "archived",
+        "blocked",
+        "cancelled",
+    ] {
+        // `debug_bounds` takes a 'static selector; the test leaks one per state.
+        let selector: &'static str =
+            Box::leak(format!("the-host-detail-lifecycle-{state}").into_boxed_str());
+        assert!(
+            window.debug_bounds(selector).is_some(),
+            "{state} renders on the lifecycle strip"
+        );
+    }
+
+    // Closure conditions: the outcome row, the acceptance commands, and the
+    // work-item badges (verified and still-pending items both render).
+    window
+        .debug_bounds("the-host-detail-outcome")
+        .expect("the outcome row renders");
+    window
+        .debug_bounds("the-host-detail-item-w1")
+        .expect("the verified work item renders");
+    window
+        .debug_bounds("the-host-detail-item-w3")
+        .expect("the pending work item renders");
+
+    // The timeline carries every kind CASE-0007's ledger holds, including the
+    // item_failed row the fixture added for the eight-kind coverage.
+    for event in ["e-5", "e-4", "e-3", "e-11", "e-2", "e-1"] {
+        let selector: &'static str =
+            Box::leak(format!("the-host-detail-event-{event}").into_boxed_str());
+        assert!(
+            window.debug_bounds(selector).is_some(),
+            "{event} renders on the case timeline"
+        );
+    }
+
+    // Runs and the standing-order association.
+    window
+        .debug_bounds("the-host-detail-run-run-31")
+        .expect("the attributed run renders");
+    window
+        .debug_bounds("the-host-detail-order")
+        .expect("the linked standing order renders");
+
+    // Back to the board; the detail is gone.
+    window.update(|window, cx| window.click("the-host-detail-back", cx));
+    window.run_until_parked();
+    window.update(|window, cx| window.render_frame(cx));
+    window
+        .debug_bounds("the-host-case-open-CASE-0007")
+        .expect("the board returns after the back action");
+    assert!(
+        window.debug_bounds("the-host-case-detail").is_none(),
+        "the detail body unmounts on back"
+    );
+}
+
+/// T3: a case with no work items, runs, or standing order still renders each
+/// association card as an explicit empty row instead of a void, and the page's
+/// provenance banner stays above the detail (fixture data is never passed off
+/// as host history).
+#[gpui_kit::test]
+fn the_host_case_detail_renders_explicit_empty_associations(cx: &mut gpui_kit::TestAppContext) {
+    install_shell_globals(cx);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let mut window = cx.add_empty_window();
+    let shell = window.update(|window, cx| cx.new(|cx| ShellWindow::new(tx, rx, window, cx)));
+    window.update(|_window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.tabs.open(TabKind::Scene(tabs::SceneId::TheHost));
+            shell.the_host.selected_case = Some("CASE-0004".to_string());
+            cx.notify();
+        });
+    });
+    let shell_for_draw = shell.clone();
+    window.draw(
+        point(px(0.), px(0.)),
+        size(px(1200.), px(1400.)),
+        move |_, _| shell_for_draw.into_any_element(),
+    );
+    window.run_until_parked();
+
+    let bounds_of = |window: &mut gpui_kit::VisualTestContext, selector: &'static str| {
+        window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders on the case detail"))
+    };
+    bounds_of(&mut window, "the-host-case-detail");
+    bounds_of(&mut window, "the-host-fixture-note");
+    bounds_of(&mut window, "the-host-detail-items-empty");
+    bounds_of(&mut window, "the-host-detail-runs-empty");
+    bounds_of(&mut window, "the-host-detail-order-none");
+    // The proposed case's own created event still fills its timeline.
+    bounds_of(&mut window, "the-host-detail-event-e-9");
+}
+
 /// G-P1: the scheduled-job dialog opens over the shell window (dialogs are
 /// window overlays, so this needs a real root-view frame) and prefills from
 /// the edited job through the window-owned inputs the save path reads.
