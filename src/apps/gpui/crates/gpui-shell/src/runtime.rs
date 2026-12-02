@@ -5076,6 +5076,22 @@ pub(crate) fn truncate_chars(value: &str, limit: usize) -> String {
 /// while noticing a red main branch promptly.
 const THE_HOST_LOOP_TICK_SECS: u64 = 60;
 
+/// Assembly hook for the host verifier's acceptance command.
+///
+/// R0 has no settings surface for the loop's acceptance command, and without
+/// one the loop verifies solely on green main-CI evidence — which cannot
+/// happen before the repair branch lands, so a live repair could never reach
+/// its draft PR. The switch-integration run sets this env var; the default
+/// stays "no command" and keeps the green-main evidence path.
+const THE_HOST_ACCEPTANCE_ENV: &str = "OPENBITFUN_GPUI_THE_HOST_ACCEPTANCE";
+
+/// Trims the configured acceptance command; blank means "not configured".
+fn the_host_acceptance_command(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 /// Lifetime and pause state of the in-process the-host repair loop.
 ///
 /// The loop belongs to this shell process: it starts with the runtime
@@ -5726,6 +5742,14 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
         Some(workspace.id.clone()),
         workspace.root_path.display().to_string(),
     );
+    let mut the_host_config = RepairLoopConfig::new(String::new(), workspace.root_path.clone());
+    the_host_config.acceptance_command =
+        the_host_acceptance_command(std::env::var(THE_HOST_ACCEPTANCE_ENV).ok());
+    if let Some(command) = the_host_config.acceptance_command.as_deref() {
+        tracing::info!(
+            "TheHost verifier acceptance command from {THE_HOST_ACCEPTANCE_ENV}: {command}"
+        );
+    }
     let repair_loop = Arc::new(
         RepairLoop::new(
             the_host_service.clone(),
@@ -5753,7 +5777,7 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
                 the_host_repository,
                 None,
             )),
-            RepairLoopConfig::new(String::new(), workspace.root_path.clone()),
+            the_host_config,
         )
         .context("Failed to assemble the the-host repair loop")?,
     );
@@ -6072,6 +6096,16 @@ pub(crate) fn test_permission_request(request_id: &str) -> PermissionRequest {
 mod tests {
     use super::*;
     use openbitfun_events::ToolEventIdentity;
+
+    #[test]
+    fn the_host_acceptance_command_trims_and_rejects_blank() {
+        assert_eq!(
+            the_host_acceptance_command(Some("  bash check.sh \n".to_string())),
+            Some("bash check.sh".to_string())
+        );
+        assert_eq!(the_host_acceptance_command(Some("   ".to_string())), None);
+        assert_eq!(the_host_acceptance_command(None), None);
+    }
 
     #[test]
     fn tool_started_records_the_run_in_background_flag() {
