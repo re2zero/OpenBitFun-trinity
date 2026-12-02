@@ -256,8 +256,9 @@ impl ShellWindow {
         } else {
             self.ensure_resource_page(ResourcePanelKind::Git, window, cx);
             self.set_resource_compact(ResourcePanelKind::Git, false, cx);
-            self.tabs
-                .open(TabKind::Scene(ResourcePanelKind::Git.scene()));
+            if let Some(scene) = ResourcePanelKind::Git.scene() {
+                self.tabs.open(TabKind::Scene(scene));
+            }
         }
         cx.notify();
     }
@@ -378,11 +379,27 @@ impl ShellWindow {
                 self.dock_resource_panel(kind, cx);
             }
         } else {
+            // A session-scoped rail (the case card) never opens as a main
+            // tab: with no session tab active there is nothing to describe.
+            let Some(scene) = kind.scene() else {
+                return;
+            };
             self.ensure_resource_page(kind, window, cx);
             self.set_resource_compact(kind, false, cx);
-            self.tabs.open(TabKind::Scene(kind.scene()));
+            self.tabs.open(TabKind::Scene(scene));
             cx.notify();
         }
+    }
+
+    /// T5: the run header's case-context rail toggle. The rail only docks
+    /// while a session tab is active; toggling it again closes the panel.
+    pub(super) fn toggle_case_rail(&mut self, cx: &mut Context<Self>) {
+        if self.resource_panel == Some(ResourcePanelKind::Case) {
+            self.close_resource_panel(cx);
+            return;
+        }
+        self.resource_panel = Some(ResourcePanelKind::Case);
+        cx.notify();
     }
 
     /// Creates the page entity behind a resource if it does not exist yet.
@@ -410,6 +427,8 @@ impl ShellWindow {
                     );
                 }
             }
+            // The case rail is a pure ledger projection: no page entity.
+            ResourcePanelKind::Case => {}
         }
     }
 
@@ -420,7 +439,9 @@ impl ShellWindow {
     pub(super) fn dock_resource_panel(&mut self, kind: ResourcePanelKind, cx: &mut Context<Self>) {
         self.set_resource_compact(kind, true, cx);
         self.resource_panel = Some(kind);
-        self.tabs.remove(&TabKind::Scene(kind.scene()));
+        if let Some(scene) = kind.scene() {
+            self.tabs.remove(&TabKind::Scene(scene));
+        }
         cx.notify();
     }
 
@@ -442,6 +463,8 @@ impl ShellWindow {
                     panel.update(cx, |panel, cx| panel.set_compact(compact, cx));
                 }
             }
+            // The case rail has one mount form only.
+            ResourcePanelKind::Case => {}
         }
     }
 
@@ -485,15 +508,19 @@ impl ShellWindow {
     }
 
     /// Pops the right panel out to its main scene tab (the web right-panel
-    /// tab's pop-out): the panel hides, the tab opens and activates.
+    /// tab's pop-out): the panel hides, the tab opens and activates. The case
+    /// rail has no full-page form, so it never pops out.
     pub(super) fn pop_out_resource_panel(&mut self, cx: &mut Context<Self>) {
         let Some(kind) = self.resource_panel else {
+            return;
+        };
+        let Some(scene) = kind.scene() else {
             return;
         };
         self.resource_panel = None;
         self.resource_panel_maximized = false;
         self.set_resource_compact(kind, false, cx);
-        self.tabs.open(TabKind::Scene(kind.scene()));
+        self.tabs.open(TabKind::Scene(scene));
         cx.notify();
     }
 }

@@ -372,6 +372,24 @@ impl CaseVerification {
     }
 }
 
+/// The verification badge a case projects: label plus tone, so the run rail
+/// reuses the same three-way boundary as the workbench board (待验证 ≠ 已验证
+/// ≠ 未验证).
+pub(crate) fn case_verification(case: &WorkCase, text: &ShellText) -> (String, CaseStateTone) {
+    match CaseVerification::of(case) {
+        CaseVerification::Verified => (
+            text.the_host_verify_verified.clone(),
+            CaseStateTone::Success,
+        ),
+        CaseVerification::NeedsVerification => {
+            (text.the_host_verify_needs.clone(), CaseStateTone::Warning)
+        }
+        CaseVerification::Unverified => {
+            (text.the_host_verify_pending.clone(), CaseStateTone::Muted)
+        }
+    }
+}
+
 /// Badge tone class for a case state. The three terminal states share the
 /// muted tone: a settled case must never look like it still needs work, and
 /// the in-flight states keep one distinct tone each so the seven-state
@@ -388,7 +406,7 @@ pub(crate) enum CaseStateTone {
 /// The WorkCaseState seven-state badge mapping (proposed/active/blocked/
 /// review in flight, closed/cancelled/archived terminal — the contract has no
 /// READY/FAILED states to render).
-fn case_state_tone(state: WorkCaseState) -> CaseStateTone {
+pub(crate) fn case_state_tone(state: WorkCaseState) -> CaseStateTone {
     match state {
         WorkCaseState::Proposed => CaseStateTone::Warning,
         WorkCaseState::Active => CaseStateTone::Success,
@@ -401,7 +419,7 @@ fn case_state_tone(state: WorkCaseState) -> CaseStateTone {
 }
 
 impl CaseStateTone {
-    fn color(self, cx: &App) -> gpui_kit::Hsla {
+    pub(crate) fn color(self, cx: &App) -> gpui_kit::Hsla {
         let theme = cx.theme();
         match self {
             CaseStateTone::Success => theme.success,
@@ -413,7 +431,7 @@ impl CaseStateTone {
     }
 }
 
-fn case_state_label(state: WorkCaseState, text: &ShellText) -> &str {
+pub(crate) fn case_state_label(state: WorkCaseState, text: &ShellText) -> &str {
     match state {
         WorkCaseState::Proposed => &text.the_host_state_proposed,
         WorkCaseState::Active => &text.the_host_state_active,
@@ -782,7 +800,165 @@ pub(crate) fn case_pull_request_url<'a>(
         .and_then(|event| event.detail.as_deref())
 }
 
-fn badge(label: String, tone: gpui_kit::Hsla, cx: &App) -> gpui_kit::Div {
+/// The case a session (= run) is attributed to: the newest-updated case whose
+/// `run_ids` contain the session id. The attribution bridge links runs when a
+/// cron turn opens or advances its case, so a session without a link is an
+/// unattributed (manual) session and renders no run header.
+pub(crate) fn case_for_run<'a>(cases: &'a [WorkCase], run_id: &str) -> Option<&'a WorkCase> {
+    cases
+        .iter()
+        .filter(|case| case.run_ids.iter().any(|id| id == run_id))
+        .max_by_key(|case| case.updated_at_ms)
+}
+
+/// What the run's first turn says about its trigger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RunTrigger<'a> {
+    /// A managed cron turn: the standing order that produced the run.
+    StandingOrder(&'a StandingOrder),
+    /// A cron turn whose job no registered standing order owns (the order was
+    /// deleted after the run started): the job id still names the trigger.
+    CronJob(String),
+    /// A hand-started turn.
+    Manual,
+}
+
+/// Resolves the run's trigger from its first turn id: cron turns carry
+/// `cronjob_{job_id}_{scheduled_at_ms}`, and the managed standing-order
+/// registry maps that job id back to its order. A manual run never borrows
+/// the case's standing order, and an unmanaged cron job is still named as a
+/// cron job instead of being passed off as manual.
+pub(crate) fn run_trigger<'a>(
+    first_turn_id: Option<&str>,
+    orders: &'a [StandingOrder],
+) -> RunTrigger<'a> {
+    let Some(trigger) =
+        first_turn_id.and_then(openbitfun_core::service::the_host::parse_cron_turn_id)
+    else {
+        return RunTrigger::Manual;
+    };
+    match orders
+        .iter()
+        .find(|order| order.cron_job_id == trigger.job_id)
+    {
+        Some(order) => RunTrigger::StandingOrder(order),
+        None => RunTrigger::CronJob(trigger.job_id),
+    }
+}
+
+/// The run's wall-clock window: the earliest turn start through the latest
+/// turn end. A turn that started but has not settled keeps the window open
+/// (`end_ms` = `None`, rendered as 进行中), so a live run never shows a fake
+/// end time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct RunWindow {
+    pub start_ms: Option<u64>,
+    pub end_ms: Option<u64>,
+}
+
+impl RunWindow {
+    /// A started run whose newest turn has not settled yet.
+    pub(crate) fn is_open(&self) -> bool {
+        self.start_ms.is_some() && self.end_ms.is_none()
+    }
+}
+
+/// Derives the run window from the session's per-turn clocks (the same
+/// `TurnTimes` the transcript footer uses). Turns without a start are ignored:
+/// the window is a fact about observed turn time, not a guess.
+pub(crate) fn run_window(
+    times: &std::collections::HashMap<String, crate::runtime::TurnTimes>,
+) -> RunWindow {
+    let mut start_ms: Option<u64> = None;
+    let mut end_ms: Option<u64> = None;
+    let mut open = false;
+    for time in times.values() {
+        let Some(start) = time.started_at_ms else {
+            continue;
+        };
+        start_ms = Some(start_ms.map_or(start, |current| current.min(start)));
+        match time.ended_at_ms {
+            Some(end) => end_ms = Some(end_ms.map_or(end, |current| current.max(end))),
+            None => open = true,
+        }
+    }
+    if open {
+        end_ms = None;
+    }
+    RunWindow { start_ms, end_ms }
+}
+
+/// When the ledger linked this run to its case: the fallback start for a
+/// session whose transcript carries no turn clock yet.
+pub(crate) fn run_linked_at_ms(
+    case_id: &str,
+    run_id: &str,
+    events: &[WorkCaseEvent],
+) -> Option<i64> {
+    events
+        .iter()
+        .filter(|event| {
+            event.case_id == case_id
+                && event.kind == WorkCaseEventKind::RunLinked
+                && event.run_id.as_deref() == Some(run_id)
+        })
+        .map(|event| event.at_ms)
+        .min()
+}
+
+/// One phase of the run's step strip, derived from a work item's state. The
+/// marks mirror the verification boundary: only a host-verified item is done,
+/// a self-reported item waits (never success-colored), and a failed item
+/// never hides behind "pending".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunStepMark {
+    Done,
+    Awaiting,
+    Current,
+    Failed,
+    Pending,
+}
+
+fn run_step_mark(state: WorkItemState) -> RunStepMark {
+    match state {
+        WorkItemState::Verified => RunStepMark::Done,
+        WorkItemState::NeedsVerification => RunStepMark::Awaiting,
+        WorkItemState::InProgress => RunStepMark::Current,
+        WorkItemState::Failed => RunStepMark::Failed,
+        WorkItemState::Pending => RunStepMark::Pending,
+    }
+}
+
+/// One work item as a step of the run's phase bar. The bar derives from the
+/// case's work items alone — the shell invents no extra phases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RunStep<'a> {
+    pub title: &'a str,
+    pub mark: RunStepMark,
+}
+
+pub(crate) fn run_steps(case: &WorkCase) -> Vec<RunStep<'_>> {
+    case.work_items
+        .iter()
+        .map(|item| RunStep {
+            title: item.title.as_str(),
+            mark: run_step_mark(item.state),
+        })
+        .collect()
+}
+
+/// Host-verified items over all items, the strip's trailing counter
+/// (`宿主校验 n/m`).
+pub(crate) fn run_verified_count(case: &WorkCase) -> (usize, usize) {
+    let verified = case
+        .work_items
+        .iter()
+        .filter(|item| item.state == WorkItemState::Verified)
+        .count();
+    (verified, case.work_items.len())
+}
+
+pub(crate) fn badge(label: String, tone: gpui_kit::Hsla, cx: &App) -> gpui_kit::Div {
     div()
         .flex_shrink_0()
         .px_1p5()
@@ -3264,5 +3440,223 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// T5: a session is a run only when the ledger linked it; the header
+    /// never guesses attribution from a name or a title.
+    #[test]
+    fn run_attribution_follows_the_ledger_run_links() {
+        let state = TheHostPageState::default();
+        let cases = &state.snapshot.cases;
+
+        assert_eq!(
+            case_for_run(cases, "run-31").map(|case| case.id.as_str()),
+            Some("CASE-0007")
+        );
+        assert_eq!(
+            case_for_run(cases, "run-32").map(|case| case.id.as_str()),
+            Some("CASE-0008")
+        );
+        // CASE-0006 carries two runs.
+        assert_eq!(
+            case_for_run(cases, "run-30").map(|case| case.id.as_str()),
+            Some("CASE-0006")
+        );
+        assert_eq!(
+            case_for_run(cases, "run-29").map(|case| case.id.as_str()),
+            Some("CASE-0006")
+        );
+        // An unattributed session renders no run header at all.
+        assert!(case_for_run(cases, "session-unlinked").is_none());
+
+        // If two cases ever claim one run, the newest-updated case wins.
+        let mut older = cases
+            .iter()
+            .find(|case| case.id == "CASE-0007")
+            .cloned()
+            .unwrap();
+        older.updated_at_ms = 1;
+        older.run_ids = vec!["run-shared".to_string()];
+        let mut newer = older.clone();
+        newer.id = "CASE-9999".to_string();
+        newer.updated_at_ms = 99;
+        let cases = [older, newer];
+        let picked = case_for_run(&cases, "run-shared").unwrap();
+        assert_eq!(picked.id, "CASE-9999");
+    }
+
+    /// T5: the trigger chip reads the run's own first turn id. A cron turn
+    /// maps to its standing order; a manual turn never borrows one; a cron
+    /// turn whose order vanished is still named as a cron job.
+    #[test]
+    fn run_trigger_resolves_cron_turns_to_standing_orders() {
+        let state = TheHostPageState::default();
+        let orders = &state.standing_orders;
+
+        let cron = run_trigger(Some("cronjob_job-main-red_1764410000000"), orders);
+        match cron {
+            RunTrigger::StandingOrder(order) => {
+                assert_eq!(order.id, "so-main-red");
+                assert_eq!(order.schedule_ref, "every 15m");
+            }
+            other => panic!("expected a standing order, got {other:?}"),
+        }
+
+        let weekly = run_trigger(Some("cronjob_job-weekly-summary_42"), orders);
+        match weekly {
+            RunTrigger::StandingOrder(order) => assert_eq!(order.id, "so-weekly-summary"),
+            other => panic!("expected a standing order, got {other:?}"),
+        }
+
+        // Manual sessions and malformed/absent turn ids stay manual.
+        assert_eq!(run_trigger(Some("turn-1"), orders), RunTrigger::Manual);
+        assert_eq!(
+            run_trigger(Some("cronjob_broken"), orders),
+            RunTrigger::Manual
+        );
+        assert_eq!(run_trigger(None, orders), RunTrigger::Manual);
+        // An unmanaged cron job is still a cron trigger, named by its job id.
+        assert_eq!(
+            run_trigger(Some("cronjob_unknown-job_1"), orders),
+            RunTrigger::CronJob("unknown-job".to_string())
+        );
+    }
+
+    /// T5: the window is the earliest turn start through the latest turn end;
+    /// an unsettled turn keeps it open (进行中), and turns without a recorded
+    /// start contribute nothing.
+    #[test]
+    fn run_window_spans_settled_turns_and_stays_open_while_running() {
+        let times = |entries: &[(&str, Option<u64>, Option<u64>)]| {
+            let mut map = std::collections::HashMap::new();
+            for (id, started, ended) in entries {
+                map.insert(
+                    (*id).to_string(),
+                    crate::runtime::TurnTimes {
+                        started_at_ms: *started,
+                        ended_at_ms: *ended,
+                        duration_ms: None,
+                        cancelled: false,
+                    },
+                );
+            }
+            map
+        };
+
+        let empty = run_window(&times(&[]));
+        assert_eq!(empty, RunWindow::default());
+        assert!(!empty.is_open());
+
+        let settled = run_window(&times(&[
+            ("t1", Some(1_000), Some(31_000)),
+            ("t2", Some(61_000), Some(63_000)),
+            ("no-clock", None, None),
+        ]));
+        assert_eq!(
+            settled,
+            RunWindow {
+                start_ms: Some(1_000),
+                end_ms: Some(63_000)
+            }
+        );
+        assert!(!settled.is_open());
+
+        // A live turn (started, not settled) keeps the window open even when
+        // older turns already ended.
+        let live = run_window(&times(&[
+            ("t1", Some(1_000), Some(31_000)),
+            ("t2", Some(61_000), None),
+        ]));
+        assert_eq!(live.start_ms, Some(1_000));
+        assert_eq!(live.end_ms, None);
+        assert!(live.is_open());
+    }
+
+    /// T5: without a transcript clock the header may fall back to the moment
+    /// the ledger linked the run, never to a fabricated time.
+    #[test]
+    fn run_link_time_is_the_ledger_fallback_start() {
+        let state = TheHostPageState::default();
+        let events = &state.snapshot.recent_events;
+        assert_eq!(
+            run_linked_at_ms("CASE-0007", "run-31", events),
+            Some(1764411000000)
+        );
+        assert_eq!(
+            run_linked_at_ms("CASE-0008", "run-32", events),
+            Some(1764412800000)
+        );
+        // Wrong case, wrong run, non-link events: no fallback invented.
+        assert!(run_linked_at_ms("CASE-0008", "run-31", events).is_none());
+        assert!(run_linked_at_ms("CASE-0007", "run-99", events).is_none());
+    }
+
+    /// T5: the phase bar is exactly the case's work items. All five contract
+    /// states map to distinct marks; the verification counter counts the host
+    /// stamp alone.
+    #[test]
+    fn run_steps_derive_from_the_work_item_states() {
+        use openbitfun_product_domains::the_host::{WorkCase, WorkItem};
+
+        let item = |id: &str, state| WorkItem {
+            id: id.to_string(),
+            title: format!("step {id}"),
+            state,
+            acceptance: None,
+            verified_at_ms: None,
+        };
+        let case = WorkCase {
+            id: "CASE-1".to_string(),
+            title: "t".to_string(),
+            state: WorkCaseState::Active,
+            outcome: None,
+            next_action: None,
+            work_items: vec![
+                item("a", WorkItemState::Verified),
+                item("b", WorkItemState::NeedsVerification),
+                item("c", WorkItemState::InProgress),
+                item("d", WorkItemState::Failed),
+                item("e", WorkItemState::Pending),
+            ],
+            run_ids: Vec::new(),
+            standing_order_id: None,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            revision: 0,
+        };
+
+        let steps = run_steps(&case);
+        let marks: Vec<RunStepMark> = steps.iter().map(|step| step.mark).collect();
+        assert_eq!(
+            marks,
+            [
+                RunStepMark::Done,
+                RunStepMark::Awaiting,
+                RunStepMark::Current,
+                RunStepMark::Failed,
+                RunStepMark::Pending,
+            ]
+        );
+        assert_eq!(steps[1].title, "step b");
+        assert_eq!(run_verified_count(&case), (1, 5));
+
+        // The fixture's active case: one verified, one awaiting, one pending.
+        let state = TheHostPageState::default();
+        let case = state
+            .snapshot
+            .cases
+            .iter()
+            .find(|case| case.id == "CASE-0007")
+            .unwrap();
+        let marks: Vec<RunStepMark> = run_steps(case).iter().map(|step| step.mark).collect();
+        assert_eq!(
+            marks,
+            [
+                RunStepMark::Done,
+                RunStepMark::Awaiting,
+                RunStepMark::Pending
+            ]
+        );
+        assert_eq!(run_verified_count(case), (1, 3));
     }
 }

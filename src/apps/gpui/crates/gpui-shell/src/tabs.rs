@@ -118,13 +118,21 @@ pub(crate) enum TabKind {
 pub(crate) enum ResourcePanelKind {
     Files,
     Git,
+    /// T5 (M3 运行归因): the case-context rail of the attributed session. A
+    /// pure projection of the work-case ledger, so it owns no page entity and
+    /// has no full-page form (it docks only, and only while a session tab is
+    /// active).
+    Case,
 }
 
 impl ResourcePanelKind {
-    pub(crate) fn scene(self) -> SceneId {
+    /// The main scene tab a resource pops out to. `None` for the case rail:
+    /// a session-scoped card has no full-page scene of its own.
+    pub(crate) fn scene(self) -> Option<SceneId> {
         match self {
-            ResourcePanelKind::Files => SceneId::Files,
-            ResourcePanelKind::Git => SceneId::Git,
+            ResourcePanelKind::Files => Some(SceneId::Files),
+            ResourcePanelKind::Git => Some(SceneId::Git),
+            ResourcePanelKind::Case => None,
         }
     }
 }

@@ -705,6 +705,9 @@ impl ShellWindow {
                 this.attach_image_paths(paths, cx);
             }))
             .child(self.render_chat_header(text, cx))
+            // T5: the run header sits between the (child-view) chat header and
+            // the transcript; it only mounts for an attributed session.
+            .child(self.render_run_head(session_id, text, cx))
             .when_some(self.chat_error.clone(), |this, error| {
                 this.child(
                     div()
@@ -787,6 +790,7 @@ impl ShellWindow {
         let title = match kind {
             ResourcePanelKind::Files => text.files_title.clone(),
             ResourcePanelKind::Git => text.git_title.clone(),
+            ResourcePanelKind::Case => text.the_host_run_rail_title.clone(),
         };
         // The two pages are different entity types: each arm wraps its own
         // mount into the same panel-body shape.
@@ -809,6 +813,18 @@ impl ShellWindow {
                     .child(panel)
                     .into_any_element()
             }),
+            // T5: the case rail is a pure projection (no page entity): it
+            // re-derives from the active session + ledger snapshot on render.
+            ResourcePanelKind::Case => Some(
+                div()
+                    .id("the-host-run-rail-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .child(div().p_3().child(self.render_case_rail_body(text, cx)))
+                    .into_any_element(),
+            ),
         };
         let maximize_label = if self.resource_panel_maximized {
             text.panel_restore.clone()
@@ -856,16 +872,19 @@ impl ShellWindow {
                                 this.swap_resource_panel_side(cx);
                             })),
                     )
-                    .child(
-                        Button::new("resource-panel-pop-out")
-                            .icon(IconName::ExternalLink)
-                            .small()
-                            .with_variant(ButtonVariant::Ghost)
-                            .tooltip(text.panel_pop_out.clone())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pop_out_resource_panel(cx);
-                            })),
-                    )
+                    // The case rail has no full-page form: no pop-out button.
+                    .when(kind.scene().is_some(), |actions| {
+                        actions.child(
+                            Button::new("resource-panel-pop-out")
+                                .icon(IconName::ExternalLink)
+                                .small()
+                                .with_variant(ButtonVariant::Ghost)
+                                .tooltip(text.panel_pop_out.clone())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pop_out_resource_panel(cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("resource-panel-close")
                             .icon(IconName::X)
@@ -1051,6 +1070,521 @@ impl ShellWindow {
             }
             None => div(),
         }
+    }
+
+    /// T5 (M3 运行归因): the attributed session's run header — the case title
+    /// with its seven-state badge, the attribution chips (case / trigger /
+    /// window / the R1 identity placeholder), and the phase bar derived from
+    /// the case's work items. Mounted only when the ledger linked this session
+    /// (= run) to a case; an unattributed session keeps the plain chat face.
+    ///
+    /// Everything here is a ledger or session-clock fact: the trigger comes
+    /// from the run's own first turn id (a cron turn maps to its standing
+    /// order), the window from the session's turn clocks (falling back to the
+    /// ledger's run-link time), and the steps from the work-item states. The
+    /// subject/focus identity stays a dashed R1 placeholder.
+    pub(super) fn render_run_head(
+        &self,
+        session_id: &str,
+        text: &ShellText,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let Some(chat) = self.chat_for(session_id) else {
+            return div().into_any_element();
+        };
+        // Hidden child sessions (subagent / /btw) never carry run attribution.
+        if chat.child_context.is_some() {
+            return div().into_any_element();
+        }
+        let Some(case) = crate::the_host::case_for_run(&self.the_host.snapshot.cases, session_id)
+        else {
+            return div().into_any_element();
+        };
+
+        // The run's own trigger: the first user prompt's turn id. A cron turn
+        // carries `cronjob_{job}_{ms}` and resolves through the managed
+        // standing-order registry; everything else is a manual session.
+        let first_turn_id = chat.entries.iter().find_map(|entry| match entry {
+            ChatEntry::User { turn_id, .. } => turn_id.clone(),
+            _ => None,
+        });
+        let trigger =
+            crate::the_host::run_trigger(first_turn_id.as_deref(), &self.the_host.standing_orders);
+        let trigger_text = match &trigger {
+            crate::the_host::RunTrigger::StandingOrder(order) => {
+                format!("{} · {}", order.id, order.schedule_ref)
+            }
+            crate::the_host::RunTrigger::CronJob(job_id) => format!("cron · {job_id}"),
+            crate::the_host::RunTrigger::Manual => text.the_host_run_manual_trigger.clone(),
+        };
+
+        // Window = earliest turn start through latest turn end; a live turn
+        // keeps it open. A turn whose only persisted message carries one
+        // timestamp is a point, not a span, so it renders the start alone.
+        // Without a transcript clock the ledger's run-link time is the
+        // fallback start and the end stays explicitly unrecorded.
+        let window = crate::the_host::run_window(&chat.turn_times);
+        let window_text = match window.start_ms {
+            Some(start) => {
+                let start_text = crate::runtime::format_month_day_clock(start);
+                if window.is_open() {
+                    format!("{start_text} – {}", text.the_host_run_window_running)
+                } else {
+                    match window.end_ms {
+                        Some(end) if end > start => format!(
+                            "{start_text} – {}",
+                            crate::runtime::format_window_end(start, end)
+                        ),
+                        _ => start_text,
+                    }
+                }
+            }
+            None => match crate::the_host::run_linked_at_ms(
+                &case.id,
+                session_id,
+                &self.the_host.snapshot.recent_events,
+            ) {
+                Some(linked) => format!(
+                    "{} – {}",
+                    crate::runtime::format_month_day_clock(linked.max(0) as u64),
+                    text.the_host_run_window_unknown
+                ),
+                None => text.the_host_run_window_unknown.clone(),
+            },
+        };
+
+        let state_tone = crate::the_host::case_state_tone(case.state).color(cx);
+        let state_badge = div()
+            .debug_selector(|| "the-host-run-state".to_string())
+            .child(crate::the_host::badge(
+                crate::the_host::case_state_label(case.state, text).to_string(),
+                state_tone,
+                cx,
+            ));
+
+        let mut title_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .debug_selector(|| "the-host-run-title".to_string())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().foreground)
+                    .child(case.title.clone()),
+            )
+            .child(state_badge);
+
+        let open_case_id = case.id.clone();
+        title_row = title_row.child(
+            Button::new("the-host-run-open-case")
+                .debug_selector(|| "the-host-run-open-case".to_string())
+                .label(text.the_host_run_open_case.clone())
+                .small()
+                .with_variant(ButtonVariant::Ghost)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.the_host.section = crate::the_host::TheHostSection::Workbench;
+                    this.the_host.selected_case = Some(open_case_id.clone());
+                    this.tabs.open(TabKind::Scene(SceneId::TheHost));
+                    cx.notify();
+                })),
+        );
+
+        // The case rail toggle docks the case context card into the session's
+        // right resource panel (the shell's established right rail).
+        let rail_open = self.resource_panel == Some(ResourcePanelKind::Case);
+        title_row = title_row.child(
+            Button::new("the-host-run-rail-toggle")
+                .debug_selector(|| "the-host-run-rail-toggle".to_string())
+                .icon(if rail_open {
+                    IconName::PanelRightClose
+                } else {
+                    IconName::PanelRightOpen
+                })
+                .small()
+                .with_variant(if rail_open {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .tooltip(text.the_host_run_rail_title.clone())
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_case_rail(cx))),
+        );
+
+        let chip = |selector: &'static str, label: String, value: String| {
+            div()
+                .debug_selector(move || selector.to_string())
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().muted)
+                .text_xs()
+                .child(div().text_color(cx.theme().muted_foreground).child(label))
+                .child(div().text_color(cx.theme().foreground).child(value))
+        };
+        let chips = div()
+            .debug_selector(|| "the-host-run-chips".to_string())
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(chip(
+                "the-host-run-chip-case",
+                text.the_host_run_case_label.clone(),
+                case.id.clone(),
+            ))
+            .child(chip(
+                "the-host-run-chip-trigger",
+                text.the_host_run_trigger_label.clone(),
+                trigger_text,
+            ))
+            .child(chip(
+                "the-host-run-chip-window",
+                text.the_host_run_window_label.clone(),
+                window_text,
+            ))
+            // R1 identity placeholder: dashed, muted, and explicitly out of
+            // scope — the contract has no subject version / focus hash yet.
+            .child(
+                div()
+                    .debug_selector(|| "the-host-run-chip-identity".to_string())
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(cx.theme().radius)
+                    .border_1()
+                    .border_dashed()
+                    .border_color(cx.theme().border)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text.the_host_run_identity_placeholder.clone()),
+            );
+
+        // Phase bar: one step per work item, in ledger order. The marks keep
+        // the verification boundary (only the host's stamp is success).
+        let steps = crate::the_host::run_steps(case);
+        let (verified_count, total_count) = crate::the_host::run_verified_count(case);
+        let mut stepper = div()
+            .debug_selector(|| "the-host-run-stepper".to_string())
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .min_w_0();
+        if steps.is_empty() {
+            stepper = stepper.child(
+                div()
+                    .debug_selector(|| "the-host-run-steps-empty".to_string())
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text.the_host_run_steps_empty.clone()),
+            );
+        }
+        for (index, step) in steps.iter().enumerate() {
+            let (dot_tone, label_tone, suffix) = match step.mark {
+                crate::the_host::RunStepMark::Done => {
+                    (cx.theme().success, cx.theme().muted_foreground, None)
+                }
+                crate::the_host::RunStepMark::Awaiting => (
+                    cx.theme().warning,
+                    cx.theme().foreground,
+                    Some(text.the_host_verify_needs.clone()),
+                ),
+                crate::the_host::RunStepMark::Current => (
+                    cx.theme().info,
+                    cx.theme().foreground,
+                    Some(text.the_host_item_in_progress.clone()),
+                ),
+                crate::the_host::RunStepMark::Failed => (
+                    cx.theme().danger,
+                    cx.theme().danger,
+                    Some(text.the_host_item_failed.clone()),
+                ),
+                crate::the_host::RunStepMark::Pending => (
+                    cx.theme().muted_foreground,
+                    cx.theme().muted_foreground,
+                    None,
+                ),
+            };
+            let mut item = div()
+                .debug_selector(move || format!("the-host-run-step-{index}"))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_tone))
+                .child(div().text_color(label_tone).child(step.title.to_string()));
+            if let Some(suffix) = suffix {
+                item = item.child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("· {suffix}")),
+                );
+            }
+            stepper = stepper.child(item);
+        }
+        if total_count > 0 {
+            let verify_tone = if verified_count == total_count {
+                cx.theme().success
+            } else if verified_count > 0 {
+                cx.theme().warning
+            } else {
+                cx.theme().muted_foreground
+            };
+            stepper = stepper.child(div().flex_1()).child(
+                div()
+                    .debug_selector(|| "the-host-run-verify".to_string())
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(verify_tone)
+                    .child(gpui_foundation::i18n::the_host_run_verify_summary(
+                        verified_count,
+                        total_count,
+                        cx,
+                    )),
+            );
+        }
+
+        div()
+            .debug_selector(|| "the-host-run-head".to_string())
+            .w_full()
+            .flex_none()
+            .px_4()
+            .py_2()
+            .v_flex()
+            .gap_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(title_row)
+            .child(chips)
+            .child(stepper)
+            .into_any_element()
+    }
+
+    /// T5: the case-context card of the session's right resource panel. A
+    /// pure ledger projection: state / next action / verification / PR / runs
+    /// / trigger. A session the ledger never linked says so instead of
+    /// rendering a half-empty case card.
+    pub(super) fn render_case_rail_body(&self, text: &ShellText, cx: &App) -> gpui_kit::AnyElement {
+        let session_id = self.tabs.active_session_id().map(str::to_string);
+        let case = session_id
+            .as_deref()
+            .and_then(|id| crate::the_host::case_for_run(&self.the_host.snapshot.cases, id));
+        let Some(case) = case else {
+            return div()
+                .debug_selector(|| "the-host-run-rail-empty".to_string())
+                .p_4()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(text.the_host_run_rail_empty.clone())
+                .into_any_element();
+        };
+
+        let trigger = session_id
+            .as_deref()
+            .and_then(|id| self.chat_for(id))
+            .and_then(|chat| {
+                chat.entries.iter().find_map(|entry| match entry {
+                    ChatEntry::User { turn_id, .. } => turn_id.clone(),
+                    _ => None,
+                })
+            });
+        let trigger =
+            crate::the_host::run_trigger(trigger.as_deref(), &self.the_host.standing_orders);
+        let trigger_text = match &trigger {
+            crate::the_host::RunTrigger::StandingOrder(order) => {
+                format!("{} · {}", order.id, order.schedule_ref)
+            }
+            crate::the_host::RunTrigger::CronJob(job_id) => format!("cron · {job_id}"),
+            crate::the_host::RunTrigger::Manual => text.the_host_run_manual_trigger.clone(),
+        };
+
+        let (next_label, next_text) = if case.state.is_terminal() {
+            (
+                text.the_host_case_outcome.clone(),
+                case.outcome
+                    .clone()
+                    .unwrap_or_else(|| text.the_host_case_outcome_none.clone()),
+            )
+        } else {
+            (
+                text.the_host_case_next.clone(),
+                case.next_action
+                    .clone()
+                    .unwrap_or_else(|| text.the_host_case_awaiting_owner.clone()),
+            )
+        };
+        let (verify_label, verify_tone) = crate::the_host::case_verification(case, text);
+        let (verified, total) = crate::the_host::run_verified_count(case);
+        let verify_tone = verify_tone.color(cx);
+        let runs_text = if case.run_ids.is_empty() {
+            text.the_host_case_runs_none.clone()
+        } else {
+            case.run_ids.join(" · ")
+        };
+        let pr =
+            crate::the_host::case_pull_request_url(&case.id, &self.the_host.snapshot.recent_events);
+
+        let row = |selector: &'static str, label: String, value: gpui_kit::AnyElement| {
+            div()
+                .debug_selector(move || selector.to_string())
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_3()
+                .min_w_0()
+                .child(
+                    div()
+                        .w(px(56.))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().text_sm().child(value))
+        };
+
+        let pr_value = match pr {
+            Some(url) => {
+                let open = url.to_string();
+                let label = url.to_string();
+                div()
+                    .id("the-host-run-rail-pr-link")
+                    .min_w_0()
+                    .cursor_pointer()
+                    .text_color(cx.theme().info)
+                    .truncate()
+                    .hover(|style| style.underline())
+                    .on_click(move |_, _, cx| {
+                        crate::markdown::open_external(&open);
+                        cx.stop_propagation();
+                    })
+                    .child(label)
+                    .into_any_element()
+            }
+            None => div()
+                .text_color(cx.theme().muted_foreground)
+                .child(text.the_host_case_pr_none.clone())
+                .into_any_element(),
+        };
+
+        let head = div()
+            .debug_selector(|| "the-host-run-rail-case".to_string())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(case.id.clone()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().foreground)
+                    .child(case.title.clone()),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .debug_selector(|| "the-host-run-rail-state".to_string())
+                    .child(crate::the_host::badge(
+                        crate::the_host::case_state_label(case.state, text).to_string(),
+                        crate::the_host::case_state_tone(case.state).color(cx),
+                        cx,
+                    )),
+            );
+
+        scene_card("the-host-run-rail", cx)
+            .child(div().px_4().pt_4().pb_2().child(head))
+            .child(
+                scene_card_row(false, cx)
+                    .child(row(
+                        "the-host-run-rail-next",
+                        next_label,
+                        div()
+                            .text_color(cx.theme().foreground)
+                            .child(next_text)
+                            .into_any_element(),
+                    ))
+                    .child(
+                        div().mt_2().child(row(
+                            "the-host-run-rail-verify",
+                            text.the_host_case_verify.clone(),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(crate::the_host::badge(verify_label, verify_tone, cx))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(gpui_foundation::i18n::the_host_run_verify_summary(
+                                            verified, total, cx,
+                                        )),
+                                )
+                                .into_any_element(),
+                        )),
+                    )
+                    .child(div().mt_2().child(row(
+                        "the-host-run-rail-pr",
+                        text.the_host_case_pr.clone(),
+                        pr_value,
+                    )))
+                    .child(
+                        div().mt_2().child(row(
+                            "the-host-run-rail-runs",
+                            text.the_host_case_runs.clone(),
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(if case.run_ids.is_empty() {
+                                    cx.theme().muted_foreground
+                                } else {
+                                    cx.theme().foreground
+                                })
+                                .truncate()
+                                .child(runs_text)
+                                .into_any_element(),
+                        )),
+                    )
+                    .child(
+                        div().mt_2().child(row(
+                            "the-host-run-rail-trigger",
+                            text.the_host_run_trigger_label.clone(),
+                            div()
+                                .text_color(cx.theme().foreground)
+                                .child(trigger_text)
+                                .into_any_element(),
+                        )),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// Header quick-actions menu (T2-10, the web SessionFilesBadge actions

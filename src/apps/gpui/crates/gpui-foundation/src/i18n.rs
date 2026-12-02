@@ -1452,6 +1452,19 @@ pub struct ShellText {
     pub the_host_rhythm_title: String,
     pub the_host_rhythm_desc: String,
     pub the_host_rhythm_empty: String,
+    // T5 run attribution (会话场景归因头 + 右栏案子上下文卡): the chips, the
+    // step strip's counter, and the rail's own copy.
+    pub the_host_run_case_label: String,
+    pub the_host_run_trigger_label: String,
+    pub the_host_run_window_label: String,
+    pub the_host_run_manual_trigger: String,
+    pub the_host_run_window_running: String,
+    pub the_host_run_window_unknown: String,
+    pub the_host_run_identity_placeholder: String,
+    pub the_host_run_steps_empty: String,
+    pub the_host_run_open_case: String,
+    pub the_host_run_rail_title: String,
+    pub the_host_run_rail_empty: String,
 }
 
 impl Global for ShellText {}
@@ -1585,6 +1598,18 @@ pub fn insights_sessions_ratio(analyzed: usize, total: usize, cx: &App) -> Strin
         "gpui-shell-insights-sessions-ratio",
         TranslationArgs::new()
             .with_number("analyzed", analyzed as f64)
+            .with_number("total", total as f64),
+        cx,
+    )
+}
+
+/// T5: the run header's host-verification counter (`宿主校验 3/3`). Only the
+/// host verifier's stamp counts, so the ratio never inflates itself.
+pub fn the_host_run_verify_summary(verified: usize, total: usize, cx: &App) -> String {
+    resolve_with(
+        "gpui-shell-the-host-run-verify-summary",
+        TranslationArgs::new()
+            .with_number("verified", verified as f64)
             .with_number("total", total as f64),
         cx,
     )
@@ -4142,6 +4167,17 @@ pub fn fallback_text(locale: LocaleId) -> ShellText {
         the_host_rhythm_desc:
             "Standing orders = managed cron jobs · enablement follows the cron job".to_string(),
         the_host_rhythm_empty: "No standing orders registered.".to_string(),
+        the_host_run_case_label: "Case".to_string(),
+        the_host_run_trigger_label: "Trigger".to_string(),
+        the_host_run_window_label: "Window".to_string(),
+        the_host_run_manual_trigger: "Manual session".to_string(),
+        the_host_run_window_running: "In progress".to_string(),
+        the_host_run_window_unknown: "Not recorded".to_string(),
+        the_host_run_identity_placeholder: "subject v— · focus — (R1)".to_string(),
+        the_host_run_steps_empty: "This case has no work items yet.".to_string(),
+        the_host_run_open_case: "Open case".to_string(),
+        the_host_run_rail_title: "Case context".to_string(),
+        the_host_run_rail_empty: "This session is not attributed to a case.".to_string(),
     }
 }
 
@@ -5601,6 +5637,17 @@ fn fetch_text(cx: &App, locale: LocaleId) -> ShellText {
         the_host_rhythm_title: t("gpui-shell-the-host-rhythm-title"),
         the_host_rhythm_desc: t("gpui-shell-the-host-rhythm-desc"),
         the_host_rhythm_empty: t("gpui-shell-the-host-rhythm-empty"),
+        the_host_run_case_label: t("gpui-shell-the-host-run-case-label"),
+        the_host_run_trigger_label: t("gpui-shell-the-host-run-trigger-label"),
+        the_host_run_window_label: t("gpui-shell-the-host-run-window-label"),
+        the_host_run_manual_trigger: t("gpui-shell-the-host-run-manual-trigger"),
+        the_host_run_window_running: t("gpui-shell-the-host-run-window-running"),
+        the_host_run_window_unknown: t("gpui-shell-the-host-run-window-unknown"),
+        the_host_run_identity_placeholder: t("gpui-shell-the-host-run-identity-placeholder"),
+        the_host_run_steps_empty: t("gpui-shell-the-host-run-steps-empty"),
+        the_host_run_open_case: t("gpui-shell-the-host-run-open-case"),
+        the_host_run_rail_title: t("gpui-shell-the-host-run-rail-title"),
+        the_host_run_rail_empty: t("gpui-shell-the-host-run-rail-empty"),
     }
 }
 

@@ -6099,6 +6099,35 @@ pub(crate) fn format_clock_time(at_ms: u64) -> String {
         .unwrap_or_default()
 }
 
+/// T5: the run header's window stamp, local `MM-DD HH:MM` (v2 run head:
+/// `12-02 14:02 – 14:33`).
+pub(crate) fn format_month_day_clock(at_ms: u64) -> String {
+    chrono::DateTime::from_timestamp_millis(at_ms as i64)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// T5: the run window's end stamp. A same-local-day end renders the time only
+/// (`14:33`), matching the v2 run head; a cross-day end keeps its date
+/// (`12-03 09:10`).
+pub(crate) fn format_window_end(start_ms: u64, end_ms: u64) -> String {
+    let to_local = |ms: u64| {
+        chrono::DateTime::from_timestamp_millis(ms as i64)
+            .map(|time| time.with_timezone(&chrono::Local))
+    };
+    match (to_local(start_ms), to_local(end_ms)) {
+        (Some(start), Some(end)) if start.date_naive() == end.date_naive() => {
+            end.format("%H:%M").to_string()
+        }
+        (_, Some(end)) => end.format("%m-%d %H:%M").to_string(),
+        _ => String::new(),
+    }
+}
+
 /// G-S1: the turn footer's duration, shaped like the web's
 /// `formatElapsedDuration` (`820ms`, `12.3s`, `5m30s`, `2h5m`).
 pub(crate) fn format_elapsed_duration(duration_ms: u64) -> String {
@@ -6301,6 +6330,25 @@ mod tests {
         assert_eq!(format_last_active(0).len(), 16);
         assert!(format_last_active(0).contains(':'));
         assert_eq!(format_last_active(i64::MAX as u64), "");
+    }
+
+    #[test]
+    fn window_end_drops_the_date_only_on_the_starts_day() {
+        use chrono::TimeZone as _;
+        // Local-time construction keeps the comparison meaningful in any
+        // timezone (the formatter renders both stamps in local time).
+        let at = |day: u32, hour: u32, minute: u32| {
+            chrono::Local
+                .with_ymd_and_hms(2026, 12, day, hour, minute, 0)
+                .single()
+                .expect("unambiguous local time")
+                .timestamp_millis() as u64
+        };
+        let start = at(2, 14, 2);
+        assert_eq!(format_window_end(start, at(2, 14, 33)), "14:33");
+        assert_eq!(format_window_end(start, at(3, 9, 10)), "12-03 09:10");
+        // Unrenderable timestamps stay empty instead of inventing a stamp.
+        assert_eq!(format_window_end(i64::MAX as u64, i64::MAX as u64), "");
     }
 
     #[test]

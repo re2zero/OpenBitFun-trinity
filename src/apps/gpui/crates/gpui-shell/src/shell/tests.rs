@@ -2664,6 +2664,197 @@ fn the_host_overview_renders_status_strip_and_attention_queue(cx: &mut gpui_kit:
     );
 }
 
+/// T5 (M3 运行归因): an attributed session mounts the run header — the case
+/// chip, the trigger resolved from the run's own cron turn, the window from
+/// the turn clock, the dashed R1 identity placeholder, and the phase bar
+/// derived from the case's work items. A session the ledger never linked keeps
+/// the plain chat face (no header, no guessed attribution).
+#[gpui_kit::test]
+fn session_run_header_renders_attribution_and_work_item_steps(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    install_shell_globals(cx);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (shell, window) = cx.add_window_view(|window, cx| ShellWindow::new(tx, rx, window, cx));
+
+    let open = |session_id: &str, name: &str, first_turn: &str, started: u64, ended: u64| {
+        RuntimeEvent::SessionOpened(crate::runtime::OpenedSession {
+            reload: false,
+            session_id: session_id.into(),
+            name: name.into(),
+            agent_type: "Standard".into(),
+            model_id: None,
+            entries: vec![ChatEntry::User {
+                text: "main 出现红色 CI".into(),
+                turn_id: Some(first_turn.into()),
+            }],
+            busy: false,
+            turn_times: HashMap::from([(
+                first_turn.to_string(),
+                crate::runtime::TurnTimes {
+                    started_at_ms: Some(started),
+                    ended_at_ms: Some(ended),
+                    duration_ms: None,
+                    cancelled: false,
+                },
+            )]),
+        })
+    };
+
+    // run-31 is CASE-0007's attributed run; its first turn is the managed
+    // so-main-red cron turn.
+    window.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.apply_runtime_event(
+                open(
+                    "run-31",
+                    "修复 main 变红",
+                    "cronjob_job-main-red_1764410000000",
+                    1_764_411_000_000,
+                    1_764_412_800_000,
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    window.simulate_resize(size(px(1200.), px(1600.)));
+    window.update(|window, cx| window.render_frame(cx));
+
+    for selector in [
+        "the-host-run-head",
+        "the-host-run-title",
+        "the-host-run-state",
+        "the-host-run-open-case",
+        "the-host-run-rail-toggle",
+        "the-host-run-chips",
+        "the-host-run-chip-case",
+        "the-host-run-chip-trigger",
+        "the-host-run-chip-window",
+        "the-host-run-chip-identity",
+        "the-host-run-stepper",
+        "the-host-run-step-0",
+        "the-host-run-step-1",
+        "the-host-run-step-2",
+        "the-host-run-verify",
+    ] {
+        let bounds = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders on an attributed session"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+    // The phase bar is exactly CASE-0007's three work items (one verified, one
+    // awaiting, one pending) and never invents a fourth.
+    assert!(
+        window.debug_bounds("the-host-run-step-3").is_none(),
+        "the step strip derives from the work items alone"
+    );
+
+    // An unlinked session keeps the plain chat face: no run header at all.
+    window.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.apply_runtime_event(
+                open(
+                    "plain-session",
+                    "手动会话",
+                    "turn-1",
+                    1_764_411_000_000,
+                    1_764_411_500_000,
+                ),
+                window,
+                cx,
+            );
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+    assert!(
+        window.debug_bounds("the-host-run-head").is_none(),
+        "an unattributed session renders no run header"
+    );
+}
+
+/// T5 (M3 运行归因): the case-context rail docks into the session's right
+/// resource panel over the same ledger facts (state / next action /
+/// verification / PR / runs / trigger), and a non-attributed session shows the
+/// explicit empty state instead of a half-empty case card.
+#[gpui_kit::test]
+fn session_case_rail_projects_the_case_context_and_the_empty_state(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+    install_shell_globals(cx);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (shell, window) = cx.add_window_view(|window, cx| ShellWindow::new(tx, rx, window, cx));
+
+    let open = |session_id: &str, first_turn: &str| {
+        RuntimeEvent::SessionOpened(crate::runtime::OpenedSession {
+            reload: false,
+            session_id: session_id.into(),
+            name: session_id.into(),
+            agent_type: "Standard".into(),
+            model_id: None,
+            entries: vec![ChatEntry::User {
+                text: "prompt".into(),
+                turn_id: Some(first_turn.into()),
+            }],
+            busy: false,
+            turn_times: HashMap::new(),
+        })
+    };
+
+    window.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.apply_runtime_event(open("run-32", "cronjob_job-main-red_42"), window, cx);
+            shell.toggle_case_rail(cx);
+        });
+    });
+    window.simulate_resize(size(px(1400.), px(1200.)));
+    window.update(|window, cx| window.render_frame(cx));
+
+    // run-32 is CASE-0008 (review, PR linked, two verified items).
+    for selector in [
+        "resource-panel",
+        "scene-card-the-host-run-rail",
+        "the-host-run-rail-case",
+        "the-host-run-rail-state",
+        "the-host-run-rail-next",
+        "the-host-run-rail-verify",
+        "the-host-run-rail-pr",
+        "the-host-run-rail-runs",
+        "the-host-run-rail-trigger",
+    ] {
+        let bounds = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders in the case rail"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+    assert!(
+        window.debug_bounds("the-host-run-rail-empty").is_none(),
+        "an attributed session never shows the rail empty state"
+    );
+
+    // Switching to an unlinked session keeps the docked rail honest: it says
+    // the session is unattributed instead of showing the previous case.
+    window.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.apply_runtime_event(open("plain-session", "turn-1"), window, cx);
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+    window
+        .debug_bounds("the-host-run-rail-empty")
+        .expect("an unattributed session shows the rail empty state");
+    assert!(
+        window.debug_bounds("the-host-run-rail-case").is_none(),
+        "no case card renders for an unattributed session"
+    );
+}
+
 /// T3 (M1 案子详情): clicking a board case row opens the case detail in the
 /// same workbench scene — lifecycle strip over the seven contract states,
 /// closure conditions and work items, the event timeline with one badge per

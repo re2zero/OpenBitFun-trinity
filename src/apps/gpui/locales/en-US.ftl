@@ -1563,3 +1563,15 @@ gpui-shell-the-host-mandate-chip = R1
 gpui-shell-the-host-rhythm-title = Rhythm
 gpui-shell-the-host-rhythm-desc = Standing orders = managed cron jobs · enablement follows the cron job
 gpui-shell-the-host-rhythm-empty = No standing orders registered.
+gpui-shell-the-host-run-case-label = Case
+gpui-shell-the-host-run-trigger-label = Trigger
+gpui-shell-the-host-run-window-label = Window
+gpui-shell-the-host-run-manual-trigger = Manual session
+gpui-shell-the-host-run-window-running = In progress
+gpui-shell-the-host-run-window-unknown = Not recorded
+gpui-shell-the-host-run-identity-placeholder = subject v— · focus — (R1)
+gpui-shell-the-host-run-verify-summary = Host verified { $verified }/{ $total }
+gpui-shell-the-host-run-steps-empty = This case has no work items yet.
+gpui-shell-the-host-run-open-case = Open case
+gpui-shell-the-host-run-rail-title = Case context
+gpui-shell-the-host-run-rail-empty = This session is not attributed to a case.
