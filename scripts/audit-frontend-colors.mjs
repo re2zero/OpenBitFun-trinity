@@ -111,7 +111,7 @@ function pathIsWithinRoot(repositoryRoot, candidate) {
   return relative !== '' && !relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative);
 }
 
-function resolveRegistryPath(repositoryRoot, relativePath, label, failures, { allowFile = true, allowDirectory = true } = {}) {
+function resolveRegistryPath(repositoryRoot, relativePath, label, failures, { allowFile = true, allowDirectory = true, allowMissing = false } = {}) {
   if (typeof relativePath !== 'string' || relativePath.trim() === '' || path.isAbsolute(relativePath)) {
     failures.push(`${label} must be a non-empty repository-relative path.`);
     return null;
@@ -122,7 +122,7 @@ function resolveRegistryPath(repositoryRoot, relativePath, label, failures, { al
     return null;
   }
   if (!fs.existsSync(resolved)) {
-    failures.push(`${label} does not exist: ${relativePath}`);
+    if (!allowMissing) failures.push(`${label} does not exist: ${relativePath}`);
     return null;
   }
   const stat = fs.statSync(resolved);
@@ -291,7 +291,13 @@ export function validateRegistry(registry, { repositoryRoot = REPOSITORY_ROOT } 
     if (!/^[a-z0-9-]+$/.test(exclusion?.id ?? '')) failures.push(`${label}.id must be kebab-case.`);
     if (exclusionIds.has(exclusion?.id)) failures.push(`${label}.id duplicates ${exclusion.id}.`);
     exclusionIds.add(exclusion?.id);
-    resolveRegistryPath(repositoryRoot, exclusion?.path, `${label}.path`, failures);
+    // Vendored third-party output (the Monaco copy step) is generated from
+    // node_modules and is legitimately absent in a tree where that step has
+    // not run; the exclusion still applies whenever the path exists. Tracked
+    // generated-output dirs keep the rot check.
+    resolveRegistryPath(repositoryRoot, exclusion?.path, `${label}.path`, failures, {
+      allowMissing: exclusion?.kind === 'generated-third-party',
+    });
     if (typeof exclusion?.kind !== 'string' || exclusion.kind.trim() === '') failures.push(`${label}.kind is required.`);
     if (typeof exclusion?.owner !== 'string' || exclusion.owner.trim() === '') failures.push(`${label}.owner is required.`);
     if (typeof exclusion?.reason !== 'string' || exclusion.reason.trim().length < 24) failures.push(`${label}.reason must explain the boundary.`);

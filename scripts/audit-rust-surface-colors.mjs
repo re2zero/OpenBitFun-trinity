@@ -238,6 +238,29 @@ function walkRustFiles(root) {
 }
 
 /**
+ * Rust sources of an app surface: the classic `src/` tree plus every member
+ * crate's `src` directory under `crates`. The shell moved its code into
+ * workspace crates while keeping the thin app entry in `src/`; governance
+ * follows the code.
+ */
+function surfaceRustRoots(surfaceRoot) {
+  const roots = [path.join(surfaceRoot, 'src')];
+  const cratesDir = path.join(surfaceRoot, 'crates');
+  if (fs.existsSync(cratesDir)) {
+    const members = fs
+      .readdirSync(cratesDir, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => entry.name)
+      .sort((left, right) => left.localeCompare(right));
+    for (const member of members) {
+      const crateSrc = path.join(cratesDir, member, 'src');
+      if (fs.existsSync(crateSrc)) roots.push(crateSrc);
+    }
+  }
+  return roots;
+}
+
+/**
  * Verifies the surface embeds its declared color sources with `include_str!`.
  * A design surface that stops reading the canonical authoring tokens has left
  * governance even when no literal was added, so this is a failure, not a note.
@@ -245,10 +268,13 @@ function walkRustFiles(root) {
 export function checkIncludeContracts(surface, repositoryRoot) {
   const contracts = (surface.audit.includeContracts ?? []).map(normalizeRelativePath);
   const includedPaths = new Set();
-  for (const file of walkRustFiles(path.join(repositoryRoot, surface.root, 'src'))) {
-    const content = fs.readFileSync(file, 'utf8');
-    for (const match of content.matchAll(INCLUDE_STR_PATTERN)) {
-      includedPaths.add(normalizePath(path.relative(repositoryRoot, path.resolve(path.dirname(file), match[1]))));
+  const surfaceRoot = path.join(repositoryRoot, surface.root);
+  for (const dir of surfaceRustRoots(surfaceRoot)) {
+    for (const file of walkRustFiles(dir)) {
+      const content = fs.readFileSync(file, 'utf8');
+      for (const match of content.matchAll(INCLUDE_STR_PATTERN)) {
+        includedPaths.add(normalizePath(path.relative(repositoryRoot, path.resolve(path.dirname(file), match[1]))));
+      }
     }
   }
   return {
@@ -260,7 +286,7 @@ export function checkIncludeContracts(surface, repositoryRoot) {
 
 export function createRustSurfaceColorReport(surface, { repositoryRoot = process.cwd() } = {}) {
   const root = path.join(repositoryRoot, surface.root);
-  const files = walkRustFiles(path.join(root, 'src'));
+  const files = surfaceRustRoots(root).flatMap(dir => walkRustFiles(dir));
   const owners = surface.audit.rawColorOwners ?? [];
   const failures = [];
   const ownerMatches = owners.map(owner => ({ kind: owner.kind, occurrences: 0 }));

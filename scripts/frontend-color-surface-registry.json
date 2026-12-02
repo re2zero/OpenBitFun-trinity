@@ -232,63 +232,18 @@
         "rawColorOwners": [
           {
             "kind": "protocol-palette",
-            "file": "src/terminal/colors.rs",
+            "file": "crates/gpui-terminal/src/terminal/colors.rs",
             "startMarker": "pub const XTERM_BASE16: [u32; 16] = [",
             "endMarker": "];",
             "reason": "The xterm-256color base-16 palette is a terminal protocol constant, not shell chrome; every app renders against these bytes."
           },
           {
             "kind": "contrast-fallback",
-            "file": "src/theme.rs",
+            "file": "crates/gpui-foundation/src/theme.rs",
             "linePattern": "^\\s*\"#(?:000000|ffffff)\"\\.into\\(\\)$",
             "reason": "WCAG relative-luminance fallback fore/background for presets whose own color is unreadable; the same two values any contrast solver converges to."
           }
         ]
-      }
-    },
-    {
-      "id": "native-android",
-      "label": "Native Android",
-      "kind": "native-mobile",
-      "owner": "src/apps/mobile/design-system/tokens/mobile-tokens.json",
-      "root": "src/apps/mobile/android/app/src/main/kotlin",
-      "audit": {
-        "engine": "native",
-        "platform": "android",
-        "extensions": [".kt"],
-        "excludePaths": [
-          "com/openbitfun/mobile/app/ui/theme/generated",
-          "com/openbitfun/mobile/app/ui/preview/generated"
-        ]
-      }
-    },
-    {
-      "id": "native-ios",
-      "label": "Native iOS",
-      "kind": "native-mobile",
-      "owner": "src/apps/mobile/design-system/tokens/mobile-tokens.json",
-      "root": "src/apps/mobile/ios/OpenBitFun",
-      "audit": {
-        "engine": "native",
-        "platform": "ios",
-        "extensions": [".swift"],
-        "excludeFiles": [
-          "Features/DesignSystem/GeneratedMobileDesignTokens.swift",
-          "Features/DesignSystem/GeneratedMobilePreviewScenarios.swift"
-        ]
-      }
-    },
-    {
-      "id": "native-harmonyos",
-      "label": "Native HarmonyOS",
-      "kind": "native-mobile",
-      "owner": "src/apps/mobile/design-system/tokens/mobile-tokens.json",
-      "root": "src/apps/mobile/harmonyos/entry/src/main/ets",
-      "audit": {
-        "engine": "native",
-        "platform": "harmonyos",
-        "extensions": [".ets"],
-        "excludePaths": ["generated"]
       }
     },
     {
