@@ -1292,6 +1292,15 @@ pub fn repair_head_branch(case_id: &str) -> String {
     format!("{REPAIR_HEAD_BRANCH_PREFIX}{case_id}")
 }
 
+/// Horizon of the fallback schedule of a freshly created managed repair job.
+///
+/// Repair attempts are triggered explicitly by the loop through
+/// [`StandingOrderScheduler::run_managed_job_now`]; the fallback schedule only
+/// exists because a cron job needs one. It must never be due on creation: an
+/// `At { now }` fallback fires on the first cron tick alongside the explicit
+/// trigger and produces a second turn for the same attempt (T14 finding 1).
+const REPAIR_FALLBACK_SCHEDULE_HORIZON_DAYS: i64 = 365;
+
 /// Production [`RepairRunStarter`]: one managed standing order per case whose
 /// cron job is triggered immediately for every repair attempt.
 ///
@@ -1332,8 +1341,9 @@ impl StandingOrderRepairStarter {
     }
 
     fn schedule_for_creation(&self) -> CronSchedule {
-        self.schedule.clone().unwrap_or(CronSchedule::At {
-            at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        self.schedule.clone().unwrap_or_else(|| CronSchedule::At {
+            at: (Utc::now() + chrono::Duration::days(REPAIR_FALLBACK_SCHEDULE_HORIZON_DAYS))
+                .to_rfc3339_opts(SecondsFormat::Millis, true),
         })
     }
 }
@@ -2164,6 +2174,22 @@ mod tests {
             .await
             .expect("managed job");
         assert_eq!(job.payload.text, "fix it");
+        // The fallback schedule must never be due at creation: an `At { now }`
+        // fallback fires on the first cron tick next to the explicit trigger
+        // and starts a second turn for the same attempt.
+        let CronSchedule::At { at } = &job.schedule else {
+            panic!("a fresh managed repair job must carry a one-shot fallback schedule");
+        };
+        let fallback_at_ms = chrono::DateTime::parse_from_rfc3339(at)
+            .expect("fallback schedule timestamp")
+            .timestamp_millis();
+        assert!(
+            fallback_at_ms
+                > Utc::now().timestamp_millis()
+                    + chrono::Duration::days(REPAIR_FALLBACK_SCHEDULE_HORIZON_DAYS - 30)
+                        .num_milliseconds(),
+            "fallback schedule must be far in the future, not due at creation: {at}"
+        );
 
         starter
             .start_repair_run(repair_request(&case.id, "fix it again"))
