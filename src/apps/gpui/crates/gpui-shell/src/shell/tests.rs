@@ -2484,12 +2484,14 @@ fn tasks_page_keeps_a_scroll_extent_for_long_content(cx: &mut gpui_kit::TestAppC
     );
 }
 
-/// R0-12: the the-host workbench scene projects the fixture ledger snapshot
-/// onto the case-card five facts — case id, state, next action, verification
-/// badge, PR link — and lays out the standing orders and the blacklist. The
-/// selectors are the frame pass's assertion handles, so pin them here too.
+/// R0-12 + T2 (M1 工作台强化): the the-host workbench scene projects the
+/// fixture ledger snapshot onto the case-card contract facts — case id,
+/// seven-state badge, next action / terminal outcome, verification badge, PR
+/// link, runs, standing-order id, updated time — and lays out the standing
+/// orders and the blacklist. The selectors are the frame pass's assertion
+/// handles, so pin them here too.
 #[gpui_kit::test]
-fn the_host_page_renders_the_case_card_five_facts(cx: &mut gpui_kit::TestAppContext) {
+fn the_host_page_renders_the_case_card_contract_facts(cx: &mut gpui_kit::TestAppContext) {
     install_shell_globals(cx);
     let (tx, rx) = mpsc::unbounded_channel();
     let mut window = cx.add_empty_window();
@@ -2525,7 +2527,7 @@ fn the_host_page_renders_the_case_card_five_facts(cx: &mut gpui_kit::TestAppCont
         container.size.height
     );
 
-    // The five case-card facts, all on the active case row.
+    // The contract facts, all on the active case row.
     for selector in [
         "the-host-case-CASE-0007",
         "the-host-case-id-CASE-0007",
@@ -2533,6 +2535,9 @@ fn the_host_page_renders_the_case_card_five_facts(cx: &mut gpui_kit::TestAppCont
         "the-host-case-next-CASE-0007",
         "the-host-case-verify-CASE-0007",
         "the-host-case-pr-CASE-0007",
+        "the-host-case-runs-CASE-0007",
+        "the-host-case-order-CASE-0007",
+        "the-host-case-updated-CASE-0007",
     ] {
         let bounds = bounds_of(&mut window, selector);
         assert!(
@@ -2543,6 +2548,20 @@ fn the_host_page_renders_the_case_card_five_facts(cx: &mut gpui_kit::TestAppCont
     // The reviewed case carries the fixture's PR link; the active case shows
     // the explicit "not created" state instead of an empty cell.
     bounds_of(&mut window, "the-host-case-pr-CASE-0006");
+    // The standing-order chip follows the contract linkage: CASE-0007 links
+    // so-main-red, CASE-0006 has none, so no chip may render there.
+    assert!(
+        window
+            .debug_bounds("the-host-case-order-CASE-0006")
+            .is_none(),
+        "a case without a standing order must not render an order chip"
+    );
+    // The blocked case has no runs yet and says so instead of a void.
+    bounds_of(&mut window, "the-host-case-runs-CASE-0005");
+    // Badge variety on the board: proposed and closed rows render alongside
+    // active/blocked/review; cancelled/archived stay on the tone unit test.
+    bounds_of(&mut window, "the-host-case-state-CASE-0004");
+    bounds_of(&mut window, "the-host-case-state-CASE-0003");
 
     // Subject controls and the read-only safety surface.
     bounds_of(&mut window, "the-host-duty-state");

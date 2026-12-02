@@ -27,7 +27,7 @@ use crate::shell::{scene_card, scene_card_head, scene_card_row, ShellWindow};
 /// Fixture snapshot in the T3 `workboard_snapshot` wire shape (`camelCase`).
 /// Cases are ordered newest-updated first, like the read model's own sort.
 const FIXTURE_SNAPSHOT: &str = r#"{
-  "ledgerRevision": 37,
+  "ledgerRevision": 61,
   "cases": [
     {
       "id": "CASE-0007",
@@ -56,6 +56,15 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "createdAtMs": 1764409200000,
       "updatedAtMs": 1764416400000,
       "revision": 9
+    },
+    {
+      "id": "CASE-0004",
+      "title": "清理知识库冲突条目（K-51 ↔ K-52）",
+      "state": "proposed",
+      "nextAction": "等你批准开案（脉冲产出的提案不自动执行）",
+      "createdAtMs": 1764411000000,
+      "updatedAtMs": 1764412800000,
+      "revision": 2
     },
     {
       "id": "CASE-0006",
@@ -95,6 +104,32 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "createdAtMs": 1764153600000,
       "updatedAtMs": 1764331200000,
       "revision": 5
+    },
+    {
+      "id": "CASE-0003",
+      "title": "CI 缓存优化",
+      "state": "closed",
+      "outcome": "构建省 4 分钟，验收命令连续通过",
+      "workItems": [
+        {
+          "id": "w1",
+          "title": "落缓存键并接 CI",
+          "state": "verified",
+          "acceptance": "cargo test -p openbitfun-core --lib the_host_",
+          "verifiedAtMs": 1764078000000
+        },
+        {
+          "id": "w2",
+          "title": "观测三轮构建耗时",
+          "state": "verified",
+          "acceptance": "cargo build -p openbitfun-app --release",
+          "verifiedAtMs": 1764081600000
+        }
+      ],
+      "runIds": ["run-24"],
+      "createdAtMs": 1764067200000,
+      "updatedAtMs": 1764153600000,
+      "revision": 21
     }
   ],
   "recentEvents": [
@@ -154,11 +189,25 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "kind": "note",
       "atMs": 1764331200000,
       "detail": "gh token invalid; CI probe returns Unknown until re-login"
+    },
+    {
+      "id": "e-9",
+      "caseId": "CASE-0004",
+      "kind": "created",
+      "atMs": 1764411000000
+    },
+    {
+      "id": "e-10",
+      "caseId": "CASE-0003",
+      "kind": "pull_request_linked",
+      "atMs": 1764150000000,
+      "runId": "run-24",
+      "detail": "https://github.com/example/bitfun/pull/3790"
     }
   ],
   "counts": {
-    "totalCases": 3,
-    "openCases": 3,
+    "totalCases": 5,
+    "openCases": 4,
     "activeCases": 1,
     "blockedCases": 1,
     "casesAwaitingVerification": 1
@@ -226,6 +275,47 @@ impl CaseVerification {
             return Self::Verified;
         }
         Self::Unverified
+    }
+}
+
+/// Badge tone class for a case state. The three terminal states share the
+/// muted tone: a settled case must never look like it still needs work, and
+/// the in-flight states keep one distinct tone each so the seven-state
+/// machine reads at a glance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaseStateTone {
+    Success,
+    Warning,
+    Danger,
+    Info,
+    Muted,
+}
+
+/// The WorkCaseState seven-state badge mapping (proposed/active/blocked/
+/// review in flight, closed/cancelled/archived terminal — the contract has no
+/// READY/FAILED states to render).
+fn case_state_tone(state: WorkCaseState) -> CaseStateTone {
+    match state {
+        WorkCaseState::Proposed => CaseStateTone::Warning,
+        WorkCaseState::Active => CaseStateTone::Success,
+        WorkCaseState::Blocked => CaseStateTone::Danger,
+        WorkCaseState::Review => CaseStateTone::Info,
+        WorkCaseState::Closed | WorkCaseState::Cancelled | WorkCaseState::Archived => {
+            CaseStateTone::Muted
+        }
+    }
+}
+
+impl CaseStateTone {
+    fn color(self, cx: &App) -> gpui_kit::Hsla {
+        let theme = cx.theme();
+        match self {
+            CaseStateTone::Success => theme.success,
+            CaseStateTone::Warning => theme.warning,
+            CaseStateTone::Danger => theme.danger,
+            CaseStateTone::Info => theme.info,
+            CaseStateTone::Muted => theme.muted_foreground,
+        }
     }
 }
 
@@ -498,15 +588,7 @@ fn render_cases(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui_ki
     ));
     for (index, case) in state.snapshot.cases.iter().enumerate() {
         let selector = format!("the-host-case-{}", case.id);
-        let badge_tone = match case.state {
-            WorkCaseState::Active => cx.theme().success,
-            WorkCaseState::Blocked => cx.theme().danger,
-            WorkCaseState::Review => cx.theme().info,
-            WorkCaseState::Proposed => cx.theme().warning,
-            WorkCaseState::Closed | WorkCaseState::Cancelled | WorkCaseState::Archived => {
-                cx.theme().muted_foreground
-            }
-        };
+        let badge_tone = case_state_tone(case.state).color(cx);
         let verification = CaseVerification::of(case);
         let (verification_label, verification_tone) = match verification {
             CaseVerification::Verified => {
@@ -526,11 +608,33 @@ fn render_cases(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui_ki
         let next_selector = format!("the-host-case-next-{}", case.id);
         let verify_selector = format!("the-host-case-verify-{}", case.id);
         let pr_selector = format!("the-host-case-pr-{}", case.id);
+        let runs_selector = format!("the-host-case-runs-{}", case.id);
+        let order_selector = format!("the-host-case-order-{}", case.id);
+        let updated_selector = format!("the-host-case-updated-{}", case.id);
 
-        let next_text = case
-            .next_action
-            .clone()
-            .unwrap_or_else(|| text.the_host_case_awaiting_owner.clone());
+        // A terminal case no longer waits on anyone: it reports its outcome
+        // instead of a next action (the v2 board's 结果 row).
+        let (next_label, next_text) = if case.state.is_terminal() {
+            (
+                text.the_host_case_outcome.clone(),
+                case.outcome
+                    .clone()
+                    .unwrap_or_else(|| text.the_host_case_outcome_none.clone()),
+            )
+        } else {
+            (
+                text.the_host_case_next.clone(),
+                case.next_action
+                    .clone()
+                    .unwrap_or_else(|| text.the_host_case_awaiting_owner.clone()),
+            )
+        };
+        let runs_text = if case.run_ids.is_empty() {
+            text.the_host_case_runs_none.clone()
+        } else {
+            case.run_ids.join(" · ")
+        };
+        let updated_text = crate::tasks::format_occurrence_datetime(case.updated_at_ms);
         let body = div()
             .flex()
             .flex_col()
@@ -583,7 +687,7 @@ fn render_cases(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui_ki
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(text.the_host_case_next.clone()),
+                            .child(next_label),
                     )
                     .child(
                         div()
@@ -595,60 +699,155 @@ fn render_cases(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui_ki
                             .child(next_text),
                     ),
             )
+            // Contract meta row: verification, PR, runs, standing-order link,
+            // updated time. Planned-but-unlanded fields (P0/P1 priority,
+            // budget, mandate ownership) stay off the card — a chip the
+            // ledger cannot back is a lie, not a placeholder (PLAN 字段纪律).
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .min_w_0()
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
                             .flex_shrink_0()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(text.the_host_case_verify.clone()),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(move || verify_selector.clone())
-                            .child(badge(verification_label, verification_tone, cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(text.the_host_case_pr.clone()),
-                    )
-                    .child(
-                        match case_pull_request_url(&case.id, &state.snapshot.recent_events) {
-                            Some(url) => {
-                                let open = url.to_string();
-                                let label = url.to_string();
+                            .child(
                                 div()
-                                    .id(SharedString::from(format!("the-host-pr-{index}")))
-                                    .debug_selector(move || pr_selector.clone())
-                                    .min_w_0()
-                                    .cursor_pointer()
                                     .text_xs()
-                                    .text_color(cx.theme().info)
-                                    .truncate()
-                                    .hover(|style| style.underline())
-                                    .on_click(move |_, _window, cx| {
-                                        crate::markdown::open_external(&open);
-                                        cx.stop_propagation();
-                                    })
-                                    .child(label)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(text.the_host_case_verify.clone()),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || verify_selector.clone())
+                                    .child(badge(verification_label, verification_tone, cx)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(text.the_host_case_pr.clone()),
+                            )
+                            .child(
+                                match case_pull_request_url(&case.id, &state.snapshot.recent_events)
+                                {
+                                    Some(url) => {
+                                        let open = url.to_string();
+                                        let label = url.to_string();
+                                        div()
+                                            .id(SharedString::from(format!("the-host-pr-{index}")))
+                                            .debug_selector(move || pr_selector.clone())
+                                            .min_w_0()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(cx.theme().info)
+                                            .truncate()
+                                            .hover(|style| style.underline())
+                                            .on_click(move |_, _window, cx| {
+                                                crate::markdown::open_external(&open);
+                                                cx.stop_propagation();
+                                            })
+                                            .child(label)
+                                            .into_any_element()
+                                    }
+                                    None => div()
+                                        .debug_selector(move || pr_selector.clone())
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(text.the_host_case_pr_none.clone())
+                                        .into_any_element(),
+                                },
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(text.the_host_case_runs.clone()),
+                            )
+                            .child(if case.run_ids.is_empty() {
+                                div()
+                                    .debug_selector(move || runs_selector.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(runs_text)
                                     .into_any_element()
-                            }
-                            None => div()
-                                .debug_selector(move || pr_selector.clone())
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(text.the_host_case_pr_none.clone())
-                                .into_any_element(),
-                        },
+                            } else {
+                                div()
+                                    .debug_selector(move || runs_selector.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .truncate()
+                                    .child(runs_text)
+                                    .into_any_element()
+                            }),
+                    )
+                    .children(case.standing_order_id.as_ref().map(|order_id| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(text.the_host_case_order.clone()),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || order_selector.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(order_id.clone()),
+                            )
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(text.the_host_case_updated.clone()),
+                            )
+                            .child(
+                                div()
+                                    .debug_selector(move || updated_selector.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(updated_text),
+                            ),
                     ),
             );
 
@@ -688,8 +887,8 @@ fn render_standing_orders(
         let toggle_selector = format!("the-host-order-toggle-{}", order.id);
         let record_selector = format!("the-host-order-record-{}", order.id);
         let meta = format!(
-            "{} · {} {}",
-            order.schedule_ref, text.the_host_orders_case, order.case_id
+            "{} · {} · {} {}",
+            order.id, order.schedule_ref, text.the_host_orders_case, order.case_id
         );
         card = card.child(
             scene_card_row(index > 0, cx)
@@ -723,6 +922,7 @@ fn render_standing_orders(
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
+                                        .font_family(cx.theme().mono_font_family.clone())
                                         .truncate()
                                         .child(meta),
                                 ),
@@ -844,9 +1044,10 @@ mod tests {
     #[test]
     fn fixture_parses_the_contract_wire_shape() {
         let state = TheHostPageState::default();
-        assert_eq!(state.snapshot.counts.total_cases, 3);
+        assert_eq!(state.snapshot.counts.total_cases, 5);
+        assert_eq!(state.snapshot.counts.open_cases, 4);
         assert_eq!(state.snapshot.counts.cases_awaiting_verification, 1);
-        assert_eq!(state.snapshot.cases.len(), 3);
+        assert_eq!(state.snapshot.cases.len(), 5);
         // The snapshot keeps the read model's newest-updated-first order.
         let ids: Vec<&str> = state
             .snapshot
@@ -854,17 +1055,54 @@ mod tests {
             .iter()
             .map(|case| case.id.as_str())
             .collect();
-        assert_eq!(ids, ["CASE-0007", "CASE-0006", "CASE-0005"]);
+        assert_eq!(
+            ids,
+            [
+                "CASE-0007",
+                "CASE-0004",
+                "CASE-0006",
+                "CASE-0005",
+                "CASE-0003"
+            ]
+        );
         assert_eq!(state.snapshot.cases[0].state, WorkCaseState::Active);
         assert_eq!(
             state.snapshot.cases[0].work_items[1].state,
             WorkItemState::NeedsVerification
         );
+        // Every case carries the updated-time source the meta column renders.
+        assert!(state
+            .snapshot
+            .cases
+            .iter()
+            .all(|case| case.updated_at_ms > 0));
+        // The standing-order chip reads the contract's own linkage field.
+        assert_eq!(
+            state.snapshot.cases[0].standing_order_id.as_deref(),
+            Some("so-main-red")
+        );
+        assert_eq!(state.snapshot.cases[2].standing_order_id, None);
+        // The fixture exercises in-flight and terminal badge tones alike.
+        assert_eq!(state.snapshot.cases[1].state, WorkCaseState::Proposed);
+        assert_eq!(state.snapshot.cases[4].state, WorkCaseState::Closed);
         assert!(state.snapshot.recent_events.iter().any(|event| {
             event.kind == WorkCaseEventKind::PullRequestLinked && event.case_id == "CASE-0006"
         }));
         assert_eq!(state.standing_orders.len(), 2);
         assert_eq!(state.blacklist.len(), 17);
+    }
+
+    #[test]
+    fn case_state_tone_covers_the_seven_contract_states() {
+        use WorkCaseState::{Active, Archived, Blocked, Cancelled, Closed, Proposed, Review};
+        assert_eq!(case_state_tone(Proposed), CaseStateTone::Warning);
+        assert_eq!(case_state_tone(Active), CaseStateTone::Success);
+        assert_eq!(case_state_tone(Blocked), CaseStateTone::Danger);
+        assert_eq!(case_state_tone(Review), CaseStateTone::Info);
+        // The terminal trio shares the muted tone: settled is not in flight.
+        assert_eq!(case_state_tone(Closed), CaseStateTone::Muted);
+        assert_eq!(case_state_tone(Cancelled), CaseStateTone::Muted);
+        assert_eq!(case_state_tone(Archived), CaseStateTone::Muted);
     }
 
     #[test]
@@ -894,6 +1132,20 @@ mod tests {
             .find(|case| case.id == "CASE-0005")
             .expect("fixture has the blocked case");
         assert_eq!(CaseVerification::of(blocked), CaseVerification::Unverified);
+        let proposed = state
+            .snapshot
+            .cases
+            .iter()
+            .find(|case| case.id == "CASE-0004")
+            .expect("fixture has the proposed case");
+        assert_eq!(CaseVerification::of(proposed), CaseVerification::Unverified);
+        let closed = state
+            .snapshot
+            .cases
+            .iter()
+            .find(|case| case.id == "CASE-0003")
+            .expect("fixture has the closed case");
+        assert_eq!(CaseVerification::of(closed), CaseVerification::Verified);
     }
 
     #[test]
