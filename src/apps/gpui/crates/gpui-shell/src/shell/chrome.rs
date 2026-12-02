@@ -1121,7 +1121,9 @@ impl ShellWindow {
             crate::the_host::RunTrigger::StandingOrder(order) => {
                 format!("{} · {}", order.id, order.schedule_ref)
             }
-            crate::the_host::RunTrigger::CronJob(job_id) => format!("cron · {job_id}"),
+            crate::the_host::RunTrigger::CronJob(job_id) => {
+                gpui_foundation::i18n::the_host_trigger_cron(job_id, cx)
+            }
             crate::the_host::RunTrigger::Manual => text.the_host_run_manual_trigger.clone(),
         };
 
@@ -1419,7 +1421,9 @@ impl ShellWindow {
             crate::the_host::RunTrigger::StandingOrder(order) => {
                 format!("{} · {}", order.id, order.schedule_ref)
             }
-            crate::the_host::RunTrigger::CronJob(job_id) => format!("cron · {job_id}"),
+            crate::the_host::RunTrigger::CronJob(job_id) => {
+                gpui_foundation::i18n::the_host_trigger_cron(job_id, cx)
+            }
             crate::the_host::RunTrigger::Manual => text.the_host_run_manual_trigger.clone(),
         };
 
@@ -1538,7 +1542,9 @@ impl ShellWindow {
                             .child(next_text)
                             .into_any_element(),
                     ))
-                    .child(
+                    // A case with no work items has nothing for the host
+                    // verifier to stamp; an 0/0 line would invent a ratio.
+                    .children((total > 0).then(|| {
                         div().mt_2().child(row(
                             "the-host-run-rail-verify",
                             text.the_host_case_verify.clone(),
@@ -1556,8 +1562,8 @@ impl ShellWindow {
                                         )),
                                 )
                                 .into_any_element(),
-                        )),
-                    )
+                        ))
+                    }))
                     .child(div().mt_2().child(row(
                         "the-host-run-rail-pr",
                         text.the_host_case_pr.clone(),

@@ -1,6 +1,7 @@
 use super::*;
 use crate::runtime::ToolStatus;
 use crate::tabs;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::Modifiers;
 use openbitfun_core::service::i18n::LocaleId;
 use std::cell::Cell;
@@ -6829,5 +6830,199 @@ fn extension_scene_renders_the_empty_card_with_the_acp_action(cx: &mut gpui_kit:
     assert!(
         window.debug_bounds("extensions-open-acp").is_none(),
         "the mini-app card renders no action"
+    );
+}
+
+/// Review-pass boundary pins for the the-host scenes. The snapshot tail is
+/// capped, cron-side enable truth can be missing, and a live ledger starts
+/// empty — each of these must render an explicit state instead of a fact the
+/// ledger cannot back.
+macro_rules! the_host_review_shell {
+    ($cx:expr) => {{
+        use gpui_kit::test::TestWindowExt as _;
+        install_shell_globals($cx);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (shell, mut window) =
+            $cx.add_window_view(|window, cx| ShellWindow::new(tx, rx, window, cx));
+        window.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.tabs.open(TabKind::Scene(tabs::SceneId::TheHost));
+                shell.the_host.section = crate::the_host::TheHostSection::Workbench;
+                cx.notify();
+            });
+        });
+        window.simulate_resize(size(px(1200.), px(1800.)));
+        window.update(|window, cx| window.render_frame(cx));
+        (shell, window)
+    }};
+}
+
+macro_rules! the_host_apply_empty_snapshot {
+    ($shell:expr, $window:expr) => {{
+        $window.update(|_, cx| {
+            $shell.update(cx, |shell, cx| {
+                shell.the_host.apply_host_snapshot(
+                    openbitfun_product_domains::the_host::WorkboardSnapshot::default(),
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    None,
+                    crate::the_host::TheHostLoopStatus::default(),
+                );
+                cx.notify();
+            });
+        });
+    }};
+}
+
+#[gpui_kit::test]
+fn the_host_workbench_renders_empty_board_and_orders_rows(cx: &mut gpui_kit::TestAppContext) {
+    let (shell, mut window) = the_host_review_shell!(cx);
+    the_host_apply_empty_snapshot!(&shell, window);
+    window.update(|window, cx| window.render_frame(cx));
+    for selector in ["the-host-cases-empty", "the-host-orders-empty"] {
+        let bounds = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders for an empty live ledger"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+    assert!(
+        window
+            .debug_bounds("the-host-case-open-CASE-0007")
+            .is_none(),
+        "the fixture case must not survive a live empty snapshot"
+    );
+}
+
+#[gpui_kit::test]
+fn the_host_detail_falls_back_to_the_board_when_the_snapshot_drops_the_case(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (shell, mut window) = the_host_review_shell!(cx);
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.the_host.selected_case = Some("CASE-0007".to_string());
+            cx.notify();
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+    assert!(
+        window.debug_bounds("the-host-case-detail").is_some(),
+        "the selected case opens its detail"
+    );
+
+    // A newer snapshot that no longer carries the selected case must land on
+    // the board, not on a stale detail view.
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            let mut snapshot = shell.the_host.snapshot.clone();
+            snapshot.cases.retain(|case| case.id != "CASE-0007");
+            let orders = shell.the_host.standing_orders.clone();
+            let enabled = shell.the_host.standing_order_enabled.clone();
+            let loop_status = shell.the_host.loop_status.clone();
+            shell
+                .the_host
+                .apply_host_snapshot(snapshot, orders, enabled, None, loop_status);
+            cx.notify();
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+    assert!(
+        window.debug_bounds("the-host-case-detail").is_none(),
+        "a dropped case must not keep a stale detail view"
+    );
+    let bounds = window
+        .debug_bounds("the-host-case-CASE-0006")
+        .unwrap_or_else(|| panic!("the board renders after the fallback"));
+    assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
+}
+
+#[gpui_kit::test]
+fn the_host_closed_case_row_and_detail_show_outcome(cx: &mut gpui_kit::TestAppContext) {
+    let (shell, mut window) = the_host_review_shell!(cx);
+    let bounds = window
+        .debug_bounds("the-host-case-CASE-0003")
+        .unwrap_or_else(|| panic!("the closed case renders on the board"));
+    assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.the_host.selected_case = Some("CASE-0003".to_string());
+            cx.notify();
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+    let outcome = window
+        .debug_bounds("the-host-detail-outcome")
+        .unwrap_or_else(|| panic!("the closed case's detail renders the outcome row"));
+    assert!(outcome.size.width > px(0.) && outcome.size.height > px(0.));
+}
+
+#[gpui_kit::test]
+fn the_host_order_badge_when_the_cron_map_misses_the_job(cx: &mut gpui_kit::TestAppContext) {
+    let (shell, mut window) = the_host_review_shell!(cx);
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            let order = openbitfun_product_domains::the_host::StandingOrder {
+                id: "so-unmanaged".to_string(),
+                cron_job_id: "job-unmanaged".to_string(),
+                case_id: "CASE-0007".to_string(),
+                prompt: "keep the lane green".to_string(),
+                schedule_ref: "every 15m".to_string(),
+            };
+            shell.the_host.apply_host_snapshot(
+                openbitfun_product_domains::the_host::WorkboardSnapshot::default(),
+                vec![order],
+                std::collections::BTreeMap::new(),
+                None,
+                crate::the_host::TheHostLoopStatus::default(),
+            );
+            shell.the_host.section = crate::the_host::TheHostSection::Overview;
+            cx.notify();
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+    let unknown = window
+        .debug_bounds("the-host-rhythm-unknown-so-unmanaged")
+        .unwrap_or_else(|| panic!("a cron-side miss renders the unknown state badge"));
+    assert!(unknown.size.width > px(0.) && unknown.size.height > px(0.));
+    assert!(
+        window
+            .debug_bounds("the-host-rhythm-running-so-unmanaged")
+            .is_none(),
+        "an unknown enable state must not claim Running"
+    );
+}
+
+#[gpui_kit::test]
+fn the_host_overview_renders_empty_cards_for_an_empty_live_ledger(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (shell, mut window) = the_host_review_shell!(cx);
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.the_host.section = crate::the_host::TheHostSection::Overview;
+            cx.notify();
+        });
+    });
+    the_host_apply_empty_snapshot!(&shell, window);
+    window.update(|window, cx| window.render_frame(cx));
+    for selector in [
+        "the-host-now-empty",
+        "the-host-need-empty",
+        "the-host-rhythm-empty",
+    ] {
+        let bounds = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders on an empty live overview"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+    assert!(
+        window.debug_bounds("the-host-need-pr-CASE-0006").is_none(),
+        "the empty live ledger must not keep fixture queue rows"
     );
 }

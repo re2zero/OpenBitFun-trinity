@@ -843,6 +843,14 @@ pub(crate) fn case_pull_request_url<'a>(
         .and_then(|event| event.detail.as_deref())
 }
 
+/// Whether any ledger event of this case is inside the snapshot's visible
+/// (capped) tail. The tail is the only evidence a surface has: a case silent
+/// in the tail has no PR fact either way, so "not created" would be an
+/// invention, not a projection.
+pub(crate) fn case_has_visible_events(case_id: &str, events: &[WorkCaseEvent]) -> bool {
+    events.iter().any(|event| event.case_id == case_id)
+}
+
 /// The case a session (= run) is attributed to: the newest-updated case whose
 /// `run_ids` contain the session id. The attribution bridge links runs when a
 /// cron turn opens or advances its case, so a session without a link is an
@@ -1031,9 +1039,13 @@ fn duty_switch(
             shell.update(cx, |shell, cx| {
                 shell.the_host.on_duty = next;
                 // The switch is the loop's pause control: it stays
-                // process-lifetime, the switch only skips ticks.
-                if let Some(handle) = crate::runtime::runtime_handle() {
-                    handle.set_the_host_on_duty(next);
+                // process-lifetime, the switch only skips ticks. Before the
+                // first live snapshot the fixture banner owns the page and
+                // says so, so the runtime loop is not touched.
+                if shell.the_host.live {
+                    if let Some(handle) = crate::runtime::runtime_handle() {
+                        handle.set_the_host_on_duty(next);
+                    }
                 }
                 cx.notify();
             });
@@ -1187,8 +1199,12 @@ fn boundary_duty_control(
             };
             shell.update(cx, |shell, cx| {
                 shell.the_host.on_duty = false;
-                if let Some(handle) = crate::runtime::runtime_handle() {
-                    handle.set_the_host_on_duty(false);
+                // Same fixture-mode gate as the duty switch: the boundary
+                // pause only reaches the runtime once the page is live.
+                if shell.the_host.live {
+                    if let Some(handle) = crate::runtime::runtime_handle() {
+                        handle.set_the_host_on_duty(false);
+                    }
                 }
                 cx.notify();
             });
@@ -1275,7 +1291,10 @@ fn render_status_strip(
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(cx.theme().foreground)
-                .child(format!("{}s tick", state.loop_status.tick_secs)),
+                .child(gpui_foundation::i18n::the_host_status_tick_value(
+                    state.loop_status.tick_secs,
+                    cx,
+                )),
         )
         .child(
             div()
@@ -1732,22 +1751,32 @@ fn render_rhythm_card(
         );
     }
     for (index, order) in state.standing_orders.iter().enumerate() {
-        let enabled = state
+        // Enablement lives on the cron side; a job the map does not know is
+        // an unknown state, not a running one.
+        let enable_state = state
             .standing_order_enabled
             .get(&order.cron_job_id)
-            .copied()
-            .unwrap_or(true);
+            .copied();
         let selector = format!("the-host-rhythm-{}", order.id);
-        let (label, tone) = if enabled {
-            (
+        let state_suffix = match enable_state {
+            Some(true) => "running",
+            Some(false) => "paused",
+            None => "unknown",
+        };
+        let state_selector = format!("the-host-rhythm-{state_suffix}-{}", order.id);
+        let (label, tone) = match enable_state {
+            Some(true) => (
                 text.the_host_order_running.clone(),
                 CaseStateTone::Success.color(cx),
-            )
-        } else {
-            (
+            ),
+            Some(false) => (
                 text.the_host_order_paused.clone(),
                 CaseStateTone::Muted.color(cx),
-            )
+            ),
+            None => (
+                text.the_host_order_unknown.clone(),
+                CaseStateTone::Warning.color(cx),
+            ),
         };
         card = card.child(
             scene_card_row(index > 0, cx)
@@ -1799,7 +1828,12 @@ fn render_rhythm_card(
                                         .child(order.prompt.clone()),
                                 ),
                         )
-                        .child(div().flex_shrink_0().child(badge(label, tone, cx))),
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .debug_selector(move || state_selector.clone())
+                                .child(badge(label, tone, cx)),
+                        ),
                 ),
         );
     }
@@ -2044,6 +2078,22 @@ fn render_cases(
                 .text_color(cx.theme().muted_foreground)
                 .child(text.the_host_cases_hint.clone()),
         );
+    if state.snapshot.cases.is_empty() {
+        // The live ledger starts at zero cases; an explicit row keeps "(0)"
+        // from reading as a broken list.
+        card = card.child(
+            scene_card_row(false, cx)
+                .debug_selector(|| "the-host-cases-empty".to_string())
+                .child(
+                    div()
+                        .px_4()
+                        .py_1()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_cases_empty.clone()),
+                ),
+        );
+    }
     for (index, case) in state.snapshot.cases.iter().enumerate() {
         let selector = format!("the-host-case-{}", case.id);
         let badge_tone = case_state_tone(case.state).color(cx);
@@ -2245,12 +2295,28 @@ fn render_cases(
                                             .child(label)
                                             .into_any_element()
                                     }
-                                    None => div()
-                                        .debug_selector(move || pr_selector.clone())
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(text.the_host_case_pr_none.clone())
-                                        .into_any_element(),
+                                    None => {
+                                        // The snapshot carries only the newest
+                                        // ledger events. "Not created" is a
+                                        // fact only when this case has any
+                                        // event in the visible tail; a case
+                                        // silent in the tail has no PR fact
+                                        // either way.
+                                        let offtail = !case_has_visible_events(
+                                            &case.id,
+                                            &state.snapshot.recent_events,
+                                        );
+                                        div()
+                                            .debug_selector(move || pr_selector.clone())
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(if offtail {
+                                                text.the_host_case_pr_offtail.clone()
+                                            } else {
+                                                text.the_host_case_pr_none.clone()
+                                            })
+                                            .into_any_element()
+                                    }
                                 },
                             ),
                     )
@@ -2572,7 +2638,7 @@ fn render_work_items(case: &WorkCase, text: &ShellText, cx: &App) -> gpui_kit::A
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child("outcome"),
+                                    .child(text.the_host_case_outcome.clone()),
                             )
                             .child(
                                 div()
@@ -2606,7 +2672,9 @@ fn render_work_items(case: &WorkCase, text: &ShellText, cx: &App) -> gpui_kit::A
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(format!("acceptance: {command}"))
+                .child(gpui_foundation::i18n::the_host_work_item_acceptance(
+                    command, cx,
+                ))
         });
         let verified_at = item.verified_at_ms.map(|at_ms| {
             div()
@@ -2688,6 +2756,10 @@ fn render_timeline(
                 .flex_col(),
         );
     if timeline.is_empty() {
+        // The snapshot's tail is capped: this case being silent inside a
+        // non-empty tail means its events fell off the tail, not that the
+        // case never had events.
+        let offtail = !state.snapshot.recent_events.is_empty();
         card = card.child(
             scene_card_row(false, cx)
                 .debug_selector(|| "the-host-detail-timeline-empty".to_string())
@@ -2695,7 +2767,11 @@ fn render_timeline(
                     div()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child(text.the_host_detail_timeline_empty.clone()),
+                        .child(if offtail {
+                            text.the_host_detail_timeline_offtail.clone()
+                        } else {
+                            text.the_host_detail_timeline_empty.clone()
+                        }),
                 ),
         );
     }
@@ -2746,13 +2822,11 @@ fn render_timeline(
                 .text_color(cx.theme().foreground)
                 .child(detail.clone())
                 .into_any_element(),
-            (None, _) => div()
-                .min_w_0()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(wire_kind.clone())
-                .into_any_element(),
+            (None, _) => {
+                // The meta row already carries the wire kind; a detail-less
+                // event renders no duplicated body text.
+                div().into_any_element()
+            }
         };
         let meta = div()
             .flex()
@@ -2875,9 +2949,12 @@ fn render_runs(
                                 .flex_shrink_0()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "{} {}",
-                                    event_count, text.the_host_detail_runs_events
+                                // The count comes from the snapshot's capped
+                                // tail; the copy names the window instead of
+                                // implying the case's full event count.
+                                .child(gpui_foundation::i18n::the_host_detail_runs_events_in_tail(
+                                    event_count,
+                                    cx,
                                 )),
                         ),
                 ),
@@ -2894,15 +2971,15 @@ fn render_runs(
                 .find(|order| order.id == order_id);
             let (schedule, prompt, enabled) = match order {
                 Some(order) => {
+                    // A cron-side miss stays None: unknown is not running.
                     let enabled = state
                         .standing_order_enabled
                         .get(&order.cron_job_id)
-                        .copied()
-                        .unwrap_or(true);
+                        .copied();
                     (
                         Some(order.schedule_ref.clone()),
                         Some(order.prompt.clone()),
-                        Some(enabled),
+                        enabled,
                     )
                 }
                 None => (None, None, None),
@@ -3006,7 +3083,24 @@ fn render_standing_orders(
         None,
         cx,
     ));
+    if state.standing_orders.is_empty() {
+        card = card.child(
+            scene_card_row(false, cx)
+                .debug_selector(|| "the-host-orders-empty".to_string())
+                .child(
+                    div()
+                        .px_4()
+                        .py_1()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_orders_empty.clone()),
+                ),
+        );
+    }
     for (index, order) in state.standing_orders.iter().enumerate() {
+        // The switch is an actuator, not a display: without a cron-side
+        // truth it defaults on, and a write to a missing job fails loudly
+        // and re-syncs, so no invented state is displayed here.
         let enabled = state
             .standing_order_enabled
             .get(&order.cron_job_id)

@@ -1371,6 +1371,11 @@ pub struct ShellText {
     pub the_host_case_updated: String,
     pub the_host_case_outcome: String,
     pub the_host_case_outcome_none: String,
+    pub the_host_case_pr_offtail: String,
+    pub the_host_detail_timeline_offtail: String,
+    pub the_host_cases_empty: String,
+    pub the_host_orders_empty: String,
+    pub the_host_order_unknown: String,
     pub the_host_case_awaiting_owner: String,
     pub the_host_state_proposed: String,
     pub the_host_state_active: String,
@@ -1673,6 +1678,44 @@ pub fn the_host_run_verify_summary(verified: usize, total: usize, cx: &App) -> S
         TranslationArgs::new()
             .with_number("verified", verified as f64)
             .with_number("total", total as f64),
+        cx,
+    )
+}
+
+/// Review pass: the status strip's tick value keeps the mockup's technical
+/// "Ns tick" shape while going through the locale resolver.
+pub fn the_host_status_tick_value(secs: u64, cx: &App) -> String {
+    resolve_with(
+        "gpui-shell-the-host-status-tick-value",
+        TranslationArgs::new().with_number("secs", secs as f64),
+        cx,
+    )
+}
+
+/// Review pass: a run row's event count is the count inside the snapshot's
+/// capped tail, and the copy says so instead of implying the case total.
+pub fn the_host_detail_runs_events_in_tail(count: usize, cx: &App) -> String {
+    resolve_with(
+        "gpui-shell-the-host-detail-runs-events-in-tail",
+        TranslationArgs::new().with_number("count", count as f64),
+        cx,
+    )
+}
+
+/// Review pass: the mono acceptance prefix of a work item, localized.
+pub fn the_host_work_item_acceptance(command: &str, cx: &App) -> String {
+    resolve_with(
+        "gpui-shell-the-host-work-item-acceptance",
+        TranslationArgs::new().with_string("command", command),
+        cx,
+    )
+}
+
+/// Review pass: the trigger chip for an unmanaged cron turn.
+pub fn the_host_trigger_cron(job_id: &str, cx: &App) -> String {
+    resolve_with(
+        "gpui-shell-the-host-trigger-cron",
+        TranslationArgs::new().with_string("job", job_id),
         cx,
     )
 }
@@ -4145,6 +4188,13 @@ pub fn fallback_text(locale: LocaleId) -> ShellText {
         the_host_case_updated: "Updated".to_string(),
         the_host_case_outcome: "Outcome".to_string(),
         the_host_case_outcome_none: "No outcome recorded".to_string(),
+        the_host_case_pr_offtail: "Not in the recent tail".to_string(),
+        the_host_detail_timeline_offtail: {
+            "This case's events are outside the visible tail".to_string()
+        },
+        the_host_cases_empty: "The ledger has no work cases yet; new cases and pulse proposals will appear here.".to_string(),
+        the_host_orders_empty: "No standing orders yet; managed cron sync will show them here.".to_string(),
+        the_host_order_unknown: "State unknown".to_string(),
         the_host_case_awaiting_owner: "Waiting on the owner".to_string(),
         the_host_state_proposed: "Proposed".to_string(),
         the_host_state_active: "Active".to_string(),
@@ -5684,6 +5734,11 @@ fn fetch_text(cx: &App, locale: LocaleId) -> ShellText {
         the_host_case_updated: t("gpui-shell-the-host-case-updated"),
         the_host_case_outcome: t("gpui-shell-the-host-case-outcome"),
         the_host_case_outcome_none: t("gpui-shell-the-host-case-outcome-none"),
+        the_host_case_pr_offtail: t("gpui-shell-the-host-case-pr-offtail"),
+        the_host_detail_timeline_offtail: t("gpui-shell-the-host-detail-timeline-offtail"),
+        the_host_cases_empty: t("gpui-shell-the-host-cases-empty"),
+        the_host_orders_empty: t("gpui-shell-the-host-orders-empty"),
+        the_host_order_unknown: t("gpui-shell-the-host-order-unknown"),
         the_host_case_awaiting_owner: t("gpui-shell-the-host-case-awaiting-owner"),
         the_host_state_proposed: t("gpui-shell-the-host-state-proposed"),
         the_host_state_active: t("gpui-shell-the-host-state-active"),
