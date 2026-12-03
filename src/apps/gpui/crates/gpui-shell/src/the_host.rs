@@ -1489,7 +1489,16 @@ fn render_status_strip(
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
                 .child(text.the_host_status_tick_stop.clone()),
-        );
+        )
+        .children(state.loop_status.quiet_hold.then(|| {
+            div()
+                .debug_selector(|| "the-host-status-quiet-hold".to_string())
+                .child(badge(
+                    text.the_host_status_quiet_hold.clone(),
+                    cx.theme().info,
+                    cx,
+                ))
+        }));
     let (next_value, next_tone) = match next_pulse_at_ms(state.on_duty, state.loop_status) {
         Some(at_ms) => (
             crate::tasks::format_occurrence_datetime(at_ms),
@@ -4094,8 +4103,8 @@ fn render_boundary_body(
         .gap_3()
         .child(render_zones(text, cx))
         .child(render_blacklist(state, text, cx))
-        .child(render_audit_stream(state, view, text, cx))
-        .child(render_budget_card(state, text, cx))
+        .child(render_audit_stream(state, view.clone(), text, cx))
+        .child(render_budget_card(state, view, text, cx))
         .into_any_element()
 }
 
@@ -4569,6 +4578,120 @@ pub(crate) fn case_budget_facts(cases: &[WorkCase]) -> Vec<CaseBudgetFacts<'_>> 
         .collect()
 }
 
+/// "23:00" for minute 1380; 1440 (midnight of the next day) renders "24:00".
+fn quiet_hhmm(minute: u32) -> String {
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+
+/// The quiet-window row of the budget card, real since R4 F batch: the
+/// effective window (stored value, else the behavioral default), its on/off
+/// state, the storage honesty note, and the live-gated enable switch.
+fn render_quiet_row(
+    state: &TheHostPageState,
+    view: WeakEntity<ShellWindow>,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let stored = state.snapshot.quiet_window.clone();
+    let effective =
+        stored
+            .clone()
+            .unwrap_or(openbitfun_product_domains::the_host::TheHostQuietWindow::default_window());
+    let window_text = format!(
+        "{}–{}",
+        quiet_hhmm(effective.start_minute),
+        quiet_hhmm(effective.end_minute)
+    );
+    let (state_text, state_tone) = if effective.enabled {
+        (
+            text.the_host_budget_quiet_enabled.clone(),
+            cx.theme().success,
+        )
+    } else {
+        (
+            text.the_host_budget_quiet_disabled.clone(),
+            cx.theme().muted_foreground,
+        )
+    };
+    let switch_view = view.clone();
+    // The quiet switch has its own write path (settings.json + snapshot
+    // republish), unlike the duty switch which only pauses loop ticks.
+    let switch =
+        gpui_kit::component::switch::Switch::new(SharedString::from("the-host-quiet-switch"))
+            .checked(effective.enabled)
+            .on_click(move |checked: &bool, _window, cx| {
+                let Some(shell) = switch_view.upgrade() else {
+                    return;
+                };
+                let next = *checked;
+                shell.update(cx, |shell, cx| {
+                    // Before the first live snapshot the fixture banner owns
+                    // the page; the switch stays inert instead of writing
+                    // demo settings anywhere.
+                    if shell.the_host.live {
+                        if let Some(handle) = crate::runtime::runtime_handle() {
+                            handle.the_host_set_quiet_window(next, shell.event_tx.clone());
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+    scene_card_row(true, cx)
+        .debug_selector(|| "the-host-quiet-row".to_string())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(text.the_host_budget_quiet.clone()),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "the-host-quiet-value".to_string())
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_sm()
+                                        .text_color(cx.theme().foreground)
+                                        .child(window_text),
+                                )
+                                .child(div().text_sm().text_color(state_tone).child(state_text)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if stored.is_some() {
+                                    text.the_host_budget_quiet_stored.clone()
+                                } else {
+                                    text.the_host_budget_quiet_default_note.clone()
+                                }),
+                        ),
+                )
+                .child(div().flex_shrink_0().child(switch)),
+        )
+        .into_any_element()
+}
+
 /// The boundary budget card: each case that carries a budget renders its
 /// usage (attributed runs), allowance, threshold, and advisory status; cases
 /// without a budget are counted, never drawn as zero usage. Below the rows the
@@ -4576,6 +4699,7 @@ pub(crate) fn case_budget_facts(cases: &[WorkCase]) -> Vec<CaseBudgetFacts<'_>> 
 /// start from — while quiet hours stay an explicit plan note (not contracted).
 fn render_budget_card(
     state: &TheHostPageState,
+    view: WeakEntity<ShellWindow>,
     text: &ShellText,
     cx: &App,
 ) -> gpui_kit::AnyElement {
@@ -4823,13 +4947,7 @@ fn render_budget_card(
                         ),
                 ),
         )
-        .child(row(
-            &text.the_host_budget_quiet,
-            &text.the_host_budget_quiet_value,
-            true,
-            None,
-            cx,
-        ))
+        .child(render_quiet_row(state, view, text, cx))
         .child(row(
             &text.the_host_budget_stop,
             &text.the_host_budget_stop_value,

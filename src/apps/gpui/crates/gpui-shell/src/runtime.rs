@@ -1719,6 +1719,39 @@ impl RuntimeHandle {
         });
     }
 
+    /// Enables or disables the quiet window (R4 F batch), then republishes
+    /// the workboard so the card shows the stored truth. Toggling from
+    /// unwritten storage writes the default window with the requested flag:
+    /// an explicit switch click is an explicit write.
+    pub(crate) fn the_host_set_quiet_window(
+        &self,
+        enabled: bool,
+        tx: mpsc::UnboundedSender<RuntimeEvent>,
+    ) {
+        let loop_runtime = self.the_host.clone();
+        self.tokio.spawn(async move {
+            let Some(service) = openbitfun_core::service::the_host::get_global_the_host_service()
+            else {
+                let _ = tx.send(RuntimeEvent::TheHostActionFailed(
+                    "quiet window: the host service is not initialized".to_string(),
+                ));
+                return;
+            };
+            let mut window = service.stored_quiet_window().await.unwrap_or_else(
+                openbitfun_product_domains::the_host::TheHostQuietWindow::default_window,
+            );
+            window.enabled = enabled;
+            if let Err(error) = service.set_quiet_window(Some(window)).await {
+                tracing::error!("Failed to set the-host quiet window: {error}");
+                let _ = tx.send(RuntimeEvent::TheHostActionFailed(format!(
+                    "quiet window: {error}"
+                )));
+            }
+            // Always republish: a failed write must snap the switch back.
+            publish_the_host_snapshot(&tx, loop_runtime.as_ref()).await;
+        });
+    }
+
     /// Enables or disables one managed standing order's cron job, then
     /// republishes the workboard so the card shows the cron-side truth instead
     /// of the optimistic local toggle.

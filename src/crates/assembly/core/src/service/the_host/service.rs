@@ -872,7 +872,11 @@ impl TheHostService {
         let cases = self.cases.read().await;
         let events = self.events.read().await;
         let case_values: Vec<WorkCase> = cases.values().cloned().collect();
-        workboard_snapshot(&case_values, &events, WORKBOARD_RECENT_EVENT_LIMIT)
+        let mut snapshot = workboard_snapshot(&case_values, &events, WORKBOARD_RECENT_EVENT_LIMIT);
+        // The wire carries the stored window verbatim: `None` is unwritten
+        // storage, and surfaces resolve the behavioral default themselves.
+        snapshot.quiet_window = self.settings.read().await.quiet_window.clone();
+        snapshot
     }
 
     /// Snapshot of the distilled knowledge claims, in claim order.
@@ -921,6 +925,13 @@ impl TheHostService {
     pub async fn quiet_window(&self) -> TheHostQuietWindow {
         let stored = self.settings.read().await.quiet_window.clone();
         stored.unwrap_or_else(TheHostQuietWindow::default_window)
+    }
+
+    /// The *stored* quiet window verbatim (`None` = unwritten storage), for
+    /// snapshots and surfaces that must show what is on disk instead of the
+    /// resolved default.
+    pub async fn stored_quiet_window(&self) -> Option<TheHostQuietWindow> {
+        self.settings.read().await.quiet_window.clone()
     }
 
     /// Writes the quiet window. `None` clears back to unwritten storage,
@@ -2267,6 +2278,86 @@ mod tests {
                 "next action set: cleared (by host)",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_host_quiet_window_read_model_defaults_on_and_persists_writes() {
+        let user_root = temp_user_root();
+        let service = new_service(user_root.clone()).await;
+
+        // Unwritten storage reads as the behavioral default (D3: enabled,
+        // 23:00-07:30 local), never as a stored "off".
+        assert_eq!(
+            service.quiet_window().await,
+            TheHostQuietWindow::default_window()
+        );
+        assert_eq!(service.stored_quiet_window().await, None);
+
+        // An explicit write lands verbatim and survives a reload.
+        let window = TheHostQuietWindow {
+            enabled: false,
+            start_minute: 0,
+            end_minute: 1440,
+        };
+        service
+            .set_quiet_window(Some(window.clone()))
+            .await
+            .expect("write window");
+        assert_eq!(service.stored_quiet_window().await, Some(window.clone()));
+        let reloaded = new_service(user_root).await;
+        assert_eq!(reloaded.stored_quiet_window().await, Some(window.clone()));
+        assert_eq!(reloaded.quiet_window().await, window);
+
+        // Clearing returns to unwritten storage, which reads as the default.
+        reloaded.set_quiet_window(None).await.expect("clear window");
+        assert_eq!(reloaded.stored_quiet_window().await, None);
+        assert_eq!(
+            reloaded.quiet_window().await,
+            TheHostQuietWindow::default_window()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_host_quiet_window_setter_rejects_degenerate_shapes() {
+        let service = new_service(temp_user_root()).await;
+        for (start, end) in [(720, 720), (1440, 500), (500, 1441), (1441, 0)] {
+            let error = service
+                .set_quiet_window(Some(TheHostQuietWindow {
+                    enabled: true,
+                    start_minute: start,
+                    end_minute: end,
+                }))
+                .await
+                .expect_err("a degenerate window must be rejected");
+            assert!(
+                format!("{error}").contains("quiet window"),
+                "rejection names the setting: {error}"
+            );
+        }
+        assert_eq!(service.stored_quiet_window().await, None);
+    }
+
+    #[tokio::test]
+    async fn the_host_quiet_window_rides_the_workboard_snapshot() {
+        let user_root = temp_user_root();
+        let service = new_service(user_root).await;
+
+        // Unwritten storage rides the wire as None: surfaces resolve the
+        // behavioral default themselves.
+        let snapshot = service.workboard_snapshot().await;
+        assert_eq!(snapshot.quiet_window, None);
+
+        let window = TheHostQuietWindow {
+            enabled: false,
+            start_minute: 0,
+            end_minute: 1440,
+        };
+        service
+            .set_quiet_window(Some(window.clone()))
+            .await
+            .expect("write window");
+        let snapshot = service.workboard_snapshot().await;
+        assert_eq!(snapshot.quiet_window, Some(window));
     }
 
     #[tokio::test]

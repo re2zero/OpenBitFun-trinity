@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{WorkCase, WorkCaseEvent, WorkCaseState, WorkItemState};
+use super::{TheHostQuietWindow, WorkCase, WorkCaseEvent, WorkCaseState, WorkItemState};
 
 /// Default cap for the newest-first event tail of a snapshot.
 pub const WORKBOARD_RECENT_EVENT_LIMIT: usize = 50;
@@ -38,6 +38,12 @@ pub struct WorkboardSnapshot {
     /// sort keeps ledger append order for equal timestamps.
     pub recent_events: Vec<WorkCaseEvent>,
     pub counts: WorkboardCounts,
+    /// The *stored* quiet window (R4 F batch): `None` is unwritten storage,
+    /// which surfaces read as the behavioral default (enabled 23:00–07:30).
+    /// Default resolution stays with the service read model so the wire
+    /// carries exactly what is on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_window: Option<TheHostQuietWindow>,
 }
 
 /// Derives the workboard snapshot from the ledger. Pure and deterministic.
@@ -93,6 +99,9 @@ pub fn workboard_snapshot(
         cases: sorted_cases,
         recent_events,
         counts,
+        // Pure derivation carries no settings; the service overrides this
+        // from the stored file when projecting for surfaces.
+        quiet_window: None,
     }
 }
 
