@@ -366,6 +366,11 @@ impl PathManager {
         self.user_the_host_dir().join("knowledge.json")
     }
 
+    /// Get the_host governance settings file: ~/.config/openbitfun/data/the_host/settings.json
+    pub fn the_host_settings_file(&self) -> PathBuf {
+        self.user_the_host_dir().join("settings.json")
+    }
+
     /// Get miniapps root directory: ~/.config/openbitfun/data/miniapps/
     pub fn miniapps_dir(&self) -> PathBuf {
         self.user_data_dir().join("miniapps")

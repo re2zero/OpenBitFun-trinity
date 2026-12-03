@@ -5,10 +5,12 @@ use crate::infrastructure::storage::{PersistenceService, StorageOptions};
 use crate::infrastructure::PathManager;
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use openbitfun_product_domains::the_host::{
-    parse_events_file_content, parse_knowledge_file_content, parse_standing_orders_file_content,
-    KnowledgeClaim, StandingOrder, TheHostCasesFile, TheHostEventsFile, TheHostKnowledgeFile,
+    parse_events_file_content, parse_knowledge_file_content, parse_settings_file_content,
+    parse_standing_orders_file_content, KnowledgeClaim, StandingOrder, TheHostCasesFile,
+    TheHostEventsFile, TheHostKnowledgeFile, TheHostQuietWindow, TheHostSettingsFile,
     TheHostStandingOrdersFile, WorkCase, WorkCaseEvent, THE_HOST_CASES_VERSION,
-    THE_HOST_EVENTS_VERSION, THE_HOST_KNOWLEDGE_VERSION, THE_HOST_STANDING_ORDERS_VERSION,
+    THE_HOST_EVENTS_VERSION, THE_HOST_KNOWLEDGE_VERSION, THE_HOST_SETTINGS_VERSION,
+    THE_HOST_STANDING_ORDERS_VERSION,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -48,6 +50,10 @@ impl TheHostCaseStore {
 
     fn knowledge_file_path(&self) -> PathBuf {
         self.path_manager.the_host_knowledge_file()
+    }
+
+    fn settings_file_path(&self) -> PathBuf {
+        self.path_manager.the_host_settings_file()
     }
 
     pub(super) async fn load(&self) -> OpenBitFunResult<TheHostCasesFile> {
@@ -171,6 +177,32 @@ impl TheHostCaseStore {
             .save_json("knowledge", &data, StorageOptions::default())
             .await
     }
+
+    /// Loads the governance settings; a missing file reads as the default
+    /// (unwritten storage), not as an error.
+    pub(super) async fn load_settings(&self) -> OpenBitFunResult<TheHostSettingsFile> {
+        let settings_file_path = self.settings_file_path();
+        if !settings_file_path.exists() {
+            return Ok(TheHostSettingsFile::default());
+        }
+
+        let content = fs::read_to_string(&settings_file_path)
+            .await
+            .map_err(|error| OpenBitFunError::service(format!("Failed to read file: {}", error)))?;
+
+        parse_settings_file_content(&content)
+            .map_err(|error| unsupported_settings_file(&settings_file_path, error))
+    }
+
+    /// Persists the governance settings wholesale.
+    pub(super) async fn save_settings(
+        &self,
+        settings: &TheHostSettingsFile,
+    ) -> OpenBitFunResult<()> {
+        self.persistence
+            .save_json("settings", settings, StorageOptions::default())
+            .await
+    }
 }
 
 fn unsupported_cases_file(cases_file_path: &Path, detail: impl AsRef<str>) -> OpenBitFunError {
@@ -207,6 +239,17 @@ fn unsupported_knowledge_file(
     OpenBitFunError::config(format!(
         "Unsupported the-host knowledge persistence format in {}: {}. The file was left unchanged; explicit data migration is required",
         knowledge_file_path.display(),
+        detail.as_ref()
+    ))
+}
+
+fn unsupported_settings_file(
+    settings_file_path: &Path,
+    detail: impl AsRef<str>,
+) -> OpenBitFunError {
+    OpenBitFunError::config(format!(
+        "Unsupported the-host settings persistence format in {}: {}. The file was left unchanged; explicit data migration is required",
+        settings_file_path.display(),
         detail.as_ref()
     ))
 }
@@ -327,6 +370,57 @@ mod tests {
         let id = generate_work_item_id(&case);
         assert!(id.starts_with("item_"));
         assert!(!case.work_items.iter().any(|item| item.id == id));
+    }
+
+    #[tokio::test]
+    async fn store_round_trips_settings_and_rejects_newer_versions() {
+        let user_root = std::env::temp_dir().join(format!(
+            "openbitfun_the_host_store_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path_manager = Arc::new(
+            crate::infrastructure::PathManager::with_user_root_for_tests(user_root.clone()),
+        );
+
+        let store = TheHostCaseStore::new(path_manager.clone())
+            .await
+            .expect("store creation must create the the_host dir");
+
+        // A missing settings file reads as unwritten storage, not an error.
+        let missing = store.load_settings().await.expect("missing settings");
+        assert_eq!(missing, TheHostSettingsFile::default());
+        assert_eq!(missing.quiet_window, None);
+
+        let settings = TheHostSettingsFile {
+            version: THE_HOST_SETTINGS_VERSION,
+            quiet_window: Some(TheHostQuietWindow {
+                enabled: true,
+                start_minute: 1380,
+                end_minute: 450,
+            }),
+        };
+        store.save_settings(&settings).await.expect("save settings");
+
+        let loaded = store.load_settings().await.expect("reload settings");
+        assert_eq!(loaded.version, THE_HOST_SETTINGS_VERSION);
+        assert_eq!(loaded.quiet_window, settings.quiet_window);
+
+        // A newer format is rejected loudly and the file is left unchanged.
+        let settings_path = path_manager.the_host_settings_file();
+        std::fs::write(&settings_path, r#"{"version": 99}"#).expect("write a newer settings file");
+        let error = store
+            .load_settings()
+            .await
+            .expect_err("a newer settings version must be rejected");
+        assert!(
+            format!("{error}").contains("left unchanged"),
+            "rejection names the migration contract: {error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).expect("file survives"),
+            r#"{"version": 99}"#,
+            "the rejected file is left unchanged"
+        );
     }
 
     #[tokio::test]

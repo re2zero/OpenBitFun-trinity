@@ -13,6 +13,7 @@ mod capability;
 mod ci;
 mod closure;
 mod knowledge;
+mod settings;
 mod workboard;
 pub use blacklist::{
     blacklist_deny_rules, default_blacklist_entries, enforced_blacklist_rules,
@@ -28,6 +29,9 @@ pub use knowledge::{
     parse_knowledge_file_content, KnowledgeClaim, KnowledgeReviewState, KnowledgeSource,
     KnowledgeSourceKind, TheHostKnowledgeFile, KNOWLEDGE_CONFIDENCE_MAX,
     THE_HOST_KNOWLEDGE_VERSION,
+};
+pub use settings::{
+    parse_settings_file_content, TheHostQuietWindow, TheHostSettingsFile, THE_HOST_SETTINGS_VERSION,
 };
 pub use workboard::{
     workboard_snapshot, WorkboardCounts, WorkboardSnapshot, WORKBOARD_RECENT_EVENT_LIMIT,
