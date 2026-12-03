@@ -2769,9 +2769,10 @@ fn the_host_overview_renders_status_strip_and_attention_queue(cx: &mut gpui_kit:
 
 /// T5 (M3 运行归因): an attributed session mounts the run header — the case
 /// chip, the trigger resolved from the run's own cron turn, the window from
-/// the turn clock, the dashed R1 identity placeholder, and the phase bar
-/// derived from the case's work items. A session the ledger never linked keeps
-/// the plain chat face (no header, no guessed attribution).
+/// the turn clock, the identity lane read from the run's stamped ledger
+/// events, and the phase bar derived from the case's work items. A session the
+/// ledger never linked keeps the plain chat face (no header, no guessed
+/// attribution).
 #[gpui_kit::test]
 fn session_run_header_renders_attribution_and_work_item_steps(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::test::TestWindowExt as _;
@@ -2834,6 +2835,8 @@ fn session_run_header_renders_attribution_and_work_item_steps(cx: &mut gpui_kit:
         "the-host-run-chip-trigger",
         "the-host-run-chip-window",
         "the-host-run-chip-identity",
+        "the-host-run-identity-subject",
+        "the-host-run-identity-focus",
         "the-host-run-stepper",
         "the-host-run-step-0",
         "the-host-run-step-1",
@@ -2853,6 +2856,15 @@ fn session_run_header_renders_attribution_and_work_item_steps(cx: &mut gpui_kit:
     assert!(
         window.debug_bounds("the-host-run-step-3").is_none(),
         "the step strip derives from the work items alone"
+    );
+    // The fixture stamps run-31's events with the identity contract version
+    // and the explicit unhashed marker; the header reads the ledger instead
+    // of owning a placeholder.
+    assert!(
+        window
+            .debug_bounds("the-host-run-identity-missing")
+            .is_none(),
+        "an identity-stamped run must not claim 未注入"
     );
 
     // An unlinked session keeps the plain chat face: no run header at all.
@@ -2875,6 +2887,68 @@ fn session_run_header_renders_attribution_and_work_item_steps(cx: &mut gpui_kit:
     assert!(
         window.debug_bounds("the-host-run-head").is_none(),
         "an unattributed session renders no run header"
+    );
+}
+
+/// T5: a run whose events predate the identity contract renders the explicit
+/// 「未注入」 lane instead of borrowing a subject version or inventing a hash.
+#[gpui_kit::test]
+fn run_head_identity_lane_says_missing_without_stamped_events(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    install_shell_globals(cx);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (shell, window) = cx.add_window_view(|window, cx| ShellWindow::new(tx, rx, window, cx));
+    window.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.apply_runtime_event(
+                RuntimeEvent::SessionOpened(crate::runtime::OpenedSession {
+                    reload: false,
+                    session_id: "run-31".into(),
+                    name: "legacy run".into(),
+                    agent_type: "Standard".into(),
+                    model_id: None,
+                    entries: vec![ChatEntry::User {
+                        text: "main 出现红色 CI".into(),
+                        turn_id: Some("cronjob_job-main-red_1764410000000".into()),
+                    }],
+                    busy: false,
+                    turn_times: HashMap::from([(
+                        "cronjob_job-main-red_1764410000000".to_string(),
+                        crate::runtime::TurnTimes {
+                            started_at_ms: Some(1_764_411_000_000),
+                            ended_at_ms: Some(1_764_412_800_000),
+                            duration_ms: None,
+                            cancelled: false,
+                        },
+                    )]),
+                }),
+                window,
+                cx,
+            );
+            // Simulate the legacy ledger: the run's events carry no identity.
+            for event in &mut shell.the_host.snapshot.recent_events {
+                if event.run_id.as_deref() == Some("run-31") {
+                    event.identity = None;
+                }
+            }
+            cx.notify();
+        });
+    });
+    window.simulate_resize(size(px(1200.), px(1600.)));
+    window.update(|window, cx| window.render_frame(cx));
+    let bounds = window
+        .debug_bounds("the-host-run-identity-missing")
+        .expect("an unstamped run says 未注入");
+    assert!(bounds.size.width > px(0.));
+    assert!(
+        window
+            .debug_bounds("the-host-run-identity-subject")
+            .is_none(),
+        "no identity event means no subject version to borrow"
+    );
+    assert!(
+        window.debug_bounds("the-host-run-identity-focus").is_none(),
+        "no identity event means no focus hash to invent"
     );
 }
 

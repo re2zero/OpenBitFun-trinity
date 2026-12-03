@@ -862,6 +862,20 @@ pub(crate) fn case_opened_by(case_id: &str, events: &[WorkCaseEvent]) -> Option<
         })
 }
 
+/// The subject identity the runtime chain stamped on this run's ledger
+/// events: the newest stamped event wins (the read model lists newest first).
+/// `None` means the run's events predate the identity contract or the chain
+/// has no stamp yet — the header says 「未注入」 and never borrows a version.
+pub(crate) fn run_subject_identity<'a>(
+    session_id: &str,
+    events: &'a [WorkCaseEvent],
+) -> Option<&'a openbitfun_product_domains::the_host::SubjectIdentity> {
+    events
+        .iter()
+        .filter(|event| event.run_id.as_deref() == Some(session_id))
+        .find_map(|event| event.identity.as_ref())
+}
+
 /// The case's linked draft PR: the newest `pull_request_linked` event detail.
 /// Appends win on equal timestamps, matching the ledger's append-only order.
 pub(crate) fn case_pull_request_url<'a>(
@@ -4348,6 +4362,38 @@ mod tests {
         assert_eq!(case_opened_by("C-3", &legacy), None);
         let unknown = vec![created_event("e-4", "C-4", 40, Some("opened by pulse"))];
         assert_eq!(case_opened_by("C-4", &unknown), None);
+    }
+
+    #[test]
+    fn run_subject_identity_reads_only_stamped_events_of_that_run() {
+        use openbitfun_product_domains::the_host::SubjectIdentity;
+
+        let stamped = WorkCaseEvent {
+            id: "e-stamped".to_string(),
+            case_id: "C-1".to_string(),
+            kind: WorkCaseEventKind::RunLinked,
+            at_ms: 10,
+            run_id: Some("run-a".to_string()),
+            detail: None,
+            identity: Some(SubjectIdentity::current_unhashed()),
+        };
+        let unstamped = WorkCaseEvent {
+            id: "e-plain".to_string(),
+            case_id: "C-1".to_string(),
+            kind: WorkCaseEventKind::Note,
+            at_ms: 11,
+            run_id: Some("run-b".to_string()),
+            detail: None,
+            identity: None,
+        };
+        let events = vec![unstamped, stamped];
+        let identity = run_subject_identity("run-a", &events).expect("stamped run has identity");
+        assert_eq!(identity.version, 1);
+        assert_eq!(identity.focus_hash, "unhashed");
+        // A run whose events carry no stamp stays explicitly absent, and an
+        // unknown run never borrows another run's identity.
+        assert_eq!(run_subject_identity("run-b", &events), None);
+        assert_eq!(run_subject_identity("run-missing", &events), None);
     }
 
     #[test]

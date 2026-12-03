@@ -1088,8 +1088,9 @@ impl ShellWindow {
     /// Everything here is a ledger or session-clock fact: the trigger comes
     /// from the run's own first turn id (a cron turn maps to its standing
     /// order), the window from the session's turn clocks (falling back to the
-    /// ledger's run-link time), and the steps from the work-item states. The
-    /// subject/focus identity stays a dashed R1 placeholder.
+    /// ledger's run-link time), the identity from the subject stamps on the
+    /// run's events, and the steps from the work-item states. Events that
+    /// predate the identity contract render 「未注入」 instead of a guess.
     pub(super) fn render_run_head(
         &self,
         session_id: &str,
@@ -1266,21 +1267,70 @@ impl ShellWindow {
                 text.the_host_run_window_label.clone(),
                 window_text,
             ))
-            // R1 identity placeholder: dashed, muted, and explicitly out of
-            // scope — the contract has no subject version / focus hash yet.
+            // Identity lane: the subject contract version and the focus hash
+            // are stamped on the run's ledger events by the runtime chain. An
+            // older run whose events predate the contract says 「未注入」 — it
+            // never borrows a version or invents a hash.
             .child(
-                div()
-                    .debug_selector(|| "the-host-run-chip-identity".to_string())
-                    .flex_shrink_0()
-                    .px_2()
-                    .py_0p5()
-                    .rounded(cx.theme().radius)
-                    .border_1()
-                    .border_dashed()
-                    .border_color(cx.theme().border)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(text.the_host_run_identity_placeholder.clone()),
+                match crate::the_host::run_subject_identity(
+                    session_id,
+                    &self.the_host.snapshot.recent_events,
+                ) {
+                    Some(identity) => div()
+                        .debug_selector(|| "the-host-run-chip-identity".to_string())
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(chip(
+                            "the-host-run-identity-subject",
+                            text.the_host_run_subject_label.clone(),
+                            format!("v{}", identity.version),
+                        ))
+                        .child(
+                            div()
+                                .debug_selector(|| "the-host-run-identity-focus".to_string())
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(cx.theme().radius)
+                                .bg(cx.theme().muted)
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(text.the_host_run_focus_label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_color(cx.theme().foreground)
+                                        .child(identity.focus_hash.clone()),
+                                ),
+                        ),
+                    None => div()
+                        .debug_selector(|| "the-host-run-chip-identity".to_string())
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .debug_selector(|| "the-host-run-identity-missing".to_string())
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(cx.theme().radius)
+                                .border_1()
+                                .border_dashed()
+                                .border_color(cx.theme().border)
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(text.the_host_run_identity_missing.clone()),
+                        ),
+                },
             );
 
         // Phase bar: one step per work item, in ledger order. The marks keep
