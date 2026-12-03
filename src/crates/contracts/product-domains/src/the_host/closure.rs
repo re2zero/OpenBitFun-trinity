@@ -87,6 +87,7 @@ mod tests {
                 .collect(),
             run_ids: Vec::new(),
             standing_order_id: None,
+            budget: None,
             created_at_ms: 1,
             updated_at_ms: 2,
             revision: 0,

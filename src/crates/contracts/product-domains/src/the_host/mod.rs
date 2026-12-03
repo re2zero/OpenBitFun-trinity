@@ -140,6 +140,73 @@ pub struct WorkItem {
     pub verified_at_ms: Option<i64>,
 }
 
+/// Default warning threshold (percent of `max_turns`) of a case budget.
+///
+/// Used when a [`CaseBudget`] object omits `warnAtPct`, and by the settings
+/// projection as the initial configurable threshold.
+pub const CASE_BUDGET_DEFAULT_WARN_AT_PCT: u8 = 80;
+
+fn default_warn_at_pct() -> u8 {
+    CASE_BUDGET_DEFAULT_WARN_AT_PCT
+}
+
+/// Advisory run budget of one work case.
+///
+/// The budget is warn-only by owner decision (2026-12-03): reaching the
+/// warning threshold or the limit never moves the case to `Blocked`; the host
+/// service records a warning event and the boundary page shows the state.
+/// Usage is derived from the runs attributed to the case, not stored here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaseBudget {
+    /// Turn (= run) allowance. A zero allowance is degenerate; writers should
+    /// reject it instead of persisting it.
+    pub max_turns: u32,
+    /// Warning threshold as a percentage of `max_turns`. Defaults to
+    /// [`CASE_BUDGET_DEFAULT_WARN_AT_PCT`] when absent.
+    #[serde(default = "default_warn_at_pct")]
+    pub warn_at_pct: u8,
+}
+
+/// Advisory status of a case budget at a given turn count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseBudgetStatus {
+    /// Usage is below the warning threshold.
+    Within,
+    /// Usage reached the warning threshold but the budget is not used up.
+    Warning,
+    /// Usage reached the whole allowance. Advisory only: never blocks.
+    Exceeded,
+}
+
+impl CaseBudget {
+    /// Percent of the allowance consumed by `turns_used`, rounded down. A
+    /// zero allowance reports 100 so a degenerate budget reads as used up.
+    pub fn used_pct(&self, turns_used: u32) -> u32 {
+        if self.max_turns == 0 {
+            return 100;
+        }
+        let pct = (u64::from(turns_used) * 100) / u64::from(self.max_turns);
+        pct.min(u64::from(u32::MAX)) as u32
+    }
+
+    /// Budget status at `turns_used`.
+    ///
+    /// `Exceeded` means the allowance is used up (`turns_used >= max_turns`);
+    /// it is still advisory and never blocks the case. A zero allowance is
+    /// degenerate and reports `Exceeded` from the start.
+    pub fn status(&self, turns_used: u32) -> CaseBudgetStatus {
+        if self.max_turns == 0 || turns_used >= self.max_turns {
+            CaseBudgetStatus::Exceeded
+        } else if turns_used > 0 && self.used_pct(turns_used) >= u32::from(self.warn_at_pct) {
+            CaseBudgetStatus::Warning
+        } else {
+            CaseBudgetStatus::Within
+        }
+    }
+}
+
 /// A durable unit of responsibility owned by the the_host subject.
 ///
 /// A case outlives sessions: runs (= sessions) come and go, while the case
@@ -164,6 +231,11 @@ pub struct WorkCase {
     /// Standing-order cron job id that keeps producing runs for this case.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing_order_id: Option<String>,
+    /// Advisory run budget. This field postdates the first ledger format:
+    /// old cases read back as `None`, and `None` is not serialized, so old
+    /// readers that do not know the key keep parsing untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<CaseBudget>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     /// Monotonic per-case revision for optimistic read models.
@@ -620,7 +692,104 @@ mod tests {
         assert!(case.work_items.is_empty());
         assert!(case.run_ids.is_empty());
         assert_eq!(case.standing_order_id, None);
+        assert_eq!(case.budget, None);
         assert_eq!(case.revision, 0);
+    }
+
+    #[test]
+    fn the_host_case_budget_round_trips_camel_case_json() {
+        let budget = CaseBudget {
+            max_turns: 12,
+            warn_at_pct: 75,
+        };
+        let json = serde_json::to_value(&budget).expect("serialize");
+        assert_eq!(json["maxTurns"], 12);
+        assert_eq!(json["warnAtPct"], 75);
+        let parsed: CaseBudget = serde_json::from_value(json).expect("round trip");
+        assert_eq!(parsed, budget);
+
+        // A budget object without warnAtPct falls back to the default
+        // threshold instead of breaking old or partial writers.
+        let partial: CaseBudget =
+            serde_json::from_str(r#"{"maxTurns": 8}"#).expect("partial budget must parse");
+        assert_eq!(partial.max_turns, 8);
+        assert_eq!(partial.warn_at_pct, CASE_BUDGET_DEFAULT_WARN_AT_PCT);
+        assert_eq!(CASE_BUDGET_DEFAULT_WARN_AT_PCT, 80);
+    }
+
+    #[test]
+    fn the_host_legacy_case_without_budget_still_parses_and_none_is_not_serialized() {
+        let file = parse_cases_file_content(&format!(
+            r#"{{"version": {THE_HOST_CASES_VERSION}, "cases": [{CURRENT_CASE_JSON}]}}"#
+        ))
+        .expect("legacy case without budget must stay readable");
+        assert_eq!(file.cases[0].budget, None);
+
+        let json = serde_json::to_value(&file).expect("serialize");
+        assert!(
+            json["cases"][0].get("budget").is_none(),
+            "None must not serialize a budget key, so old readers stay compatible"
+        );
+
+        // A case with a budget round trips the optional field.
+        let mut case = file.cases[0].clone();
+        case.budget = Some(CaseBudget {
+            max_turns: 6,
+            warn_at_pct: 60,
+        });
+        let json = serde_json::to_value(&case).expect("serialize");
+        assert_eq!(json["budget"]["maxTurns"], 6);
+        assert_eq!(json["budget"]["warnAtPct"], 60);
+        let parsed: WorkCase = serde_json::from_value(json).expect("round trip");
+        assert_eq!(parsed, case);
+    }
+
+    #[test]
+    fn the_host_case_budget_status_covers_thresholds_without_blocking() {
+        let budget = CaseBudget {
+            max_turns: 10,
+            warn_at_pct: 80,
+        };
+        assert_eq!(budget.used_pct(0), 0);
+        assert_eq!(budget.used_pct(8), 80);
+        assert_eq!(budget.used_pct(12), 120);
+        assert_eq!(budget.status(0), CaseBudgetStatus::Within);
+        assert_eq!(budget.status(7), CaseBudgetStatus::Within);
+        assert_eq!(budget.status(8), CaseBudgetStatus::Warning);
+        assert_eq!(budget.status(9), CaseBudgetStatus::Warning);
+        assert_eq!(budget.status(10), CaseBudgetStatus::Exceeded);
+        assert_eq!(budget.status(11), CaseBudgetStatus::Exceeded);
+
+        // The status is advisory: no blocked variant exists on the wire.
+        assert_eq!(
+            serde_json::to_value(CaseBudgetStatus::Within).expect("serialize"),
+            serde_json::json!("within")
+        );
+        assert_eq!(
+            serde_json::to_value(CaseBudgetStatus::Warning).expect("serialize"),
+            serde_json::json!("warning")
+        );
+        assert_eq!(
+            serde_json::to_value(CaseBudgetStatus::Exceeded).expect("serialize"),
+            serde_json::json!("exceeded")
+        );
+
+        // A zero threshold warns from the first attributed run, not from an
+        // empty case.
+        let first_turn_warns = CaseBudget {
+            max_turns: 5,
+            warn_at_pct: 0,
+        };
+        assert_eq!(first_turn_warns.status(0), CaseBudgetStatus::Within);
+        assert_eq!(first_turn_warns.status(1), CaseBudgetStatus::Warning);
+
+        // A degenerate zero allowance reads as used up from the start.
+        let zero_allowance = CaseBudget {
+            max_turns: 0,
+            warn_at_pct: 80,
+        };
+        assert_eq!(zero_allowance.used_pct(0), 100);
+        assert_eq!(zero_allowance.status(0), CaseBudgetStatus::Exceeded);
     }
 
     #[test]
@@ -714,6 +883,7 @@ mod tests {
             work_items: items,
             run_ids: Vec::new(),
             standing_order_id: None,
+            budget: None,
             created_at_ms: 1,
             updated_at_ms: 2,
             revision: 0,

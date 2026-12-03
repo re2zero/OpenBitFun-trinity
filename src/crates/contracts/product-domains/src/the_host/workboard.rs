@@ -111,6 +111,7 @@ mod tests {
             work_items: Vec::new(),
             run_ids: Vec::new(),
             standing_order_id: None,
+            budget: None,
             created_at_ms: 1,
             updated_at_ms,
             revision,

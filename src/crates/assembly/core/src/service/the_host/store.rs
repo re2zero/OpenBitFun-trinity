@@ -240,6 +240,7 @@ mod tests {
             work_items: Vec::new(),
             run_ids: Vec::new(),
             standing_order_id: None,
+            budget: None,
             created_at_ms,
             updated_at_ms: created_at_ms,
             revision: 0,
