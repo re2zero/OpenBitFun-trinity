@@ -901,6 +901,13 @@ impl TheHostService {
             .await
     }
 
+    /// The full event ledger in append order, for exports. The snapshot's
+    /// `recent_events` is a capped projection (newest first); an audit export
+    /// needs every fact, so this hands out the uncapped append-order tail.
+    pub async fn all_events(&self) -> Vec<WorkCaseEvent> {
+        self.events.read().await.clone()
+    }
+
     /// Distills the current append-only ledger log into the knowledge base.
     ///
     /// Idempotent: structural bookkeeping and advisory budget notes are

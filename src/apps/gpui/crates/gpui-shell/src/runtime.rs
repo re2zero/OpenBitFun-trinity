@@ -346,6 +346,9 @@ pub(crate) enum RuntimeEvent {
     /// page shows the reason instead of dropping the failure. The ledger is
     /// unchanged, so the message stays visible until the next action.
     TheHostActionFailed(String),
+    /// The audit-stream export finished and the JSONL file is at `path`
+    /// (R4 E batch). The page shows the destination on the audit card.
+    TheHostAuditExported { path: String },
     /// Files-tab results for the global search page (M16).
     SearchContent {
         hits: Vec<openbitfun_core::service::search::WorkspaceSearchHit>,
@@ -1653,6 +1656,64 @@ impl RuntimeHandle {
     pub(crate) fn set_the_host_on_duty(&self, enabled: bool) {
         self.the_host.set_on_duty(enabled);
         tracing::info!("TheHost repair loop on duty={enabled}");
+    }
+
+    /// Writes the full the-host event ledger to `Downloads` as JSONL (R4 E
+    /// batch): the audit stream card's 导出 action. The snapshot's tail is a
+    /// capped projection, so the export reads the uncapped ledger through the
+    /// service instead. A failure lands on the page banner; a success comes
+    /// back as [`RuntimeEvent::TheHostAuditExported`] with the destination.
+    pub(crate) fn the_host_export_audit(&self, tx: mpsc::UnboundedSender<RuntimeEvent>) {
+        self.tokio.spawn(async move {
+            let Some(service) = openbitfun_core::service::the_host::get_global_the_host_service()
+            else {
+                let _ = tx.send(RuntimeEvent::TheHostActionFailed(
+                    "audit export: the host service is not initialized".to_string(),
+                ));
+                return;
+            };
+            let events = service.all_events().await;
+            let mut body = String::new();
+            let mut lines = 0usize;
+            for event in &events {
+                match serde_json::to_string(event) {
+                    Ok(line) => {
+                        body.push_str(&line);
+                        body.push('\n');
+                        lines += 1;
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            "Audit export dropped unparsable event {}: {error}",
+                            event.id
+                        );
+                    }
+                }
+            }
+            let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+            let base = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .map(|home| std::path::PathBuf::from(home).join("Downloads"))
+                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let path = base.join(format!("openbitfun-the-host-audit-{stamp}.jsonl"));
+            match tokio::fs::write(&path, body).await {
+                Ok(()) => {
+                    tracing::info!(
+                        "TheHost audit exported: events={lines} path={}",
+                        path.display()
+                    );
+                    let _ = tx.send(RuntimeEvent::TheHostAuditExported {
+                        path: path.display().to_string(),
+                    });
+                }
+                Err(error) => {
+                    tracing::error!("Failed to write audit export {}: {error}", path.display());
+                    let _ = tx.send(RuntimeEvent::TheHostActionFailed(format!(
+                        "audit export: {error}"
+                    )));
+                }
+            }
+        });
     }
 
     /// Enables or disables one managed standing order's cron job, then

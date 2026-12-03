@@ -181,6 +181,14 @@ const FIXTURE_SNAPSHOT: &str = r#"{
   ],
   "recentEvents": [
     {
+      "id": "e-15",
+      "caseId": "CASE-0007",
+      "kind": "note",
+      "atMs": 1764417000000,
+      "detail": "next action set: 重跑受影响包并定位首个失败用例 (by host)",
+      "identity": { "version": 1, "focusHash": "unhashed" }
+    },
+    {
       "id": "e-5",
       "caseId": "CASE-0007",
       "kind": "state_changed",
@@ -891,6 +899,9 @@ pub(crate) struct TheHostPageState {
     /// not change, so the banner stays visible until the owner acts again; a
     /// snapshot does not clear it (the failure is still the last word).
     pub action_error: Option<String>,
+    /// The destination of the last audit export (R4 E batch). Stays visible
+    /// so the owner can find the file; the next export replaces it.
+    pub exported_path: Option<String>,
 }
 
 impl TheHostPageState {
@@ -947,6 +958,7 @@ impl Default for TheHostPageState {
                 .expect("embedded the-host fixture skill slots are valid JSON"),
             live: false,
             action_error: None,
+            exported_path: None,
         }
     }
 }
@@ -4062,10 +4074,10 @@ fn render_blacklist(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpu
 
 /// The boundary page body: the three semantic zones (11-29 decision copy),
 /// the moved-in danger-operation blacklist, the ledger event tail as the audit
-/// stream (blacklist hits carry their audit number), and the R4 planning card.
+/// stream (lane badges + 导出), and the budget/quiet-hours card.
 fn render_boundary_body(
     state: &TheHostPageState,
-    _view: WeakEntity<ShellWindow>,
+    view: WeakEntity<ShellWindow>,
     text: &ShellText,
     cx: &App,
 ) -> gpui_kit::AnyElement {
@@ -4077,7 +4089,7 @@ fn render_boundary_body(
         .gap_3()
         .child(render_zones(text, cx))
         .child(render_blacklist(state, text, cx))
-        .child(render_audit_stream(state, text, cx))
+        .child(render_audit_stream(state, view, text, cx))
         .child(render_budget_card(state, text, cx))
         .into_any_element()
 }
@@ -4224,11 +4236,69 @@ fn render_zones(text: &ShellText, cx: &App) -> gpui_kit::AnyElement {
 /// the safety page stays scannable.
 const AUDIT_STREAM_LIMIT: usize = 20;
 
+/// Which governance lane an audited action belongs to. Derived from the event
+/// itself — the eight contract kinds and the audit-note detail prefixes carry
+/// the category, so no new contract field is needed (R4 E batch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuditCategory {
+    /// A blacklist hit: the hard stop and its audit number.
+    Blacklist,
+    /// An owner decision ("(by owner)" / "opened by owner"): done, reported.
+    Report,
+    /// A host-side action (loop transitions, verifier stamps, budget facts).
+    Host,
+}
+
+impl AuditCategory {
+    fn label(self, text: &ShellText) -> &str {
+        match self {
+            AuditCategory::Blacklist => &text.the_host_audit_cat_blacklist,
+            AuditCategory::Report => &text.the_host_audit_cat_report,
+            AuditCategory::Host => &text.the_host_audit_cat_host,
+        }
+    }
+
+    fn tone(self) -> CaseStateTone {
+        match self {
+            AuditCategory::Blacklist => CaseStateTone::Danger,
+            AuditCategory::Report => CaseStateTone::Info,
+            AuditCategory::Host => CaseStateTone::Muted,
+        }
+    }
+
+    fn selector(self) -> &'static str {
+        match self {
+            AuditCategory::Blacklist => "the-host-audit-cat-blacklist",
+            AuditCategory::Report => "the-host-audit-cat-report",
+            AuditCategory::Host => "the-host-audit-cat-host",
+        }
+    }
+}
+
+/// The governance lane of one ledger event. Owner attribution is read from
+/// the same detail suffixes the ledger already writes ("(by owner)",
+/// "opened by owner"); everything else is a host-side action, and a
+/// blacklist hit is always the hard-stop lane.
+fn audit_category(event: &WorkCaseEvent) -> AuditCategory {
+    if event.kind == WorkCaseEventKind::BlacklistHit {
+        return AuditCategory::Blacklist;
+    }
+    let detail = event.detail.as_deref().unwrap_or("");
+    if detail.contains("(by owner)") || detail.contains("opened by owner") {
+        AuditCategory::Report
+    } else {
+        AuditCategory::Host
+    }
+}
+
 /// The audit stream: the ledger's newest-first event tail. Every row is a
-/// fact ("事件即审计"); a `blacklist_hit` row additionally names the entry's
-/// audit number — the event id the core audit wrote (`evt_xxxx`).
+/// fact ("事件即审计") tagged with its governance lane; a `blacklist_hit` row
+/// additionally names the entry's audit number — the event id the core audit
+/// wrote (`evt_xxxx`). The 导出 button dumps the uncapped ledger to a JSONL
+/// file in Downloads (live only).
 fn render_audit_stream(
     state: &TheHostPageState,
+    view: WeakEntity<ShellWindow>,
     text: &ShellText,
     cx: &App,
 ) -> gpui_kit::AnyElement {
@@ -4238,17 +4308,42 @@ fn render_audit_stream(
         .iter()
         .take(AUDIT_STREAM_LIMIT)
         .collect();
-    let tags = div()
+    let export_view = view.clone();
+    let export_button = Button::new("the-host-audit-export")
+        .debug_selector(|| "the-host-audit-export".to_string())
+        .label(text.the_host_audit_export.clone())
+        .small()
+        .disabled(!state.live)
+        .on_click(move |_, _, cx| {
+            let Some(shell) = export_view.upgrade() else {
+                return;
+            };
+            shell.update(cx, |shell, cx| {
+                shell.the_host.action_error = None;
+                if let Some(handle) = crate::runtime::runtime_handle() {
+                    handle.the_host_export_audit(shell.event_tx.clone());
+                }
+                cx.notify();
+            });
+        });
+    let mut tags = div()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap_1()
-        .child(badge(text.the_host_audit_r0.clone(), cx.theme().info, cx))
-        .child(badge(
-            text.the_host_audit_r4.clone(),
-            cx.theme().muted_foreground,
+        .child(export_button);
+    for category in [
+        AuditCategory::Blacklist,
+        AuditCategory::Report,
+        AuditCategory::Host,
+    ] {
+        tags = tags.child(badge(
+            category.label(text).to_string(),
+            category.tone().color(cx),
             cx,
         ));
+    }
     let card = scene_card("the-host-audit", cx).child(scene_card_head(
         format!("{} ({})", text.the_host_audit_title, events.len()),
         Some(text.the_host_audit_desc.clone()),
@@ -4270,12 +4365,59 @@ fn render_audit_stream(
                         .child(text.the_host_audit_empty.clone()),
                 ),
         );
+    } else if !state.live {
+        rows = rows.child(
+            scene_card_row(false, cx)
+                .debug_selector(|| "the-host-audit-fixture-gate".to_string())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_audit_fixture_gate.clone()),
+                ),
+        );
+    }
+    if let Some(path) = state.exported_path.as_ref() {
+        let path_text = path.clone();
+        rows = rows.child(
+            scene_card_row(false, cx)
+                .debug_selector(|| "the-host-audit-exported".to_string())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().info)
+                                .child(text.the_host_audit_exported.clone()),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| "the-host-audit-exported-path".to_string())
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .child(path_text),
+                        ),
+                ),
+        );
     }
     for (index, event) in events.iter().enumerate() {
         let selector = format!("the-host-audit-{}", event.id);
         let tone = event_kind_tone(event.kind).color(cx);
         let kind_label = event_kind_label(event.kind, text).to_string();
         let hit = event.kind == WorkCaseEventKind::BlacklistHit;
+        let category = audit_category(event);
+        // The lane badge is scoped per event: several rows share a lane, and
+        // duplicate debug ids crash the accessibility audit in debug builds.
+        let cat_selector = format!("{}-{}", category.selector(), event.id);
+        let cat_label = category.label(text).to_string();
+        let cat_tone = category.tone().color(cx);
         let mut meta = div()
             .flex()
             .flex_row()
@@ -4363,6 +4505,12 @@ fn render_audit_stream(
                                 .child(crate::tasks::format_occurrence_datetime(event.at_ms)),
                         )
                         .child(div().flex_shrink_0().child(badge(kind_label, tone, cx)))
+                        .child(
+                            div()
+                                .debug_selector(move || cat_selector.clone())
+                                .flex_shrink_0()
+                                .child(badge(cat_label, cat_tone, cx)),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -4758,8 +4906,9 @@ mod tests {
                     .is_some_and(|detail| detail.ends_with("/pull/3820"))
         }));
         // The fixture exercises every one of the eight contract event kinds, so
-        // the detail timeline has a badge for each without inventing rows.
-        assert_eq!(state.snapshot.recent_events.len(), 14);
+        // the detail timeline has a badge for each without inventing rows
+        // (e-15 seeds the E-batch audit-note lane).
+        assert_eq!(state.snapshot.recent_events.len(), 15);
         let kinds: std::collections::BTreeSet<&str> = state
             .snapshot
             .recent_events
@@ -4905,6 +5054,66 @@ mod tests {
         assert_eq!(event_kind_tone(BlacklistHit), CaseStateTone::Danger);
         assert_eq!(event_kind_tone(PullRequestLinked), CaseStateTone::Info);
         assert_eq!(event_kind_tone(Note), CaseStateTone::Muted);
+    }
+
+    /// The governance lane derives from the event itself: kind first, then
+    /// the owner attribution the ledger detail already carries. No detail
+    /// means host lane (structural facts are host actions), never a guess.
+    #[test]
+    fn audit_categories_cover_the_ledger_kinds_and_owner_details() {
+        let event = |kind: WorkCaseEventKind, detail: Option<&str>| WorkCaseEvent {
+            id: "e-1".to_string(),
+            case_id: "CASE-1".to_string(),
+            kind,
+            at_ms: 0,
+            run_id: None,
+            detail: detail.map(|detail| detail.to_string()),
+            identity: None,
+        };
+        assert_eq!(
+            audit_category(&event(
+                WorkCaseEventKind::BlacklistHit,
+                Some("rm -rf denied")
+            )),
+            AuditCategory::Blacklist,
+            "a blacklist hit is the hard-stop lane even with owner words"
+        );
+        for (kind, detail) in [
+            (
+                WorkCaseEventKind::Note,
+                "next action set: await draft PR (by owner)",
+            ),
+            (WorkCaseEventKind::Created, "opened by owner"),
+            (
+                WorkCaseEventKind::StateChanged,
+                "proposed -> active (by owner)",
+            ),
+        ] {
+            assert_eq!(
+                audit_category(&event(kind, Some(detail))),
+                AuditCategory::Report,
+                "owner attribution reports: {detail}"
+            );
+        }
+        for (kind, detail) in [
+            (WorkCaseEventKind::Created, Some("opened by host")),
+            (
+                WorkCaseEventKind::Note,
+                Some("budget set: 0/4 turns, warn at 50%"),
+            ),
+            (WorkCaseEventKind::Note, None),
+            (WorkCaseEventKind::ItemVerified, Some("cargo test passed")),
+            (WorkCaseEventKind::RunLinked, None),
+        ] {
+            assert_eq!(
+                audit_category(&event(kind, detail)),
+                AuditCategory::Host,
+                "host-side actions stay the host lane: {kind:?} {detail:?}"
+            );
+        }
+        assert_eq!(AuditCategory::Blacklist.tone(), CaseStateTone::Danger);
+        assert_eq!(AuditCategory::Report.tone(), CaseStateTone::Info);
+        assert_eq!(AuditCategory::Host.tone(), CaseStateTone::Muted);
     }
 
     #[test]

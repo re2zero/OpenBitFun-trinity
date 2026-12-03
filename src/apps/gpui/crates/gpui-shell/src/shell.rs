@@ -2098,6 +2098,10 @@ impl ShellWindow {
                     self.list_sync_append(&session_id, cx);
                 }
             }
+            RuntimeEvent::TheHostAuditExported { path } => {
+                self.the_host.exported_path = Some(path);
+                cx.notify();
+            }
             RuntimeEvent::SessionUsage(summary) => {
                 self.usage_report = Some(summary);
                 let view = cx.entity().downgrade();
