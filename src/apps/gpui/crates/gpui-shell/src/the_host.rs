@@ -31,9 +31,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::{div, prelude::*, px, App, FontWeight, IntoElement, SharedString, WeakEntity};
 use openbitfun_product_domains::the_host::{
-    default_blacklist_entries, BlacklistEntry, BlacklistKind, MainCiSignal, MainCiState,
-    StandingOrder, WorkCase, WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState,
-    WorkItemState, WorkboardSnapshot,
+    default_blacklist_entries, BlacklistEntry, BlacklistKind, CaseBudgetStatus, MainCiSignal,
+    MainCiState, StandingOrder, WorkCase, WorkCaseActor, WorkCaseEvent, WorkCaseEventKind,
+    WorkCaseState, WorkItemState, WorkboardSnapshot, CASE_BUDGET_DEFAULT_WARN_AT_PCT,
 };
 
 use crate::shell::{brand_empty_card, scene_card, scene_card_head, scene_card_row, ShellWindow};
@@ -66,6 +66,7 @@ const FIXTURE_SNAPSHOT: &str = r#"{
         { "id": "w3", "title": "创建 draft PR", "state": "pending" }
       ],
       "runIds": ["run-31"],
+      "budget": { "maxTurns": 3, "warnAtPct": 50 },
       "standingOrderId": "so-main-red",
       "createdAtMs": 1764409200000,
       "updatedAtMs": 1764416400000,
@@ -94,6 +95,7 @@ const FIXTURE_SNAPSHOT: &str = r#"{
         }
       ],
       "runIds": ["run-32"],
+      "budget": { "maxTurns": 2, "warnAtPct": 50 },
       "createdAtMs": 1764300000000,
       "updatedAtMs": 1764414000000,
       "revision": 6
@@ -130,6 +132,7 @@ const FIXTURE_SNAPSHOT: &str = r#"{
         }
       ],
       "runIds": ["run-29", "run-30"],
+      "budget": { "maxTurns": 2, "warnAtPct": 80 },
       "createdAtMs": 1764240000000,
       "updatedAtMs": 1764340200000,
       "revision": 14
@@ -168,6 +171,7 @@ const FIXTURE_SNAPSHOT: &str = r#"{
         }
       ],
       "runIds": ["run-24"],
+      "budget": { "maxTurns": 4, "warnAtPct": 80 },
       "createdAtMs": 1764067200000,
       "updatedAtMs": 1764153600000,
       "revision": 21
@@ -3557,7 +3561,7 @@ fn render_boundary_body(
         .child(render_zones(text, cx))
         .child(render_blacklist(state, text, cx))
         .child(render_audit_stream(state, text, cx))
-        .child(render_budget_card(text, cx))
+        .child(render_budget_card(state, text, cx))
         .into_any_element()
 }
 
@@ -3858,10 +3862,56 @@ fn render_audit_stream(
     card.child(rows).into_any_element()
 }
 
-/// The R4 planning card: budget and quiet hours are placeholders (the
-/// contract carries neither yet), while the stop means row names what really
-/// stops the loop today.
-fn render_budget_card(text: &ShellText, cx: &App) -> gpui_kit::AnyElement {
+/// One case's advisory budget facts: usage is the number of runs attributed
+/// to the case (the service's derivation, not a stored counter) and status is
+/// the contract's own threshold math. Cases without a budget are absent from
+/// the projection — no budget is not a zero budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CaseBudgetFacts<'a> {
+    pub case_id: &'a str,
+    pub title: &'a str,
+    pub max_turns: u32,
+    pub warn_at_pct: u8,
+    pub used_turns: u32,
+    pub used_pct: u32,
+    pub status: CaseBudgetStatus,
+}
+
+/// Projects the snapshot's budgeted cases in snapshot order (newest-updated
+/// first). Pure so the card's derivation is unit-testable without a frame; the
+/// component test pins the rendered selectors on the same facts.
+pub(crate) fn case_budget_facts(cases: &[WorkCase]) -> Vec<CaseBudgetFacts<'_>> {
+    cases
+        .iter()
+        .filter_map(|case| {
+            let budget = case.budget.as_ref()?;
+            let used_turns = case.run_ids.len() as u32;
+            Some(CaseBudgetFacts {
+                case_id: case.id.as_str(),
+                title: case.title.as_str(),
+                max_turns: budget.max_turns,
+                warn_at_pct: budget.warn_at_pct,
+                used_turns,
+                used_pct: budget.used_pct(used_turns),
+                status: budget.status(used_turns),
+            })
+        })
+        .collect()
+}
+
+/// The boundary budget card: each case that carries a budget renders its
+/// usage (attributed runs), allowance, threshold, and advisory status; cases
+/// without a budget are counted, never drawn as zero usage. Below the rows the
+/// card projects the contract's default threshold — the value new budgets
+/// start from — while quiet hours stay an explicit plan note (not contracted).
+fn render_budget_card(
+    state: &TheHostPageState,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::AnyElement {
+    let facts = case_budget_facts(&state.snapshot.cases);
+    let unbudgeted = state.snapshot.cases.len() - facts.len();
+
     let row =
         |label: &str, value: &str, divider: bool, extra: Option<gpui_kit::AnyElement>, cx: &App| {
             scene_card_row(divider, cx).child(
@@ -3895,28 +3945,214 @@ fn render_budget_card(text: &ShellText, cx: &App) -> gpui_kit::AnyElement {
                     .children(extra),
             )
         };
-    scene_card("the-host-budget", cx)
-        .child(scene_card_head(
-            text.the_host_budget_title.clone(),
-            Some(text.the_host_budget_desc.clone()),
-            Some(
-                div()
-                    .child(badge(
-                        text.the_host_budget_plan.clone(),
-                        cx.theme().muted_foreground,
-                        cx,
-                    ))
-                    .into_any_element(),
+
+    let mut card = scene_card("the-host-budget", cx).child(scene_card_head(
+        text.the_host_budget_title.clone(),
+        Some(text.the_host_budget_desc.clone()),
+        Some(
+            badge(
+                text.the_host_budget_warn_only.clone(),
+                cx.theme().warning,
+                cx,
+            )
+            .into_any_element(),
+        ),
+        cx,
+    ));
+
+    if facts.is_empty() {
+        card = card.child(
+            scene_card_row(false, cx)
+                .debug_selector(|| "the-host-budget-empty".to_string())
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_budget_empty.clone()),
+                ),
+        );
+    }
+    for (index, fact) in facts.iter().enumerate() {
+        let case_selector = format!("the-host-budget-case-{}", fact.case_id);
+        let usage_selector = format!("the-host-budget-usage-{}", fact.case_id);
+        let threshold_selector = format!("the-host-budget-threshold-{}", fact.case_id);
+        let status_selector = format!("the-host-budget-status-{}", fact.case_id);
+        let (status_label, status_tone) = match fact.status {
+            CaseBudgetStatus::Within => (
+                text.the_host_budget_status_within.clone(),
+                CaseStateTone::Success,
             ),
-            cx,
-        ))
-        .child(row(
-            &text.the_host_budget_case,
-            &text.the_host_budget_case_value,
-            false,
-            None,
-            cx,
-        ))
+            CaseBudgetStatus::Warning => (
+                text.the_host_budget_status_warning.clone(),
+                CaseStateTone::Warning,
+            ),
+            CaseBudgetStatus::Exceeded => (
+                text.the_host_budget_status_exceeded.clone(),
+                CaseStateTone::Danger,
+            ),
+        };
+        card = card.child(
+            scene_card_row(index > 0, cx)
+                .debug_selector(move || case_selector.clone())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(fact.case_id.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(cx.theme().foreground)
+                                                .truncate()
+                                                .child(fact.title.to_string()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .debug_selector(move || usage_selector.clone())
+                                                .text_xs()
+                                                .text_color(cx.theme().foreground)
+                                                .child(format!(
+                                                    "{}/{} {} · {}%",
+                                                    fact.used_turns,
+                                                    fact.max_turns,
+                                                    text.the_host_budget_turns_unit,
+                                                    fact.used_pct
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .debug_selector(move || threshold_selector.clone())
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(format!(
+                                                    "{} {}%",
+                                                    text.the_host_budget_threshold,
+                                                    fact.warn_at_pct
+                                                )),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(move || status_selector.clone())
+                                .child(badge(status_label, status_tone.color(cx), cx)),
+                        ),
+                ),
+        );
+    }
+
+    if !facts.is_empty() && unbudgeted > 0 {
+        card = card.child(
+            scene_card_row(true, cx)
+                .debug_selector(|| "the-host-budget-unbudgeted".to_string())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(text.the_host_budget_unbudgeted.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "{} {}",
+                                    unbudgeted, text.the_host_budget_case_unit
+                                )),
+                        ),
+                ),
+        );
+    }
+
+    card
+        // The writable threshold policy is not contracted yet, so the card
+        // projects the contract default and says where a case's own value
+        // wins instead of inventing a shell-local setting.
+        .child(
+            scene_card_row(true, cx)
+                .debug_selector(|| "the-host-budget-default-threshold".to_string())
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().foreground)
+                                        .child(text.the_host_budget_default_threshold.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(text.the_host_budget_default_threshold_note.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(|| {
+                                    "the-host-budget-default-threshold-value".to_string()
+                                })
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_sm()
+                                .text_color(cx.theme().foreground)
+                                .child(format!("{}%", CASE_BUDGET_DEFAULT_WARN_AT_PCT)),
+                        ),
+                ),
+        )
         .child(row(
             &text.the_host_budget_quiet,
             &text.the_host_budget_quiet_value,
@@ -3944,6 +4180,7 @@ fn render_budget_card(text: &ShellText, cx: &App) -> gpui_kit::AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openbitfun_product_domains::the_host::CaseBudget;
 
     #[test]
     fn fixture_parses_the_contract_wire_shape() {
@@ -4676,5 +4913,58 @@ mod tests {
             }]),
             (0, 1, 0)
         );
+    }
+
+    #[test]
+    fn fixture_carries_each_budget_status_and_the_projection_derives_them() {
+        let state = TheHostPageState::default();
+        let facts = case_budget_facts(&state.snapshot.cases);
+        let ids: Vec<&str> = facts.iter().map(|fact| fact.case_id).collect();
+        assert_eq!(
+            ids,
+            ["CASE-0007", "CASE-0008", "CASE-0006", "CASE-0003"],
+            "budgeted cases project in snapshot order (newest-updated first)"
+        );
+        let statuses: Vec<CaseBudgetStatus> = facts.iter().map(|fact| fact.status).collect();
+        assert_eq!(
+            statuses,
+            [
+                CaseBudgetStatus::Within,
+                CaseBudgetStatus::Warning,
+                CaseBudgetStatus::Exceeded,
+                CaseBudgetStatus::Within,
+            ]
+        );
+        // Usage is derived from the attributed runs, not stored on the case.
+        assert_eq!((facts[0].used_turns, facts[0].used_pct), (1, 33));
+        assert_eq!((facts[1].used_turns, facts[1].used_pct), (1, 50));
+        assert_eq!((facts[2].used_turns, facts[2].used_pct), (2, 100));
+        assert_eq!(facts[2].warn_at_pct, 80, "the case's own threshold wins");
+        // The two unbudgeted fixture cases stay out of the projection.
+        assert_eq!(facts.len(), state.snapshot.cases.len() - 2);
+    }
+
+    #[test]
+    fn budget_projection_never_invents_a_budget_or_a_warning() {
+        let state = TheHostPageState::default();
+        let mut case = state.snapshot.cases[0].clone();
+        case.budget = None;
+        assert!(
+            case_budget_facts(std::slice::from_ref(&case)).is_empty(),
+            "a case without a budget must not project as zero usage"
+        );
+
+        // A budgeted case with no attributed runs sits at zero and within,
+        // never at the warning threshold.
+        let mut budgeted = case;
+        budgeted.budget = Some(CaseBudget {
+            max_turns: 3,
+            warn_at_pct: 0,
+        });
+        budgeted.run_ids = Vec::new();
+        let facts = case_budget_facts(std::slice::from_ref(&budgeted));
+        assert_eq!(facts.len(), 1);
+        assert_eq!((facts[0].used_turns, facts[0].used_pct), (0, 0));
+        assert_eq!(facts[0].status, CaseBudgetStatus::Within);
     }
 }

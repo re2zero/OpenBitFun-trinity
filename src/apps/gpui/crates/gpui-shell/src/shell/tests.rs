@@ -2567,9 +2567,9 @@ fn the_host_page_renders_the_case_card_contract_facts(cx: &mut gpui_kit::TestApp
 
 /// T6 (M4 边界): the boundary section owns the three semantic zones, the
 /// moved-in contract blacklist (all 17 entries), the ledger event tail as the
-/// audit stream (the fixture's blacklist hit carries its audit number), the R4
-/// budget placeholder, and the stop controls — the duty switch pair plus the
-/// one-click pause.
+/// audit stream (the fixture's blacklist hit carries its audit number), the
+/// T9 budget card projecting each budgeted case's usage and status, and the
+/// stop controls — the duty switch pair plus the one-click pause.
 #[gpui_kit::test]
 fn the_host_boundary_renders_zones_blacklist_and_audit_stream(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::test::TestWindowExt as _;
@@ -2619,6 +2619,15 @@ fn the_host_boundary_renders_zones_blacklist_and_audit_stream(cx: &mut gpui_kit:
         "the-host-audit-e-4",
         "the-host-audit-number-e-4",
         "scene-card-the-host-budget",
+        "the-host-budget-case-CASE-0007",
+        "the-host-budget-usage-CASE-0007",
+        "the-host-budget-threshold-CASE-0007",
+        "the-host-budget-status-CASE-0007",
+        "the-host-budget-status-CASE-0008",
+        "the-host-budget-status-CASE-0006",
+        "the-host-budget-unbudgeted",
+        "the-host-budget-default-threshold",
+        "the-host-budget-default-threshold-value",
         "the-host-boundary-duty-state",
         "the-host-boundary-duty-switch",
         "the-host-boundary-pause",
@@ -2676,6 +2685,100 @@ fn the_host_boundary_renders_zones_blacklist_and_audit_stream(cx: &mut gpui_kit:
             .is_none(),
         "the blacklist lives on the boundary, not the workbench"
     );
+}
+
+/// T9 (M2 预算): the budget card projects each budgeted case's usage from its
+/// attributed runs and the contract's own threshold math (within / warning /
+/// over-limit on the fixture), keeps cases without a budget out of the rows,
+/// and degrades to an explicit empty state when no case carries a budget — a
+/// missing budget is never drawn as zero usage.
+#[gpui_kit::test]
+fn the_host_budget_card_projects_usage_and_degrades_to_an_empty_state(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+    install_shell_globals(cx);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (shell, window) = cx.add_window_view(|window, cx| ShellWindow::new(tx, rx, window, cx));
+    window.update(|_window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.tabs.open(TabKind::Scene(tabs::SceneId::TheHost));
+            shell.the_host.section = crate::the_host::TheHostSection::Boundary;
+            cx.notify();
+        });
+    });
+    window.simulate_resize(size(px(1200.), px(1800.)));
+    window.update(|window, cx| window.render_frame(cx));
+
+    // The fixture exercises all three statuses plus a closed case that keeps
+    // its budget row (budgets outlive the case's activity).
+    for selector in [
+        "the-host-budget-case-CASE-0007",
+        "the-host-budget-usage-CASE-0007",
+        "the-host-budget-threshold-CASE-0007",
+        "the-host-budget-status-CASE-0007",
+        "the-host-budget-status-CASE-0008",
+        "the-host-budget-status-CASE-0006",
+        "the-host-budget-case-CASE-0003",
+        "the-host-budget-unbudgeted",
+        "the-host-budget-default-threshold",
+        "the-host-budget-default-threshold-value",
+    ] {
+        let bounds = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders on the budget card"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+    // Cases without a budget are counted, not listed as zero-usage rows.
+    assert!(
+        window
+            .debug_bounds("the-host-budget-case-CASE-0004")
+            .is_none(),
+        "an unbudgeted case renders no budget row"
+    );
+    assert!(
+        window
+            .debug_bounds("the-host-budget-case-CASE-0005")
+            .is_none(),
+        "an unbudgeted case renders no budget row"
+    );
+    assert!(
+        window.debug_bounds("the-host-budget-empty").is_none(),
+        "the empty state stays off while budgets exist"
+    );
+
+    // Strip every budget: the card must say so instead of drawing empty rows.
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            for case in &mut shell.the_host.snapshot.cases {
+                case.budget = None;
+            }
+            cx.notify();
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+    assert!(
+        window.debug_bounds("the-host-budget-empty").is_some(),
+        "no budgeted case renders the explicit empty state"
+    );
+    assert!(
+        window
+            .debug_bounds("the-host-budget-case-CASE-0007")
+            .is_none(),
+        "no case row survives once the budgets are cleared"
+    );
+    assert!(
+        window.debug_bounds("the-host-budget-unbudgeted").is_none(),
+        "without budgeted rows the unbudgeted counter has nothing to contrast"
+    );
+    // The projected default threshold is a contract fact, not a case row: it
+    // stays visible in the empty state.
+    window
+        .debug_bounds("the-host-budget-default-threshold-value")
+        .expect("the default threshold row survives the empty state");
 }
 
 /// T4 (M2 总览): the scene opens on the overview — the loop status strip
