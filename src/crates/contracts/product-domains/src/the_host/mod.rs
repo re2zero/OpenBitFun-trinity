@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 mod blacklist;
 mod ci;
 mod closure;
+mod knowledge;
 mod workboard;
 pub use blacklist::{
     blacklist_deny_rules, default_blacklist_entries, enforced_blacklist_rules,
@@ -21,6 +22,11 @@ pub use ci::{
     MAIN_CI_DEFAULT_BRANCH, MAIN_CI_MAX_FAILING_CHECKS,
 };
 pub use closure::{case_is_green, first_unresolved_work_item, green_closure_targets};
+pub use knowledge::{
+    parse_knowledge_file_content, KnowledgeClaim, KnowledgeReviewState, KnowledgeSource,
+    KnowledgeSourceKind, TheHostKnowledgeFile, KNOWLEDGE_CONFIDENCE_MAX,
+    THE_HOST_KNOWLEDGE_VERSION,
+};
 pub use workboard::{
     workboard_snapshot, WorkboardCounts, WorkboardSnapshot, WORKBOARD_RECENT_EVENT_LIMIT,
 };
