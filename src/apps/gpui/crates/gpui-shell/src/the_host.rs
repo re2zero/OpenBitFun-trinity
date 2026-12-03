@@ -32,8 +32,8 @@ use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::{div, prelude::*, px, App, FontWeight, IntoElement, SharedString, WeakEntity};
 use openbitfun_product_domains::the_host::{
     default_blacklist_entries, BlacklistEntry, BlacklistKind, MainCiSignal, MainCiState,
-    StandingOrder, WorkCase, WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItemState,
-    WorkboardSnapshot,
+    StandingOrder, WorkCase, WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState,
+    WorkItemState, WorkboardSnapshot,
 };
 
 use crate::shell::{brand_empty_card, scene_card, scene_card_head, scene_card_row, ShellWindow};
@@ -179,7 +179,7 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "caseId": "CASE-0007",
       "kind": "state_changed",
       "atMs": 1764416400000,
-      "detail": "proposed -> active"
+      "detail": "proposed -> active (by host)"
     },
     {
       "id": "e-4",
@@ -187,7 +187,8 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "kind": "blacklist_hit",
       "atMs": 1764414600000,
       "runId": "run-31",
-      "detail": "rm -rf build/ denied (forced recursive deletion)"
+      "detail": "rm -rf build/ denied (forced recursive deletion)",
+      "identity": { "version": 1, "focusHash": "unhashed" }
     },
     {
       "id": "e-13",
@@ -202,14 +203,16 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "kind": "pull_request_linked",
       "atMs": 1764413600000,
       "runId": "run-32",
-      "detail": "https://github.com/example/bitfun/pull/3820"
+      "detail": "https://github.com/example/bitfun/pull/3820",
+      "identity": { "version": 1, "focusHash": "unhashed" }
     },
     {
       "id": "e-14",
       "caseId": "CASE-0008",
       "kind": "run_linked",
       "atMs": 1764412800000,
-      "runId": "run-32"
+      "runId": "run-32",
+      "identity": { "version": 1, "focusHash": "unhashed" }
     },
     {
       "id": "e-3",
@@ -224,26 +227,30 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "kind": "item_failed",
       "atMs": 1764411900000,
       "runId": "run-31",
-      "detail": "cargo test -p openbitfun-core --lib the_host_ -> runner timeout"
+      "detail": "cargo test -p openbitfun-core --lib the_host_ -> runner timeout",
+      "identity": { "version": 1, "focusHash": "unhashed" }
     },
     {
       "id": "e-2",
       "caseId": "CASE-0007",
       "kind": "run_linked",
       "atMs": 1764411000000,
-      "runId": "run-31"
+      "runId": "run-31",
+      "identity": { "version": 1, "focusHash": "unhashed" }
     },
     {
       "id": "e-9",
       "caseId": "CASE-0004",
       "kind": "created",
-      "atMs": 1764411000000
+      "atMs": 1764411000000,
+      "detail": "opened by owner"
     },
     {
       "id": "e-1",
       "caseId": "CASE-0007",
       "kind": "created",
-      "atMs": 1764409200000
+      "atMs": 1764409200000,
+      "detail": "opened by host"
     },
     {
       "id": "e-7",
@@ -258,7 +265,8 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "kind": "pull_request_linked",
       "atMs": 1764340200000,
       "runId": "run-30",
-      "detail": "https://github.com/example/bitfun/pull/3811"
+      "detail": "https://github.com/example/bitfun/pull/3811",
+      "identity": { "version": 1, "focusHash": "unhashed" }
     },
     {
       "id": "e-8",
@@ -273,7 +281,8 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "kind": "pull_request_linked",
       "atMs": 1764150000000,
       "runId": "run-24",
-      "detail": "https://github.com/example/bitfun/pull/3790"
+      "detail": "https://github.com/example/bitfun/pull/3790",
+      "identity": { "version": 1, "focusHash": "unhashed" }
     }
   ],
   "counts": {
@@ -777,6 +786,10 @@ pub(crate) struct TheHostPageState {
     /// the page still shows the embedded demo fixture (unit tests, degraded
     /// bootstrap) and must say so.
     pub live: bool,
+    /// The last workbench action failure (open/approve/veto). The ledger did
+    /// not change, so the banner stays visible until the owner acts again; a
+    /// snapshot does not clear it (the failure is still the last word).
+    pub action_error: Option<String>,
 }
 
 impl TheHostPageState {
@@ -824,8 +837,29 @@ impl Default for TheHostPageState {
                 last_tick_at_ms: Some(FIXTURE_LAST_TICK_AT_MS),
             },
             live: false,
+            action_error: None,
         }
     }
+}
+
+/// Who opened the case, read from its `created` event detail
+/// (`"opened by host"` / `"opened by owner"`). Legacy events carry no detail:
+/// the provenance is unknown then, and the page must not guess it.
+pub(crate) fn case_opened_by(case_id: &str, events: &[WorkCaseEvent]) -> Option<WorkCaseActor> {
+    // The read model lists newest first; the earliest `created` is the one
+    // that opened the case (a case has exactly one, but replay tolerates more).
+    events
+        .iter()
+        .rev()
+        .find(|event| event.case_id == case_id && event.kind == WorkCaseEventKind::Created)?
+        .detail
+        .as_deref()
+        .and_then(|detail| detail.trim().strip_prefix("opened by "))
+        .and_then(|actor| match actor {
+            "host" => Some(WorkCaseActor::Host),
+            "owner" => Some(WorkCaseActor::Owner),
+            _ => None,
+        })
 }
 
 /// The case's linked draft PR: the newest `pull_request_linked` event detail.
@@ -1168,7 +1202,29 @@ fn render_header(
         );
     match state.section {
         TheHostSection::Workbench => {
-            header = header.child(duty_control(state, view, text, "the-host-duty", cx));
+            // 开案 closes the CRUD loop for the owner: the dialog writes a
+            // proposal through the host service, and the 需要你 queue owns the
+            // approve/veto answer. Demo data cannot be written, so the button
+            // is disabled until the first live snapshot lands.
+            let open_view = view.clone();
+            let open_case = Button::new("the-host-open-case")
+                .debug_selector(|| "the-host-open-case".to_string())
+                .label(text.the_host_open_case.clone())
+                .small()
+                .with_variant(ButtonVariant::Secondary)
+                .disabled(!state.live)
+                .on_click(move |_, window, cx| {
+                    crate::shell::open_the_host_case_dialog(open_view.clone(), window, cx);
+                });
+            header = header.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(open_case)
+                    .child(duty_control(state, view, text, "the-host-duty", cx)),
+            );
         }
         TheHostSection::Boundary => {
             header = header.child(boundary_duty_control(state, view, text, cx));
@@ -1484,7 +1540,12 @@ fn render_now_card(
         );
     }
     for (index, case) in active.iter().enumerate() {
-        let body = div()
+        // Who opened this case is a ledger fact, not page state: the
+        // `created` event detail carries the actor. A subject-opened case
+        // shows its provenance and the owner's veto stays one click away;
+        // an owner-opened case says so and offers no veto.
+        let provenance = case_opened_by(&case.id, &state.snapshot.recent_events);
+        let mut body = div()
             .flex()
             .flex_col()
             .gap_1()
@@ -1547,6 +1608,66 @@ fn render_now_card(
                             ),
                     ),
             );
+        if let Some(provenance) = provenance {
+            let (origin_selector, origin_label, origin_tone) = match provenance {
+                WorkCaseActor::Host => (
+                    format!("the-host-now-origin-host-{}", case.id),
+                    text.the_host_case_opened_by_host.clone(),
+                    CaseStateTone::Warning.color(cx),
+                ),
+                WorkCaseActor::Owner => (
+                    format!("the-host-now-origin-owner-{}", case.id),
+                    text.the_host_case_opened_by_owner.clone(),
+                    CaseStateTone::Muted.color(cx),
+                ),
+            };
+            let mut meta = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .debug_selector(move || origin_selector.clone())
+                        .flex_shrink_0()
+                        .child(badge(origin_label, origin_tone, cx)),
+                );
+            if provenance == WorkCaseActor::Host {
+                // 自主开案留痕可否决: the subject opened this case on its own
+                // and the ledger says so; the owner can stop it here.
+                let veto_selector = format!("the-host-now-veto-{}", case.id);
+                let veto_case_id = case.id.clone();
+                let veto_view = view.clone();
+                let live = state.live;
+                meta = meta.child(
+                    Button::new(SharedString::from(format!("the-host-now-veto-{}", case.id)))
+                        .debug_selector(move || veto_selector.clone())
+                        .label(text.the_host_need_veto.clone())
+                        .small()
+                        .with_variant(ButtonVariant::Danger)
+                        .disabled(!live)
+                        .on_click(move |_, _, cx| {
+                            let Some(shell) = veto_view.upgrade() else {
+                                return;
+                            };
+                            let case_id = veto_case_id.clone();
+                            shell.update(cx, |shell, cx| {
+                                shell.the_host.action_error = None;
+                                if shell.the_host.live {
+                                    if let Some(handle) = crate::runtime::runtime_handle() {
+                                        handle
+                                            .the_host_cancel_case(case_id, shell.event_tx.clone());
+                                    }
+                                }
+                                cx.notify();
+                            });
+                            cx.stop_propagation();
+                        }),
+                );
+            }
+            body = body.child(meta);
+        }
         card = card.child(case_open_row(
             case.id.clone(),
             view.clone(),
@@ -1684,6 +1805,85 @@ fn render_needs_card(
                 );
             }
         }
+        if *kind == AttentionKind::Proposal {
+            // The owner's answer to a proposal: approve opens the case,
+            // veto cancels it (`proposed -> cancelled (by owner)`). Both go
+            // through the host service; the republished snapshot is the only
+            // truth. Fixture mode disables them and the card footer says why.
+            let live = state.live;
+            let approve_selector = format!("the-host-need-approve-{}", case.id);
+            let veto_selector = format!("the-host-need-veto-{}", case.id);
+            let approve_case_id = case.id.clone();
+            let veto_case_id = case.id.clone();
+            let approve_view = view.clone();
+            let veto_view = view.clone();
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "the-host-need-approve-{}",
+                            case.id
+                        )))
+                        .debug_selector(move || approve_selector.clone())
+                        .label(text.the_host_need_approve.clone())
+                        .small()
+                        .with_variant(ButtonVariant::Primary)
+                        .disabled(!live)
+                        .on_click(move |_, _, cx| {
+                            let Some(shell) = approve_view.upgrade() else {
+                                return;
+                            };
+                            let case_id = approve_case_id.clone();
+                            shell.update(cx, |shell, cx| {
+                                shell.the_host.action_error = None;
+                                if shell.the_host.live {
+                                    if let Some(handle) = crate::runtime::runtime_handle() {
+                                        handle.the_host_approve_proposal(
+                                            case_id,
+                                            shell.event_tx.clone(),
+                                        );
+                                    }
+                                }
+                                cx.notify();
+                            });
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "the-host-need-veto-{}",
+                            case.id
+                        )))
+                        .debug_selector(move || veto_selector.clone())
+                        .label(text.the_host_need_veto.clone())
+                        .small()
+                        .with_variant(ButtonVariant::Ghost)
+                        .disabled(!live)
+                        .on_click(move |_, _, cx| {
+                            let Some(shell) = veto_view.upgrade() else {
+                                return;
+                            };
+                            let case_id = veto_case_id.clone();
+                            shell.update(cx, |shell, cx| {
+                                shell.the_host.action_error = None;
+                                if shell.the_host.live {
+                                    if let Some(handle) = crate::runtime::runtime_handle() {
+                                        handle
+                                            .the_host_cancel_case(case_id, shell.event_tx.clone());
+                                    }
+                                }
+                                cx.notify();
+                            });
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
         card = card.child(case_open_row(
             case.id.clone(),
             view.clone(),
@@ -1693,6 +1893,26 @@ fn render_needs_card(
             body.into_any_element(),
             cx,
         ));
+    }
+    if !state.live
+        && rows
+            .iter()
+            .any(|(kind, _)| *kind == AttentionKind::Proposal)
+    {
+        // Demo data must not look actionable: the buttons above are disabled
+        // and this line says why, instead of a click that silently no-ops.
+        card = card.child(
+            scene_card_row(true, cx)
+                .debug_selector(|| "the-host-need-fixture-gate".to_string())
+                .child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_need_fixture_gate.clone()),
+                ),
+        );
     }
     card.into_any_element()
 }
@@ -1900,6 +2120,18 @@ pub(crate) fn render_page(
                     text.the_host_fixture_note.clone()
                 }),
         );
+        if let Some(error) = state.action_error.as_deref() {
+            // A failed open/approve/veto: the ledger did not change, so the
+            // page reports the failure instead of silently snapping back. The
+            // route pages show no ledger data and stay out of this lane.
+            column = column.child(
+                div()
+                    .debug_selector(|| "the-host-action-error".to_string())
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child(format!("{} {error}", text.the_host_action_failed)),
+            );
+        }
     }
 
     match state.section {
@@ -3790,6 +4022,32 @@ mod tests {
         assert_eq!(state.loop_status.tick_secs, 60);
         assert!(state.loop_status.last_tick_at_ms.is_some());
         assert_eq!(state.section, TheHostSection::Overview);
+        // T4 fixture sync: opening/approving details carry the actor suffix the
+        // new open path writes, and run-scoped events carry the subject
+        // identity (explicit `unhashed`, never a fabricated hash).
+        assert_eq!(
+            case_opened_by("CASE-0007", &state.snapshot.recent_events),
+            Some(WorkCaseActor::Host)
+        );
+        assert_eq!(
+            case_opened_by("CASE-0004", &state.snapshot.recent_events),
+            Some(WorkCaseActor::Owner)
+        );
+        assert_eq!(
+            case_opened_by("CASE-0005", &state.snapshot.recent_events),
+            None
+        );
+        assert!(state.snapshot.recent_events.iter().any(|event| {
+            event
+                .identity
+                .as_ref()
+                .is_some_and(|identity| identity.version == 1 && identity.focus_hash == "unhashed")
+        }));
+        assert!(state
+            .snapshot
+            .recent_events
+            .iter()
+            .any(|event| event.detail.as_deref() == Some("proposed -> active (by host)")));
     }
 
     #[test]
@@ -4061,6 +4319,35 @@ mod tests {
         // Terminal and active cases never enter the queue.
         assert!(!ids.contains(&"CASE-0007"));
         assert!(!ids.contains(&"CASE-0003"));
+    }
+
+    fn created_event(id: &str, case_id: &str, at_ms: i64, detail: Option<&str>) -> WorkCaseEvent {
+        WorkCaseEvent {
+            id: id.to_string(),
+            case_id: case_id.to_string(),
+            kind: WorkCaseEventKind::Created,
+            at_ms,
+            run_id: None,
+            detail: detail.map(str::to_string),
+            identity: None,
+        }
+    }
+
+    #[test]
+    fn case_opened_by_reads_only_recorded_provenance() {
+        let events = vec![
+            created_event("e-2", "C-2", 20, Some("opened by owner")),
+            created_event("e-1", "C-1", 10, Some("opened by host")),
+        ];
+        assert_eq!(case_opened_by("C-1", &events), Some(WorkCaseActor::Host));
+        assert_eq!(case_opened_by("C-2", &events), Some(WorkCaseActor::Owner));
+        assert_eq!(case_opened_by("C-9", &events), None);
+        // Legacy events predate the actor suffix: the provenance is unknown
+        // and must not be guessed from the case state.
+        let legacy = vec![created_event("e-3", "C-3", 30, None)];
+        assert_eq!(case_opened_by("C-3", &legacy), None);
+        let unknown = vec![created_event("e-4", "C-4", 40, Some("opened by pulse"))];
+        assert_eq!(case_opened_by("C-4", &unknown), None);
     }
 
     #[test]

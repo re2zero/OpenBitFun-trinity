@@ -338,6 +338,10 @@ pub(crate) enum RuntimeEvent {
         main_ci: Option<openbitfun_product_domains::the_host::MainCiSignal>,
         loop_status: crate::the_host::TheHostLoopStatus,
     },
+    /// A workbench action (open case, approve proposal, veto case) failed; the
+    /// page shows the reason instead of dropping the failure. The ledger is
+    /// unchanged, so the message stays visible until the next action.
+    TheHostActionFailed(String),
     /// Files-tab results for the global search page (M16).
     SearchContent {
         hits: Vec<openbitfun_core::service::search::WorkspaceSearchHit>,
@@ -1674,6 +1678,111 @@ impl RuntimeHandle {
                 }
             }
             // Always republish: a failed write must snap the switch back.
+            publish_the_host_snapshot(&tx, loop_runtime.as_ref()).await;
+        });
+    }
+
+    /// Opens a work case the owner wrote in the workbench dialog. The case
+    /// lands `Proposed` and waits on the 需要你 queue for approval, one
+    /// `created` event recorded with `opened by owner`. Work items are added
+    /// later from the case detail; the dialog owns title/outcome/next action.
+    pub(crate) fn the_host_open_case(
+        &self,
+        title: String,
+        outcome: Option<String>,
+        next_action: Option<String>,
+        tx: mpsc::UnboundedSender<RuntimeEvent>,
+    ) {
+        let loop_runtime = self.the_host.clone();
+        self.tokio.spawn(async move {
+            let Some(service) = openbitfun_core::service::the_host::get_global_the_host_service()
+            else {
+                let _ = tx.send(RuntimeEvent::TheHostActionFailed(
+                    "the_host: service is not initialized".to_string(),
+                ));
+                return;
+            };
+            match service
+                .open_case(
+                    title,
+                    outcome,
+                    next_action,
+                    Vec::new(),
+                    openbitfun_product_domains::the_host::WorkCaseActor::Owner,
+                )
+                .await
+            {
+                Ok(case) => {
+                    tracing::info!(
+                        "TheHost work case opened from the workbench: id={}",
+                        case.id
+                    );
+                }
+                Err(error) => {
+                    tracing::error!("TheHost open case failed: {error}");
+                    let _ = tx.send(RuntimeEvent::TheHostActionFailed(format!(
+                        "the_host: {error}"
+                    )));
+                    return;
+                }
+            }
+            publish_the_host_snapshot(&tx, loop_runtime.as_ref()).await;
+        });
+    }
+
+    /// Approves a proposal on the owner's behalf (`proposed -> active (by
+    /// owner)`), then republishes the workboard so the queue row disappears
+    /// with the ledger as the only truth.
+    pub(crate) fn the_host_approve_proposal(
+        &self,
+        case_id: String,
+        tx: mpsc::UnboundedSender<RuntimeEvent>,
+    ) {
+        let loop_runtime = self.the_host.clone();
+        self.tokio.spawn(async move {
+            let Some(service) = openbitfun_core::service::the_host::get_global_the_host_service()
+            else {
+                let _ = tx.send(RuntimeEvent::TheHostActionFailed(
+                    "the_host: service is not initialized".to_string(),
+                ));
+                return;
+            };
+            if let Err(error) = service.approve_proposal(&case_id).await {
+                tracing::error!("TheHost approve proposal {case_id} failed: {error}");
+                let _ = tx.send(RuntimeEvent::TheHostActionFailed(format!(
+                    "the_host: {error}"
+                )));
+            }
+            // Always republish: a rejected transition must snap the row back
+            // to the ledger's real state.
+            publish_the_host_snapshot(&tx, loop_runtime.as_ref()).await;
+        });
+    }
+
+    /// Vetoes a case on the owner's behalf (`{from} -> cancelled (by owner)`):
+    /// the owner's answer to a proposal, and the stop control for a case the
+    /// subject opened on its own. Terminal states are rejected by the service;
+    /// the republished snapshot is always the ledger's answer.
+    pub(crate) fn the_host_cancel_case(
+        &self,
+        case_id: String,
+        tx: mpsc::UnboundedSender<RuntimeEvent>,
+    ) {
+        let loop_runtime = self.the_host.clone();
+        self.tokio.spawn(async move {
+            let Some(service) = openbitfun_core::service::the_host::get_global_the_host_service()
+            else {
+                let _ = tx.send(RuntimeEvent::TheHostActionFailed(
+                    "the_host: service is not initialized".to_string(),
+                ));
+                return;
+            };
+            if let Err(error) = service.cancel_case(&case_id, None).await {
+                tracing::error!("TheHost cancel case {case_id} failed: {error}");
+                let _ = tx.send(RuntimeEvent::TheHostActionFailed(format!(
+                    "the_host: {error}"
+                )));
+            }
             publish_the_host_snapshot(&tx, loop_runtime.as_ref()).await;
         });
     }

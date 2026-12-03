@@ -93,6 +93,7 @@ pub(crate) use chat_view::SubagentLink;
 pub(crate) use composer::resolve_quick_action_text;
 pub(crate) use composer::QUICK_ACTION_COMMIT_DEFAULTS;
 pub(crate) use composer::QUICK_ACTION_CREATE_PR_DEFAULTS;
+pub(crate) use dialogs::open_the_host_case_dialog;
 pub(crate) use nav::brand_empty;
 pub(crate) use nav::brand_empty_card;
 pub(crate) use scene_cards::scene_card;
@@ -363,6 +364,14 @@ pub(crate) struct ShellWindow {
     /// The-host workbench page state (R0-12): fixture-driven in R0; T14 wires
     /// the real ledger projection.
     pub(crate) the_host: crate::the_host::TheHostPageState,
+    /// The workbench 开案 dialog's three fields, dialog-owned like the rename
+    /// inputs (a dialog builder runs every frame and must not create state).
+    pub(crate) the_host_case_title_input: Entity<InputState>,
+    pub(crate) the_host_case_outcome_input: Entity<InputState>,
+    pub(crate) the_host_case_next_input: Entity<InputState>,
+    /// Inline validation failure of the 开案 dialog (blank title); cleared on
+    /// every open.
+    pub(crate) the_host_case_error: Option<String>,
     /// One-shot automation hook (`OPENBITFUN_GPUI_THE_HOST_AUTOOPEN`): opens
     /// the workbench scene once the runtime is ready, so the frame pass does
     /// not depend on synthesized nav clicks.
@@ -534,6 +543,9 @@ impl ShellWindow {
         let workspace_new_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(text.new_project_name_placeholder.clone())
         });
+        let the_host_case_title_input = cx.new(|cx| InputState::new(window, cx));
+        let the_host_case_outcome_input = cx.new(|cx| InputState::new(window, cx));
+        let the_host_case_next_input = cx.new(|cx| InputState::new(window, cx));
         // Editing any project-dialog field clears its inline error, the way
         // the web dialog does (`handleProjectNameChange`): a message about
         // the previous submission must not sit under a fixed value.
@@ -691,6 +703,10 @@ impl ShellWindow {
             insights: Default::default(),
             tasks: Default::default(),
             the_host: Default::default(),
+            the_host_case_title_input,
+            the_host_case_outcome_input,
+            the_host_case_next_input,
+            the_host_case_error: None,
             the_host_auto_open: std::env::var_os("OPENBITFUN_GPUI_THE_HOST_AUTOOPEN").is_some(),
             workspaces: Vec::new(),
             workspace_input,
@@ -1405,6 +1421,14 @@ impl ShellWindow {
                     main_ci,
                     loop_status,
                 );
+                cx.notify();
+            }
+            RuntimeEvent::TheHostActionFailed(message) => {
+                tracing::warn!("TheHost workbench action failed: {message}");
+                // The ledger did not change; the page keeps the reason visible
+                // (and rejects the stale optimistic read) until the owner acts
+                // again.
+                self.the_host.action_error = Some(message);
                 cx.notify();
             }
             RuntimeEvent::SearchContent { hits, truncated } => {

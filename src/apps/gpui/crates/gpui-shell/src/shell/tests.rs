@@ -7089,3 +7089,231 @@ fn the_host_runtime_snapshot_carries_subject_identity_to_the_page(
         );
     });
 }
+
+/// T4 (M1 UI 闭环): the 需要你 queue's proposal rows carry the owner's answer
+/// lane — approve opens the case, veto cancels it, both through the host
+/// service. Demo data must not look actionable: the buttons render disabled
+/// and the card footer says why. A live ledger owns the same actions without
+/// the demo-data gate.
+#[gpui_kit::test]
+fn the_host_queue_actions_follow_the_live_gate(cx: &mut gpui_kit::TestAppContext) {
+    use openbitfun_product_domains::the_host::{WorkCase, WorkCaseState, WorkboardSnapshot};
+
+    let (shell, mut window) = the_host_review_shell!(cx);
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.the_host.section = crate::the_host::TheHostSection::Overview;
+            cx.notify();
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+    for selector in [
+        "the-host-need-approve-CASE-0004",
+        "the-host-need-veto-CASE-0004",
+        "the-host-need-fixture-gate",
+    ] {
+        let bounds = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders in fixture mode"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+
+    // A live ledger replaces the fixture: the same lane stays, the demo-data
+    // gate goes away.
+    let proposal = WorkCase {
+        id: "CASE-0100".to_string(),
+        title: "整理本周复盘".to_string(),
+        state: WorkCaseState::Proposed,
+        outcome: None,
+        next_action: Some("等待批准".to_string()),
+        work_items: Vec::new(),
+        run_ids: Vec::new(),
+        standing_order_id: None,
+        created_at_ms: 1,
+        updated_at_ms: 2,
+        revision: 0,
+    };
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.the_host.apply_host_snapshot(
+                WorkboardSnapshot {
+                    cases: vec![proposal.clone()],
+                    ..WorkboardSnapshot::default()
+                },
+                Vec::new(),
+                std::collections::BTreeMap::new(),
+                None,
+                crate::the_host::TheHostLoopStatus::default(),
+            );
+            cx.notify();
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+    for selector in [
+        "the-host-need-approve-CASE-0100",
+        "the-host-need-veto-CASE-0100",
+    ] {
+        let bounds = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders against a live proposal"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+    assert!(
+        window.debug_bounds("the-host-need-fixture-gate").is_none(),
+        "the demo-data gate must not survive a live ledger"
+    );
+    // The row action must consume its own click: an approve click opens the
+    // case path, not the row's detail-entry handler underneath it.
+    window.update(|window, cx| window.click("the-host-need-approve-CASE-0100", cx));
+    window.run_until_parked();
+    window.update(|_, cx| {
+        assert_eq!(
+            shell.read(cx).the_host.selected_case,
+            None,
+            "the inline action must not fall through to the row's detail entry"
+        );
+    });
+}
+
+/// T4: the workbench 开案 trigger opens the three-field dialog once the page is
+/// live. (Fixture mode keeps the trigger disabled; the queue test above pins
+/// the equivalent gate copy.)
+#[gpui_kit::test]
+fn the_host_open_case_dialog_opens_from_the_workbench_header(cx: &mut gpui_kit::TestAppContext) {
+    // Dialogs live on the gpui-component window root, so this test needs the
+    // same `Root` wrapper the real `gpui_kit::open_window` installs (see the
+    // task-editor dialog test for the pattern).
+    install_shell_globals(cx);
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (root, window) = cx.add_window_view(|window, cx| {
+        let shell = cx.new(|cx| ShellWindow::new(tx, rx, window, cx));
+        gpui_kit::base::Root::new(shell, window, cx)
+    });
+    let shell = window.update(|_, cx| {
+        root.read(cx)
+            .view()
+            .clone()
+            .downcast::<ShellWindow>()
+            .ok()
+            .expect("the window root wraps the shell")
+    });
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.tabs.open(TabKind::Scene(tabs::SceneId::TheHost));
+            shell.the_host.section = crate::the_host::TheHostSection::Workbench;
+            shell.the_host.apply_host_snapshot(
+                openbitfun_product_domains::the_host::WorkboardSnapshot::default(),
+                Vec::new(),
+                std::collections::BTreeMap::new(),
+                None,
+                crate::the_host::TheHostLoopStatus::default(),
+            );
+            cx.notify();
+        });
+    });
+    window.simulate_resize(size(px(1200.), px(1800.)));
+    draw_window_for_test(window);
+    assert!(
+        window.debug_bounds("the-host-open-case").is_some(),
+        "the live workbench header carries the open-case trigger"
+    );
+    window.update(|window, cx| window.click("the-host-open-case", cx));
+    draw_window_for_test(window);
+    let bounds = window
+        .debug_bounds("the-host-open-case-dialog")
+        .expect("the trigger opens the 开案 dialog");
+    assert!(
+        bounds.size.width > px(0.) && bounds.size.height > px(0.),
+        "the dialog body lays out"
+    );
+}
+
+/// T4: a subject-opened active case carries its provenance and stays
+/// vetoable; an owner-opened case says so and offers no veto.
+#[gpui_kit::test]
+fn the_host_self_opened_active_case_shows_provenance_and_veto(cx: &mut gpui_kit::TestAppContext) {
+    use openbitfun_product_domains::the_host::{
+        WorkCase, WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkboardSnapshot,
+    };
+
+    let (shell, mut window) = the_host_review_shell!(cx);
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.the_host.section = crate::the_host::TheHostSection::Overview;
+            cx.notify();
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+    // Fixture CASE-0007 is the host's own repair case (`opened by host`).
+    let bounds = window
+        .debug_bounds("the-host-now-origin-host-CASE-0007")
+        .expect("the self-opened case shows its provenance");
+    assert!(bounds.size.width > px(0.));
+    assert!(
+        window.debug_bounds("the-host-now-veto-CASE-0007").is_some(),
+        "a self-opened case stays vetoable from the row"
+    );
+
+    // An owner-opened active case is a different state, not the same copy.
+    let owner_case = WorkCase {
+        id: "CASE-0200".to_string(),
+        title: "收口渠道清单".to_string(),
+        state: WorkCaseState::Active,
+        outcome: None,
+        next_action: None,
+        work_items: Vec::new(),
+        run_ids: Vec::new(),
+        standing_order_id: None,
+        created_at_ms: 1,
+        updated_at_ms: 2,
+        revision: 0,
+    };
+    let created = WorkCaseEvent {
+        id: "e-owner".to_string(),
+        case_id: "CASE-0200".to_string(),
+        kind: WorkCaseEventKind::Created,
+        at_ms: 1,
+        run_id: None,
+        detail: Some("opened by owner".to_string()),
+        identity: None,
+    };
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.the_host.apply_host_snapshot(
+                WorkboardSnapshot {
+                    cases: vec![owner_case.clone()],
+                    recent_events: vec![created.clone()],
+                    ..WorkboardSnapshot::default()
+                },
+                Vec::new(),
+                std::collections::BTreeMap::new(),
+                None,
+                crate::the_host::TheHostLoopStatus::default(),
+            );
+            cx.notify();
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+    assert!(
+        window
+            .debug_bounds("the-host-now-origin-owner-CASE-0200")
+            .is_some(),
+        "an owner-opened case renders its own provenance state"
+    );
+    assert!(
+        window.debug_bounds("the-host-now-veto-CASE-0200").is_none(),
+        "the owner's own case offers no veto"
+    );
+    assert!(
+        window
+            .debug_bounds("the-host-now-origin-host-CASE-0200")
+            .is_none(),
+        "provenance never upgrades an owner case to self-opened"
+    );
+}

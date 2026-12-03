@@ -96,6 +96,150 @@ pub(super) fn open_rename_dialog(
     });
 }
 
+/// Opens the workbench "开案" dialog: title / outcome / next action, then
+/// `open_case(Owner)` on the host service. The owner's case lands `Proposed`
+/// and closes through the 需要你 queue's approve action, so every case — the
+/// owner's and the subject's — passes one visible approval/veto lane. The
+/// dialog is dismissable; a blank title keeps it open with an inline error
+/// instead of submitting a case nothing could recognize.
+pub(crate) fn open_the_host_case_dialog(
+    view: WeakEntity<ShellWindow>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(shell) = view.upgrade() else {
+        return;
+    };
+    let (title_input, outcome_input, next_input) = {
+        let shell = shell.read(cx);
+        (
+            shell.the_host_case_title_input.clone(),
+            shell.the_host_case_outcome_input.clone(),
+            shell.the_host_case_next_input.clone(),
+        )
+    };
+    for input in [&title_input, &outcome_input, &next_input] {
+        input.update(cx, |state, cx| state.set_value("", window, cx));
+    }
+    shell.update(cx, |this, cx| {
+        this.the_host_case_error = None;
+        cx.notify();
+    });
+
+    let confirm_view = view.clone();
+    let confirm = move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
+        let Some(shell) = confirm_view.upgrade() else {
+            return;
+        };
+        let (title, outcome, next_action) = {
+            let shell = shell.read(cx);
+            let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+            (
+                read(&shell.the_host_case_title_input),
+                read(&shell.the_host_case_outcome_input),
+                read(&shell.the_host_case_next_input),
+            )
+        };
+        if title.is_empty() {
+            let text = i18n::current(cx);
+            shell.update(cx, |this, cx| {
+                this.the_host_case_error = Some(text.the_host_open_case_required.clone());
+                cx.notify();
+            });
+            return;
+        }
+        let optional = |value: String| (!value.is_empty()).then_some(value);
+        let tx = shell.read(cx).event_tx.clone();
+        if let Some(handle) = runtime::runtime_handle() {
+            handle.the_host_open_case(title, optional(outcome), optional(next_action), tx);
+        }
+        shell.update(cx, |this, cx| {
+            this.the_host_case_error = None;
+            this.the_host.action_error = None;
+            cx.notify();
+        });
+        window.close_dialog(cx);
+    };
+    let cancel = move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
+        window.close_dialog(cx);
+    };
+
+    window.open_dialog(cx, move |dialog, _window, cx| {
+        let text = i18n::current(cx);
+        let error = view
+            .upgrade()
+            .and_then(|shell| shell.read(cx).the_host_case_error.clone());
+        let mut body = div()
+            .v_flex()
+            .gap_3()
+            .w(px(420.))
+            .debug_selector(|| "the-host-open-case-dialog".to_string())
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text.the_host_open_case_desc.clone()),
+            );
+        for (label, input, required) in [
+            (&text.the_host_open_case_title_label, &title_input, true),
+            (
+                &text.the_host_open_case_outcome_label,
+                &outcome_input,
+                false,
+            ),
+            (&text.the_host_open_case_next_label, &next_input, false),
+        ] {
+            body = body.child(
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if required {
+                                format!("{label} *")
+                            } else {
+                                label.clone()
+                            }),
+                    )
+                    .child(Input::new(input)),
+            );
+        }
+        body = body.child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(text.the_host_open_case_mode_note.clone()),
+        );
+        if let Some(error) = error {
+            body = body.child(div().text_sm().text_color(cx.theme().danger).child(error));
+        }
+        dialog
+            .title(div().child(text.the_host_open_case_title.clone()))
+            .child(body)
+            .footer(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("the-host-open-case-cancel")
+                            .label(text.session_action_cancel.clone())
+                            .with_variant(ButtonVariant::Ghost)
+                            .on_click(cancel.clone()),
+                    )
+                    .child(
+                        Button::new("the-host-open-case-confirm")
+                            .label(text.the_host_open_case.clone())
+                            .with_variant(ButtonVariant::Primary)
+                            .on_click(confirm.clone()),
+                    ),
+            )
+    });
+}
+
 /// Opens the "打开项目" dialog: the typed folder path is registered (or reused)
 /// as a workspace record and becomes this shell's active workspace. The
 /// dialog is dismissable; unlike an ask, nobody answering it blocks nothing.

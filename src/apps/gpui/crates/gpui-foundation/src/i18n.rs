@@ -1468,6 +1468,26 @@ pub struct ShellText {
     pub the_host_need_proposal: String,
     pub the_host_need_blocked: String,
     pub the_host_need_review: String,
+    /// The owner's answer lane on a proposal row (M1 T4): approve opens the
+    /// case, veto cancels it; demo data disables both and says why.
+    pub the_host_need_approve: String,
+    pub the_host_need_veto: String,
+    pub the_host_need_fixture_gate: String,
+    /// The workbench 开案 dialog (M1 T4): trigger, title, form labels, the
+    /// two open modes, and the blank-title error.
+    pub the_host_open_case: String,
+    pub the_host_open_case_title: String,
+    pub the_host_open_case_desc: String,
+    pub the_host_open_case_title_label: String,
+    pub the_host_open_case_outcome_label: String,
+    pub the_host_open_case_next_label: String,
+    pub the_host_open_case_required: String,
+    pub the_host_open_case_mode_note: String,
+    /// Prefix of a failed workbench action (open/approve/veto).
+    pub the_host_action_failed: String,
+    /// Who opened a case, read from its `created` event detail.
+    pub the_host_case_opened_by_host: String,
+    pub the_host_case_opened_by_owner: String,
     pub the_host_mandate_title: String,
     pub the_host_mandate_desc: String,
     pub the_host_mandate_chip: String,
@@ -4291,6 +4311,25 @@ pub fn fallback_text(locale: LocaleId) -> ShellText {
         the_host_need_proposal: "Proposal pending".to_string(),
         the_host_need_blocked: "Blocked".to_string(),
         the_host_need_review: "PR review".to_string(),
+        the_host_need_approve: "Approve case".to_string(),
+        the_host_need_veto: "Veto".to_string(),
+        the_host_need_fixture_gate:
+            "Demo data: approve and veto only apply to the real ledger.".to_string(),
+        the_host_open_case: "Open case".to_string(),
+        the_host_open_case_title: "Open a work case".to_string(),
+        the_host_open_case_desc:
+            "A work case is the smallest unit of responsibility. Your case lands as a proposal and opens once approved."
+                .to_string(),
+        the_host_open_case_title_label: "Title".to_string(),
+        the_host_open_case_outcome_label: "Expected outcome".to_string(),
+        the_host_open_case_next_label: "Next action".to_string(),
+        the_host_open_case_required: "A title is required.".to_string(),
+        the_host_open_case_mode_note:
+            "Subject-opened cases start immediately and stay vetoable here, with the ledger recording who opened them."
+                .to_string(),
+        the_host_action_failed: "Action failed:".to_string(),
+        the_host_case_opened_by_host: "Self-opened".to_string(),
+        the_host_case_opened_by_owner: "Opened by you".to_string(),
         the_host_mandate_title: "Mandate".to_string(),
         the_host_mandate_desc:
             "Mandate records land with R1: the contract carries no responsibility or goal fields yet, so this card stays an explicit placeholder instead of invented data."
@@ -5824,6 +5863,20 @@ fn fetch_text(cx: &App, locale: LocaleId) -> ShellText {
         the_host_need_proposal: t("gpui-shell-the-host-need-proposal"),
         the_host_need_blocked: t("gpui-shell-the-host-need-blocked"),
         the_host_need_review: t("gpui-shell-the-host-need-review"),
+        the_host_need_approve: t("gpui-shell-the-host-need-approve"),
+        the_host_need_veto: t("gpui-shell-the-host-need-veto"),
+        the_host_need_fixture_gate: t("gpui-shell-the-host-need-fixture-gate"),
+        the_host_open_case: t("gpui-shell-the-host-open-case"),
+        the_host_open_case_title: t("gpui-shell-the-host-open-case-title"),
+        the_host_open_case_desc: t("gpui-shell-the-host-open-case-desc"),
+        the_host_open_case_title_label: t("gpui-shell-the-host-open-case-title-label"),
+        the_host_open_case_outcome_label: t("gpui-shell-the-host-open-case-outcome-label"),
+        the_host_open_case_next_label: t("gpui-shell-the-host-open-case-next-label"),
+        the_host_open_case_required: t("gpui-shell-the-host-open-case-required"),
+        the_host_open_case_mode_note: t("gpui-shell-the-host-open-case-mode-note"),
+        the_host_action_failed: t("gpui-shell-the-host-action-failed"),
+        the_host_case_opened_by_host: t("gpui-shell-the-host-case-opened-by-host"),
+        the_host_case_opened_by_owner: t("gpui-shell-the-host-case-opened-by-owner"),
         the_host_mandate_title: t("gpui-shell-the-host-mandate-title"),
         the_host_mandate_desc: t("gpui-shell-the-host-mandate-desc"),
         the_host_mandate_chip: t("gpui-shell-the-host-mandate-chip"),
