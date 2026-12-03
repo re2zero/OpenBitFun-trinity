@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use openbitfun_product_domains::the_host::{WorkCaseEventKind, WorkItemState};
+use openbitfun_product_domains::the_host::{SubjectIdentity, WorkCaseEventKind, WorkItemState};
 use openbitfun_services_core::process_manager::create_tokio_command;
 use serde::{Deserialize, Serialize};
 
@@ -58,11 +58,26 @@ pub struct TheHostVerificationOutcome {
 pub struct TheHostVerifier {
     service: Arc<TheHostService>,
     config: TheHostVerifierConfig,
+    /// Subject identity stamped on the events this verifier writes. R1 has no
+    /// focus-pack pipeline, so it defaults to the explicit unhashed runtime
+    /// identity.
+    subject_identity: SubjectIdentity,
 }
 
 impl TheHostVerifier {
     pub fn new(service: Arc<TheHostService>, config: TheHostVerifierConfig) -> Self {
-        Self { service, config }
+        Self {
+            service,
+            config,
+            subject_identity: SubjectIdentity::current_unhashed(),
+        }
+    }
+
+    /// Stamps the verifier's events with `identity` instead of the explicit
+    /// unhashed runtime identity.
+    pub fn with_subject_identity(mut self, identity: SubjectIdentity) -> Self {
+        self.subject_identity = identity;
+        self
     }
 
     /// Runs the acceptance command of `item_id` inside `workspace_root` and
@@ -114,10 +129,21 @@ impl TheHostVerifier {
         };
 
         if outcome.passed {
-            self.service.verify_work_item(case_id, item_id).await?;
+            self.service
+                .verify_work_item_with_identity(
+                    case_id,
+                    item_id,
+                    Some(self.subject_identity.clone()),
+                )
+                .await?;
         } else {
             self.service
-                .report_work_item_state(case_id, item_id, WorkItemState::Failed)
+                .report_work_item_state_with_identity(
+                    case_id,
+                    item_id,
+                    WorkItemState::Failed,
+                    Some(self.subject_identity.clone()),
+                )
                 .await?;
         }
         self.record_summary(case_id, &self.summarize(&outcome), Some(item_id))
@@ -192,11 +218,12 @@ impl TheHostVerifier {
     async fn record_summary(&self, case_id: &str, summary: &str, run_item_id: Option<&str>) {
         if let Err(error) = self
             .service
-            .append_case_event(
+            .append_case_event_with_identity(
                 case_id,
                 WorkCaseEventKind::Note,
                 run_item_id.map(str::to_string),
                 Some(summary.to_string()),
+                Some(self.subject_identity.clone()),
             )
             .await
         {

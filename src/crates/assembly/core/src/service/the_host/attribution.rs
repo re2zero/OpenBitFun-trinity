@@ -23,8 +23,8 @@ use async_trait::async_trait;
 use log::{info, warn};
 use openbitfun_agent_runtime::event_bus::EventSubscriberResult;
 use openbitfun_product_domains::the_host::{
-    case_is_green, first_unresolved_work_item, green_closure_targets, WorkCase, WorkCaseEventKind,
-    WorkCaseState,
+    case_is_green, first_unresolved_work_item, green_closure_targets, SubjectIdentity, WorkCase,
+    WorkCaseEventKind, WorkCaseState,
 };
 
 use crate::agentic::events::{AgenticEvent, EventSubscriber};
@@ -124,28 +124,17 @@ impl TheHostService {
         turn_id: &str,
         session_id: &str,
     ) -> OpenBitFunResult<CronTurnAttribution> {
-        let session_id = session_id.trim();
-        if session_id.is_empty() {
-            return Err(OpenBitFunError::validation(
-                "TheHost run attribution requires a session id".to_string(),
-            ));
-        }
-        match self.resolve_cron_turn_case(turn_id).await {
-            TurnCase::NotCron => Ok(CronTurnAttribution::NotCronTurn),
-            TurnCase::Unmanaged { job_id } => Ok(CronTurnAttribution::Unmanaged { job_id }),
-            TurnCase::Missing { case_id } => Ok(CronTurnAttribution::CaseMissing { case_id }),
-            TurnCase::Case(case) => self.attribute_run(case, turn_id, session_id, None).await,
-        }
+        self.attribute_cron_turn_started_with_identity(turn_id, session_id, None)
+            .await
     }
 
-    /// Attributes a finished cron turn. `success` must be a proven success:
-    /// only `true` may close the case green, while `false` (failed, cancelled,
-    /// or unspecified) still links the run defensively.
-    pub async fn attribute_cron_turn_finished(
+    /// [`Self::attribute_cron_turn_started`] on behalf of a runtime chain that
+    /// knows the subject identity of the run: every new event carries it.
+    pub async fn attribute_cron_turn_started_with_identity(
         &self,
         turn_id: &str,
         session_id: &str,
-        success: bool,
+        identity: Option<SubjectIdentity>,
     ) -> OpenBitFunResult<CronTurnAttribution> {
         let session_id = session_id.trim();
         if session_id.is_empty() {
@@ -158,7 +147,46 @@ impl TheHostService {
             TurnCase::Unmanaged { job_id } => Ok(CronTurnAttribution::Unmanaged { job_id }),
             TurnCase::Missing { case_id } => Ok(CronTurnAttribution::CaseMissing { case_id }),
             TurnCase::Case(case) => {
-                self.attribute_run(case, turn_id, session_id, Some(success))
+                self.attribute_run(case, turn_id, session_id, None, identity)
+                    .await
+            }
+        }
+    }
+
+    /// Attributes a finished cron turn. `success` must be a proven success:
+    /// only `true` may close the case green, while `false` (failed, cancelled,
+    /// or unspecified) still links the run defensively.
+    pub async fn attribute_cron_turn_finished(
+        &self,
+        turn_id: &str,
+        session_id: &str,
+        success: bool,
+    ) -> OpenBitFunResult<CronTurnAttribution> {
+        self.attribute_cron_turn_finished_with_identity(turn_id, session_id, success, None)
+            .await
+    }
+
+    /// [`Self::attribute_cron_turn_finished`] on behalf of a runtime chain that
+    /// knows the subject identity of the run: every new event carries it.
+    pub async fn attribute_cron_turn_finished_with_identity(
+        &self,
+        turn_id: &str,
+        session_id: &str,
+        success: bool,
+        identity: Option<SubjectIdentity>,
+    ) -> OpenBitFunResult<CronTurnAttribution> {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Err(OpenBitFunError::validation(
+                "TheHost run attribution requires a session id".to_string(),
+            ));
+        }
+        match self.resolve_cron_turn_case(turn_id).await {
+            TurnCase::NotCron => Ok(CronTurnAttribution::NotCronTurn),
+            TurnCase::Unmanaged { job_id } => Ok(CronTurnAttribution::Unmanaged { job_id }),
+            TurnCase::Missing { case_id } => Ok(CronTurnAttribution::CaseMissing { case_id }),
+            TurnCase::Case(case) => {
+                self.attribute_run(case, turn_id, session_id, Some(success), identity)
                     .await
             }
         }
@@ -169,13 +197,25 @@ impl TheHostService {
     /// Refuses loudly while any work item is still unresolved: a case is never
     /// closed on a guess. Already-archived cases are an idempotent no-op.
     pub async fn close_green_case(&self, case_id: &str) -> OpenBitFunResult<GreenClosure> {
-        self.close_green_case_with_detail(case_id, None).await
+        self.close_green_case_with_detail(case_id, None, None).await
+    }
+
+    /// [`Self::close_green_case`] on behalf of a runtime chain that knows the
+    /// subject identity of the producing run: the closure events carry it.
+    pub async fn close_green_case_with_identity(
+        &self,
+        case_id: &str,
+        identity: SubjectIdentity,
+    ) -> OpenBitFunResult<GreenClosure> {
+        self.close_green_case_with_detail(case_id, None, Some(identity))
+            .await
     }
 
     async fn close_green_case_with_detail(
         &self,
         case_id: &str,
         detail: Option<String>,
+        identity: Option<SubjectIdentity>,
     ) -> OpenBitFunResult<GreenClosure> {
         let case = self
             .get_case(case_id)
@@ -213,8 +253,14 @@ impl TheHostService {
         if !closure.transitions.is_empty() {
             let detail =
                 detail.unwrap_or_else(|| "green closure: all work items host-verified".to_string());
-            self.append_case_event(case_id, WorkCaseEventKind::Note, None, Some(detail))
-                .await?;
+            self.append_case_event_with_identity(
+                case_id,
+                WorkCaseEventKind::Note,
+                None,
+                Some(detail),
+                identity.clone(),
+            )
+            .await?;
             info!(
                 "TheHost work case closed green: case={} transitions={:?}",
                 case_id, closure.transitions
@@ -252,6 +298,7 @@ impl TheHostService {
         turn_id: &str,
         session_id: &str,
         finished_success: Option<bool>,
+        identity: Option<SubjectIdentity>,
     ) -> OpenBitFunResult<CronTurnAttribution> {
         let case_id = case.id.clone();
         if matches!(
@@ -287,6 +334,7 @@ impl TheHostService {
                     .close_green_case_with_detail(
                         &case_id,
                         Some(format!("green run: turn {turn_id} (run {session_id})")),
+                        identity,
                     )
                     .await?;
                 report.closed_case = !closure.transitions.is_empty();
@@ -301,14 +349,15 @@ impl TheHostService {
 
         // Open the case on its first attributed run.
         if matches!(case.state, WorkCaseState::Proposed | WorkCaseState::Blocked) {
-            self.transition_case(&case_id, WorkCaseState::Active)
+            self.transition_case_with_identity(&case_id, WorkCaseState::Active, identity.clone())
                 .await?;
             report.opened_case = true;
         }
 
         // Link the run unless the ledger already knows it (replay / restart).
         if !case.run_ids.iter().any(|run| run == session_id) {
-            self.link_run(&case_id, session_id).await?;
+            self.link_run_with_identity(&case_id, session_id, identity.clone())
+                .await?;
             report.linked_run = true;
         }
 
@@ -323,6 +372,7 @@ impl TheHostService {
                     .close_green_case_with_detail(
                         &case_id,
                         Some(format!("green run: turn {turn_id} (run {session_id})")),
+                        identity,
                     )
                     .await?;
                 report.closed_case = !closure.transitions.is_empty();
@@ -345,19 +395,37 @@ impl TheHostService {
 /// attribution can never break the turn lifecycle for other subscribers, the
 /// same contract the blacklist audit uses. Production registration belongs to
 /// the host assembly seam (alongside [`super::StandingOrderScheduler`]).
+///
+/// Every event this bridge writes carries the subject identity of the run. R1
+/// has no focus-pack pipeline, so the identity is the current contract version
+/// with the explicit `unhashed` marker — never a fabricated hash. A future
+/// pipeline hands the real identity in through
+/// [`Self::with_subject_identity`].
 pub struct TheHostAttributionSubscriber {
     service: Arc<TheHostService>,
+    identity: SubjectIdentity,
 }
 
 impl TheHostAttributionSubscriber {
     pub fn new(service: Arc<TheHostService>) -> Self {
-        Self { service }
+        Self {
+            service,
+            identity: SubjectIdentity::current_unhashed(),
+        }
+    }
+
+    /// Stamps the bridge's events with `identity` instead of the explicit
+    /// unhashed runtime identity.
+    pub fn with_subject_identity(mut self, identity: SubjectIdentity) -> Self {
+        self.identity = identity;
+        self
     }
 }
 
 #[async_trait]
 impl EventSubscriber for TheHostAttributionSubscriber {
     async fn on_event(&self, event: &AgenticEvent) -> EventSubscriberResult {
+        let identity = Some(self.identity.clone());
         let result = match event {
             AgenticEvent::DialogTurnStarted {
                 session_id,
@@ -365,7 +433,7 @@ impl EventSubscriber for TheHostAttributionSubscriber {
                 ..
             } => self
                 .service
-                .attribute_cron_turn_started(turn_id, session_id)
+                .attribute_cron_turn_started_with_identity(turn_id, session_id, identity)
                 .await
                 .map(|_| ()),
             AgenticEvent::DialogTurnCompleted {
@@ -377,7 +445,12 @@ impl EventSubscriber for TheHostAttributionSubscriber {
                 // Only a proven success is success-colored; an absent flag is
                 // not evidence of a green run.
                 self.service
-                    .attribute_cron_turn_finished(turn_id, session_id, *success == Some(true))
+                    .attribute_cron_turn_finished_with_identity(
+                        turn_id,
+                        session_id,
+                        *success == Some(true),
+                        identity,
+                    )
                     .await
                     .map(|_| ())
             }
@@ -387,7 +460,7 @@ impl EventSubscriber for TheHostAttributionSubscriber {
                 ..
             } => self
                 .service
-                .attribute_cron_turn_finished(turn_id, session_id, false)
+                .attribute_cron_turn_finished_with_identity(turn_id, session_id, false, identity)
                 .await
                 .map(|_| ()),
             AgenticEvent::DialogTurnCancelled {
@@ -395,7 +468,7 @@ impl EventSubscriber for TheHostAttributionSubscriber {
                 turn_id,
             } => self
                 .service
-                .attribute_cron_turn_finished(turn_id, session_id, false)
+                .attribute_cron_turn_finished_with_identity(turn_id, session_id, false, identity)
                 .await
                 .map(|_| ()),
             _ => Ok(()),
@@ -412,7 +485,10 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    use openbitfun_product_domains::the_host::{WorkCaseEvent, WorkCaseEventKind, WorkItemState};
+    use openbitfun_product_domains::the_host::{
+        WorkCaseEvent, WorkCaseEventKind, WorkItemState, SUBJECT_CONTRACT_VERSION,
+        SUBJECT_FOCUS_HASH_UNHASHED,
+    };
 
     use crate::infrastructure::PathManager;
     use crate::service::cron::{CronSchedule, CronWorkspaceRef};
@@ -629,6 +705,60 @@ mod tests {
             .expect("run_linked event");
         assert_eq!(linked.case_id, fixture.case_id);
         assert_eq!(linked.run_id.as_deref(), Some("session_1"));
+    }
+
+    #[tokio::test]
+    async fn the_host_attribution_stamps_unhashed_identity_on_new_events() {
+        let fixture = case_with_standing_order("identity").await;
+        let subscriber = TheHostAttributionSubscriber::new(fixture.service.clone());
+        let turn_id = cron_turn_id(&fixture, TURN_STAMP);
+
+        subscriber
+            .on_event(&turn_started(&turn_id, "session_identity"))
+            .await
+            .expect("started event");
+
+        // Every event the bridge writes for the opening + link carries the
+        // explicit runtime identity.
+        let events = snapshot_events(&fixture.service).await;
+        for event in events.iter().filter(|event| {
+            matches!(
+                event.kind,
+                WorkCaseEventKind::StateChanged | WorkCaseEventKind::RunLinked
+            )
+        }) {
+            let identity = event
+                .identity
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} carries identity", event.kind.as_str()));
+            assert_eq!(identity.version, SUBJECT_CONTRACT_VERSION);
+            assert_eq!(identity.focus_hash, SUBJECT_FOCUS_HASH_UNHASHED);
+            assert!(
+                !identity.has_focus_hash(),
+                "R1 has no focus-pack pipeline; the runtime never fabricates a hash"
+            );
+        }
+
+        // The green finish closure walk stamps the same identity.
+        subscriber
+            .on_event(&turn_completed(&turn_id, "session_identity", Some(true)))
+            .await
+            .expect("completed event");
+        assert_eq!(
+            case_state(&fixture.service, &fixture.case_id).await,
+            WorkCaseState::Archived
+        );
+        let closure_note = snapshot_events(&fixture.service)
+            .await
+            .into_iter()
+            .find(|event| event.kind == WorkCaseEventKind::Note)
+            .expect("closure note");
+        let identity = closure_note
+            .identity
+            .as_ref()
+            .expect("closure note carries identity");
+        assert_eq!(identity.version, SUBJECT_CONTRACT_VERSION);
+        assert_eq!(identity.focus_hash, SUBJECT_FOCUS_HASH_UNHASHED);
     }
 
     #[tokio::test]

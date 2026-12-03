@@ -125,6 +125,7 @@ mod tests {
             at_ms,
             run_id: None,
             detail: None,
+            identity: None,
         }
     }
 

@@ -3890,6 +3890,7 @@ mod tests {
             at_ms,
             run_id: None,
             detail: None,
+            identity: None,
         };
         let events = vec![
             event("old", "CASE-1", 10),
@@ -3971,6 +3972,7 @@ mod tests {
                 at_ms: 10,
                 run_id: None,
                 detail: Some("https://example.test/pull/1".to_string()),
+                identity: None,
             },
             WorkCaseEvent {
                 id: "new".to_string(),
@@ -3979,6 +3981,7 @@ mod tests {
                 at_ms: 20,
                 run_id: None,
                 detail: Some("https://example.test/pull/2".to_string()),
+                identity: None,
             },
             WorkCaseEvent {
                 id: "other".to_string(),
@@ -3987,6 +3990,7 @@ mod tests {
                 at_ms: 30,
                 run_id: None,
                 detail: Some("https://example.test/pull/3".to_string()),
+                identity: None,
             },
         ];
         assert_eq!(

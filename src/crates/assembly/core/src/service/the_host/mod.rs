@@ -57,7 +57,9 @@ pub use repair_loop::{
     DEFAULT_REPAIR_MAX_ATTEMPTS, DEFAULT_REPAIR_REQUEST_GRACE, REPAIR_HEAD_BRANCH_PREFIX,
     REPAIR_REQUESTED_DETAIL_PREFIX, REPAIR_REQUEST_FAILED_DETAIL_PREFIX,
 };
-pub use service::{get_global_the_host_service, set_global_the_host_service, TheHostService};
+pub use service::{
+    get_global_the_host_service, set_global_the_host_service, NewWorkItem, TheHostService,
+};
 #[cfg(all(feature = "scheduled-jobs", feature = "agent-runtime"))]
 pub use standing::{StandingOrderScheduler, StandingOrderSyncState};
 pub use verifier::{

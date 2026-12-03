@@ -333,6 +333,100 @@ impl WorkCaseEventKind {
     }
 }
 
+/// Wire marker for a run that has no focus hash yet.
+///
+/// The runtime never fabricates a hash: a run without one lands this explicit
+/// value so surfaces can render an honest "not injected" identity.
+pub const SUBJECT_FOCUS_HASH_UNHASHED: &str = "unhashed";
+
+/// Version of the subject contract runtime events are stamped with.
+///
+/// R1 has one subject contract: the event identity shape and the actor-detail
+/// conventions are versioned together. Changing what `identity` means bumps
+/// this value; old events keep the version they recorded when written.
+pub const SUBJECT_CONTRACT_VERSION: u32 = 1;
+
+/// Subject identity attached to ledger events produced by a run.
+///
+/// The subject is the host-local agent persona. `version` is the subject
+/// contract version the run executed under, and `focus_hash` identifies the
+/// focus pack the run was scoped to. Old events predate this field and stay
+/// readable through the optional `identity` on [`WorkCaseEvent`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubjectIdentity {
+    pub version: u32,
+    /// Focus-pack hash, or [`SUBJECT_FOCUS_HASH_UNHASHED`] when the run has no
+    /// hash. Never invented.
+    pub focus_hash: String,
+}
+
+impl SubjectIdentity {
+    /// Explicit placeholder identity for a run without a focus hash.
+    pub fn unhashed(version: u32) -> Self {
+        Self {
+            version,
+            focus_hash: SUBJECT_FOCUS_HASH_UNHASHED.to_string(),
+        }
+    }
+
+    /// Identity stamped by runtime chains that have not been handed a focus
+    /// pack yet: the current subject contract version with the explicit
+    /// unhashed marker. Never a fabricated hash.
+    pub fn current_unhashed() -> Self {
+        Self::unhashed(SUBJECT_CONTRACT_VERSION)
+    }
+
+    /// Whether this identity carries a real focus hash (not the explicit
+    /// unhashed marker).
+    pub fn has_focus_hash(&self) -> bool {
+        self.focus_hash != SUBJECT_FOCUS_HASH_UNHASHED
+    }
+}
+
+/// Who drove a work-case mutation.
+///
+/// `Host` is the subject acting on its own (self-opened cases), and `Owner`
+/// is the human. Actor provenance is encoded as a detail suffix, so the wire
+/// eight event kinds stay unchanged and old readers keep parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkCaseActor {
+    Host,
+    Owner,
+}
+
+impl WorkCaseActor {
+    /// Stable wire name used inside event details and logs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkCaseActor::Host => "host",
+            WorkCaseActor::Owner => "owner",
+        }
+    }
+}
+
+/// Wire detail of the `created` event that opened a case:
+/// `"opened by host"` / `"opened by owner"`.
+pub fn case_opened_detail(actor: WorkCaseActor) -> String {
+    format!("opened by {}", actor.as_str())
+}
+
+/// Wire detail of an actor-attributed `state_changed` event:
+/// `"{from} -> {to} (by host)"` / `"{from} -> {to} (by owner)"`.
+///
+/// Generic transitions that carry no actor keep the plain `"{from} -> {to}"`
+/// shape; only case opening, proposal approval, and cancellation use this
+/// suffix convention.
+pub fn state_change_detail(from: WorkCaseState, to: WorkCaseState, actor: WorkCaseActor) -> String {
+    format!(
+        "{} -> {} (by {})",
+        from.as_str(),
+        to.as_str(),
+        actor.as_str()
+    )
+}
+
 /// One append-only ledger event of a work case.
 ///
 /// Events are facts that happened; they are never rewritten or deleted, so
@@ -350,6 +444,11 @@ pub struct WorkCaseEvent {
     /// Human-readable payload (command, output summary, PR url, reason).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Subject identity of the run that produced the event. Old events (and
+    /// events not produced by a run) predate this field: absent reads as
+    /// `None` and `None` is not serialized, so old readers stay compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<SubjectIdentity>,
 }
 
 fn default_events_version() -> u32 {
@@ -704,11 +803,17 @@ mod tests {
             at_ms: 300,
             run_id: Some("session_2".to_string()),
             detail: Some("cargo test -p openbitfun-core --lib search".to_string()),
+            identity: Some(SubjectIdentity {
+                version: 1,
+                focus_hash: "focus_0123456789abcdef".to_string(),
+            }),
         };
         let json = serde_json::to_value(&full).expect("serialize");
         assert_eq!(json["caseId"], "case_ab12cd34");
         assert_eq!(json["atMs"], 300);
         assert_eq!(json["runId"], "session_2");
+        assert_eq!(json["identity"]["version"], 1);
+        assert_eq!(json["identity"]["focusHash"], "focus_0123456789abcdef");
         let parsed: WorkCaseEvent =
             serde_json::from_value(json).expect("full event must round trip");
         assert_eq!(parsed, full);
@@ -721,12 +826,82 @@ mod tests {
             at_ms: 400,
             run_id: None,
             detail: None,
+            identity: None,
         };
         let json = serde_json::to_value(&minimal).expect("serialize");
         assert!(json.get("runId").is_none());
         assert!(json.get("detail").is_none());
+        assert!(json.get("identity").is_none());
         let parsed: WorkCaseEvent = serde_json::from_value(json).expect("minimal event");
         assert_eq!(parsed, minimal);
+    }
+
+    #[test]
+    fn legacy_event_without_identity_still_parses() {
+        // Event written before subject identity existed: no `identity` key.
+        let legacy: WorkCaseEvent = serde_json::from_str(CURRENT_EVENT_JSON)
+            .expect("legacy event without identity must stay readable");
+        assert_eq!(legacy.identity, None);
+        assert_eq!(legacy.kind, WorkCaseEventKind::BlacklistHit);
+    }
+
+    #[test]
+    fn subject_identity_round_trips_camel_case_and_marks_unhashed() {
+        let identity = SubjectIdentity {
+            version: 3,
+            focus_hash: "focus_abcdef".to_string(),
+        };
+        let json = serde_json::to_value(&identity).expect("serialize");
+        assert_eq!(json["version"], 3);
+        assert_eq!(json["focusHash"], "focus_abcdef");
+        let parsed: SubjectIdentity = serde_json::from_value(json).expect("round trip");
+        assert_eq!(parsed, identity);
+
+        let unhashed = SubjectIdentity::unhashed(3);
+        assert_eq!(unhashed.focus_hash, SUBJECT_FOCUS_HASH_UNHASHED);
+        assert!(!unhashed.has_focus_hash());
+        assert!(identity.has_focus_hash());
+    }
+
+    #[test]
+    fn current_runtime_identity_is_explicitly_unhashed() {
+        let current = SubjectIdentity::current_unhashed();
+        assert_eq!(current.version, SUBJECT_CONTRACT_VERSION);
+        assert_eq!(current.focus_hash, SUBJECT_FOCUS_HASH_UNHASHED);
+        assert!(
+            !current.has_focus_hash(),
+            "the runtime must never fabricate a focus hash"
+        );
+    }
+
+    #[test]
+    fn actor_detail_convention_is_stable() {
+        assert_eq!(case_opened_detail(WorkCaseActor::Host), "opened by host");
+        assert_eq!(case_opened_detail(WorkCaseActor::Owner), "opened by owner");
+        assert_eq!(
+            state_change_detail(
+                WorkCaseState::Proposed,
+                WorkCaseState::Active,
+                WorkCaseActor::Host
+            ),
+            "proposed -> active (by host)"
+        );
+        assert_eq!(
+            state_change_detail(
+                WorkCaseState::Proposed,
+                WorkCaseState::Active,
+                WorkCaseActor::Owner
+            ),
+            "proposed -> active (by owner)"
+        );
+        assert_eq!(
+            state_change_detail(
+                WorkCaseState::Active,
+                WorkCaseState::Cancelled,
+                WorkCaseActor::Owner
+            ),
+            "active -> cancelled (by owner)"
+        );
     }
 
     const CURRENT_EVENT_JSON: &str = r#"{

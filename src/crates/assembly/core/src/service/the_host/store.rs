@@ -357,6 +357,7 @@ mod tests {
             at_ms: 42,
             run_id: Some("session_1".to_string()),
             detail: None,
+            identity: None,
         };
         store
             .save_events(&[event.clone()])

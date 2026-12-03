@@ -7026,3 +7026,66 @@ fn the_host_overview_renders_empty_cards_for_an_empty_live_ledger(
         "the empty live ledger must not keep fixture queue rows"
     );
 }
+
+/// T3 (M1 运行链): the ledger snapshot rides `RuntimeEvent::TheHostSnapshot`
+/// into the page unchanged, including the subject identity the runtime chain
+/// stamped on its events. R1 has no focus-pack pipeline, so the identity is
+/// the explicit unhashed marker — the page keeps it verbatim and never
+/// invents a hash.
+#[gpui_kit::test]
+fn the_host_runtime_snapshot_carries_subject_identity_to_the_page(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use openbitfun_product_domains::the_host::{
+        SubjectIdentity, WorkCaseEvent, WorkCaseEventKind, WorkboardSnapshot,
+        SUBJECT_CONTRACT_VERSION, SUBJECT_FOCUS_HASH_UNHASHED,
+    };
+
+    let (shell, mut window) = the_host_review_shell!(cx);
+    let identity = SubjectIdentity::current_unhashed();
+    let event = WorkCaseEvent {
+        id: "evt_identity".to_string(),
+        case_id: "CASE-1".to_string(),
+        kind: WorkCaseEventKind::RunLinked,
+        at_ms: 1_764_000_000_000,
+        run_id: Some("session_identity".to_string()),
+        detail: None,
+        identity: Some(identity.clone()),
+    };
+    let snapshot = WorkboardSnapshot {
+        recent_events: vec![event],
+        ..WorkboardSnapshot::default()
+    };
+    window.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.apply_runtime_event(
+                RuntimeEvent::TheHostSnapshot {
+                    snapshot,
+                    standing_orders: Vec::new(),
+                    standing_order_enabled: std::collections::BTreeMap::new(),
+                    main_ci: None,
+                    loop_status: crate::the_host::TheHostLoopStatus::default(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+
+    window.update(|_, cx| {
+        let shell = shell.read(cx);
+        let events = &shell.the_host.snapshot.recent_events;
+        assert_eq!(events.len(), 1, "the snapshot keeps exactly its events");
+        let carried = events[0]
+            .identity
+            .as_ref()
+            .expect("subject identity survives the runtime event");
+        assert_eq!(carried, &identity);
+        assert_eq!(carried.version, SUBJECT_CONTRACT_VERSION);
+        assert_eq!(carried.focus_hash, SUBJECT_FOCUS_HASH_UNHASHED);
+        assert!(
+            !carried.has_focus_hash(),
+            "the page renders the explicit unhashed marker, never a fabricated hash"
+        );
+    });
+}

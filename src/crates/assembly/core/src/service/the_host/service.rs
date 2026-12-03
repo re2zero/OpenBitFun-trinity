@@ -13,8 +13,9 @@ use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use chrono::Utc;
 use log::info;
 use openbitfun_product_domains::the_host::{
-    workboard_snapshot, WorkCase, WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItem,
-    WorkItemState, WorkboardSnapshot, WORKBOARD_RECENT_EVENT_LIMIT,
+    case_opened_detail, state_change_detail, workboard_snapshot, SubjectIdentity, WorkCase,
+    WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItem, WorkItemState,
+    WorkboardSnapshot, WORKBOARD_RECENT_EVENT_LIMIT,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -31,6 +32,16 @@ pub fn get_global_the_host_service() -> Option<Arc<TheHostService>> {
 /// Installs the process-wide the_host service. The first installation wins.
 pub fn set_global_the_host_service(service: Arc<TheHostService>) {
     let _ = GLOBAL_THE_HOST_SERVICE.set(service);
+}
+
+/// One work item requested when a case is opened.
+///
+/// Titles and acceptance commands are trimmed; blank values are dropped by
+/// [`TheHostService::open_case`], matching `add_work_item`'s treatment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewWorkItem {
+    pub title: String,
+    pub acceptance: Option<String>,
 }
 
 /// Host-local ledger of the the_host subject's work cases.
@@ -124,8 +135,127 @@ impl TheHostService {
             info!("TheHost work case created: id={}", case.id);
             case
         };
-        self.record_event(&case.id, WorkCaseEventKind::Created, None, None)
+        self.record_event(&case.id, WorkCaseEventKind::Created, None, None, None)
             .await;
+        Ok(case)
+    }
+
+    /// Opens a work case on behalf of `opened_by` and records who opened it.
+    ///
+    /// `Host` self-opens: the case lands `Active` in one step, and the ledger
+    /// keeps both the `created` fact and the `proposed -> active (by host)`
+    /// transition. `Owner` opens a `Proposed` case that waits for
+    /// [`Self::approve_proposal`]. Work items are attached atomically with the
+    /// case, so a crash cannot leave the case without its verifiable item.
+    pub async fn open_case(
+        &self,
+        title: String,
+        outcome: Option<String>,
+        next_action: Option<String>,
+        items: Vec<NewWorkItem>,
+        opened_by: WorkCaseActor,
+    ) -> OpenBitFunResult<WorkCase> {
+        self.open_case_with_identity(title, outcome, next_action, items, opened_by, None)
+            .await
+    }
+
+    /// [`Self::open_case`] for a runtime chain that knows the subject identity
+    /// of the producing run. The `created` and opening `state_changed` events
+    /// carry `identity`; owner-driven opens stay unstamped.
+    pub async fn open_case_with_identity(
+        &self,
+        title: String,
+        outcome: Option<String>,
+        next_action: Option<String>,
+        items: Vec<NewWorkItem>,
+        opened_by: WorkCaseActor,
+        identity: Option<SubjectIdentity>,
+    ) -> OpenBitFunResult<WorkCase> {
+        let title = title.trim().to_string();
+        if title.is_empty() {
+            return Err(OpenBitFunError::validation(
+                "TheHost work case title must not be empty".to_string(),
+            ));
+        }
+        let outcome = trim_optional(outcome);
+        let next_action = trim_optional(next_action);
+        let mut requested_items = Vec::with_capacity(items.len());
+        for item in items {
+            let item_title = item.title.trim().to_string();
+            if item_title.is_empty() {
+                return Err(OpenBitFunError::validation(
+                    "TheHost work item title must not be empty".to_string(),
+                ));
+            }
+            requested_items.push((item_title, trim_optional(item.acceptance)));
+        }
+
+        let target_state = match opened_by {
+            WorkCaseActor::Host => WorkCaseState::Active,
+            WorkCaseActor::Owner => WorkCaseState::Proposed,
+        };
+
+        let case = {
+            let _guard = self.mutation_lock.lock().await;
+            let mut cases = self.cases.write().await;
+            let now = now_ms();
+            let id = generate_case_id(&cases);
+            let mut case = WorkCase {
+                id: id.clone(),
+                title,
+                state: target_state,
+                outcome,
+                next_action,
+                work_items: Vec::new(),
+                run_ids: Vec::new(),
+                standing_order_id: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+                revision: 0,
+            };
+            for (item_title, acceptance) in requested_items {
+                let item_id = generate_work_item_id(&case);
+                case.work_items.push(WorkItem {
+                    id: item_id,
+                    title: item_title,
+                    state: WorkItemState::Pending,
+                    acceptance,
+                    verified_at_ms: None,
+                });
+            }
+            cases.insert(id, case.clone());
+            self.persist_locked(&cases).await?;
+            info!(
+                "TheHost work case opened: id={} by={} state={}",
+                case.id,
+                opened_by.as_str(),
+                case.state.as_str()
+            );
+            case
+        };
+
+        self.record_event(
+            &case.id,
+            WorkCaseEventKind::Created,
+            None,
+            Some(case_opened_detail(opened_by)),
+            identity.clone(),
+        )
+        .await;
+        if target_state == WorkCaseState::Active {
+            self.record_event(
+                &case.id,
+                WorkCaseEventKind::StateChanged,
+                None,
+                Some(state_change_detail(
+                    WorkCaseState::Proposed,
+                    WorkCaseState::Active,
+                    opened_by,
+                )),
+                identity,
+            )
+            .await;
+        }
         Ok(case)
     }
 
@@ -136,6 +266,18 @@ impl TheHostService {
         &self,
         case_id: &str,
         next: WorkCaseState,
+    ) -> OpenBitFunResult<WorkCase> {
+        self.transition_case_with_identity(case_id, next, None)
+            .await
+    }
+
+    /// [`Self::transition_case`] for a runtime chain that knows the subject
+    /// identity of the producing run.
+    pub async fn transition_case_with_identity(
+        &self,
+        case_id: &str,
+        next: WorkCaseState,
+        identity: Option<SubjectIdentity>,
     ) -> OpenBitFunResult<WorkCase> {
         let mut previous_state = None;
         let (snapshot, changed) = self
@@ -169,6 +311,97 @@ impl TheHostService {
                     WorkCaseEventKind::StateChanged,
                     None,
                     Some(format!("{} -> {}", previous.as_str(), next.as_str())),
+                    identity,
+                )
+                .await;
+            }
+        }
+        Ok(snapshot)
+    }
+
+    /// Approves an owner-facing proposal: `Proposed -> Active` recorded as
+    /// `proposed -> active (by owner)`. Approving an already active case is an
+    /// idempotent no-op; any other state is rejected.
+    pub async fn approve_proposal(&self, case_id: &str) -> OpenBitFunResult<WorkCase> {
+        let mut approved_from = None;
+        let (snapshot, changed) = self
+            .mutate(case_id, |case| match case.state {
+                WorkCaseState::Proposed => {
+                    approved_from = Some(case.state);
+                    case.state = WorkCaseState::Active;
+                    Ok(true)
+                }
+                // Double-click or replay: already approved, no second event.
+                WorkCaseState::Active => Ok(false),
+                state => Err(OpenBitFunError::validation(format!(
+                    "TheHost work case {} cannot approve a proposal from {}",
+                    case.id,
+                    state.as_str()
+                ))),
+            })
+            .await?;
+        if changed {
+            if let Some(previous) = approved_from {
+                self.record_event(
+                    case_id,
+                    WorkCaseEventKind::StateChanged,
+                    None,
+                    Some(state_change_detail(
+                        previous,
+                        WorkCaseState::Active,
+                        WorkCaseActor::Owner,
+                    )),
+                    None,
+                )
+                .await;
+            }
+        }
+        Ok(snapshot)
+    }
+
+    /// Cancels a case on the owner's behalf: `Proposed -> Cancelled`,
+    /// `Active -> Cancelled`, or `Blocked -> Cancelled` as declared by the
+    /// state machine, recorded as `{from} -> cancelled (by owner)` with the
+    /// optional reason appended. Cancelling an already cancelled case is an
+    /// idempotent no-op; terminal or review states are rejected.
+    pub async fn cancel_case(
+        &self,
+        case_id: &str,
+        reason: Option<String>,
+    ) -> OpenBitFunResult<WorkCase> {
+        let reason = trim_optional(reason);
+        let mut cancelled_from = None;
+        let (snapshot, changed) = self
+            .mutate(case_id, |case| {
+                if case.state == WorkCaseState::Cancelled {
+                    return Ok(false);
+                }
+                if !case.state.can_transition_to(WorkCaseState::Cancelled) {
+                    return Err(OpenBitFunError::validation(format!(
+                        "TheHost work case {} cannot cancel from {}",
+                        case.id,
+                        case.state.as_str()
+                    )));
+                }
+                cancelled_from = Some(case.state);
+                case.state = WorkCaseState::Cancelled;
+                Ok(true)
+            })
+            .await?;
+        if changed {
+            if let Some(previous) = cancelled_from {
+                let mut detail =
+                    state_change_detail(previous, WorkCaseState::Cancelled, WorkCaseActor::Owner);
+                if let Some(reason) = reason {
+                    detail.push_str("; reason: ");
+                    detail.push_str(&reason);
+                }
+                self.record_event(
+                    case_id,
+                    WorkCaseEventKind::StateChanged,
+                    None,
+                    Some(detail),
+                    None,
                 )
                 .await;
             }
@@ -236,6 +469,17 @@ impl TheHostService {
     /// Attributes a run (= session) to a case. Duplicate links are no-ops.
     /// Every new link lands a `RunLinked` event attributed to the run.
     pub async fn link_run(&self, case_id: &str, session_id: &str) -> OpenBitFunResult<WorkCase> {
+        self.link_run_with_identity(case_id, session_id, None).await
+    }
+
+    /// [`Self::link_run`] for a runtime chain that knows the subject identity
+    /// of the linked run: the `RunLinked` event carries it.
+    pub async fn link_run_with_identity(
+        &self,
+        case_id: &str,
+        session_id: &str,
+        identity: Option<SubjectIdentity>,
+    ) -> OpenBitFunResult<WorkCase> {
         let session_id = session_id.trim().to_string();
         if session_id.is_empty() {
             return Err(OpenBitFunError::validation(
@@ -257,6 +501,7 @@ impl TheHostService {
                 WorkCaseEventKind::RunLinked,
                 Some(session_id),
                 None,
+                identity,
             )
             .await;
         }
@@ -313,6 +558,19 @@ impl TheHostService {
         item_id: &str,
         state: WorkItemState,
     ) -> OpenBitFunResult<WorkCase> {
+        self.report_work_item_state_with_identity(case_id, item_id, state, None)
+            .await
+    }
+
+    /// [`Self::report_work_item_state`] for a runtime chain that knows the
+    /// subject identity of the producing run.
+    pub async fn report_work_item_state_with_identity(
+        &self,
+        case_id: &str,
+        item_id: &str,
+        state: WorkItemState,
+        identity: Option<SubjectIdentity>,
+    ) -> OpenBitFunResult<WorkCase> {
         if !state.is_model_reportable() {
             return Err(OpenBitFunError::validation(
                 "Work item state verified can only be set by the host verifier".to_string(),
@@ -341,6 +599,7 @@ impl TheHostService {
                 WorkCaseEventKind::ItemFailed,
                 None,
                 Some(format!("work item {item_id} reported failed")),
+                identity,
             )
             .await;
         }
@@ -355,6 +614,18 @@ impl TheHostService {
         &self,
         case_id: &str,
         item_id: &str,
+    ) -> OpenBitFunResult<WorkCase> {
+        self.verify_work_item_with_identity(case_id, item_id, None)
+            .await
+    }
+
+    /// [`Self::verify_work_item`] for a runtime chain that knows the subject
+    /// identity of the producing run.
+    pub async fn verify_work_item_with_identity(
+        &self,
+        case_id: &str,
+        item_id: &str,
+        identity: Option<SubjectIdentity>,
     ) -> OpenBitFunResult<WorkCase> {
         let mut verified_title = None;
         let (snapshot, changed) = self
@@ -380,6 +651,7 @@ impl TheHostService {
                 WorkCaseEventKind::ItemVerified,
                 None,
                 verified_title,
+                identity,
             )
             .await;
         }
@@ -396,6 +668,20 @@ impl TheHostService {
         run_id: Option<String>,
         detail: Option<String>,
     ) -> OpenBitFunResult<WorkCaseEvent> {
+        self.append_case_event_with_identity(case_id, kind, run_id, detail, None)
+            .await
+    }
+
+    /// [`Self::append_case_event`] for a runtime chain that knows the subject
+    /// identity of the producing run: the new event carries it.
+    pub async fn append_case_event_with_identity(
+        &self,
+        case_id: &str,
+        kind: WorkCaseEventKind,
+        run_id: Option<String>,
+        detail: Option<String>,
+        identity: Option<SubjectIdentity>,
+    ) -> OpenBitFunResult<WorkCaseEvent> {
         let run_id = run_id.filter(|value| !value.trim().is_empty());
         let detail = detail.filter(|value| !value.trim().is_empty());
 
@@ -411,6 +697,7 @@ impl TheHostService {
             at_ms: now_ms(),
             run_id,
             detail,
+            identity,
         };
         events.push(event.clone());
         self.store.save_events(&events).await?;
@@ -454,8 +741,12 @@ impl TheHostService {
         kind: WorkCaseEventKind,
         run_id: Option<String>,
         detail: Option<String>,
+        identity: Option<SubjectIdentity>,
     ) {
-        if let Err(error) = self.append_case_event(case_id, kind, run_id, detail).await {
+        if let Err(error) = self
+            .append_case_event_with_identity(case_id, kind, run_id, detail, identity)
+            .await
+        {
             log::warn!(
                 "TheHost automatic event append failed: case={} kind={} error={}",
                 case_id,
@@ -500,6 +791,13 @@ impl TheHostService {
 
 pub(super) fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
+}
+
+/// Trims an optional free-form field and drops it when it is blank.
+fn trim_optional(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 pub(super) fn unknown_case_error(case_id: &str) -> OpenBitFunError {
@@ -850,5 +1148,392 @@ mod tests {
         assert_eq!(event.run_id, None);
         assert_eq!(event.detail, None);
         assert!(event.id.starts_with("evt_"));
+    }
+
+    #[tokio::test]
+    async fn runtime_writes_stamp_subject_identity_and_owner_writes_stay_unstamped() {
+        let user_root = temp_user_root();
+        let identity = SubjectIdentity::current_unhashed();
+        let case_id;
+        {
+            let service = new_service(user_root.clone()).await;
+            let case = service
+                .create_case("keep main green".to_string(), None)
+                .await
+                .expect("create case");
+            case_id = case.id.clone();
+
+            let event = service
+                .append_case_event_with_identity(
+                    &case.id,
+                    WorkCaseEventKind::Note,
+                    Some("session_identity".to_string()),
+                    Some("runtime note".to_string()),
+                    Some(identity.clone()),
+                )
+                .await
+                .expect("identity-stamped event");
+            assert_eq!(event.identity, Some(identity.clone()));
+            assert!(!event.identity.as_ref().expect("identity").has_focus_hash());
+
+            // Owner-driven writes stay unstamped: no event fabricates a
+            // subject identity of its own.
+            service
+                .approve_proposal(&case_id)
+                .await
+                .expect("approve proposal");
+            let events = service.case_events(&case_id).await;
+            let created = events
+                .iter()
+                .find(|event| event.kind == WorkCaseEventKind::Created)
+                .expect("created event");
+            assert_eq!(created.identity, None);
+            let approved = events
+                .iter()
+                .find(|event| {
+                    event.kind == WorkCaseEventKind::StateChanged
+                        && event.detail.as_deref() == Some("proposed -> active (by owner)")
+                })
+                .expect("owner approval event");
+            assert_eq!(approved.identity, None);
+        }
+
+        // The stamped identity survives the append-only store reload.
+        let reloaded = new_service(user_root).await;
+        let events = reloaded.case_events(&case_id).await;
+        let stamped = events
+            .iter()
+            .find(|event| event.run_id.as_deref() == Some("session_identity"))
+            .expect("stamped event survives reload");
+        assert_eq!(stamped.identity, Some(identity));
+    }
+
+    #[tokio::test]
+    async fn open_case_as_host_activates_and_records_actor_provenance() {
+        let user_root = temp_user_root();
+        let service = new_service(user_root).await;
+
+        let case = service
+            .open_case(
+                "keep main green".to_string(),
+                Some("main is green again".to_string()),
+                Some("start a repair run".to_string()),
+                vec![NewWorkItem {
+                    title: "repair the red build".to_string(),
+                    acceptance: Some("cargo test -p demo".to_string()),
+                }],
+                WorkCaseActor::Host,
+            )
+            .await
+            .expect("host self-open");
+
+        assert_eq!(case.state, WorkCaseState::Active);
+        assert_eq!(case.outcome.as_deref(), Some("main is green again"));
+        assert_eq!(case.next_action.as_deref(), Some("start a repair run"));
+        assert_eq!(case.work_items.len(), 1);
+        assert_eq!(case.work_items[0].state, WorkItemState::Pending);
+        assert_eq!(
+            case.work_items[0].acceptance.as_deref(),
+            Some("cargo test -p demo")
+        );
+
+        let events = service.case_events(&case.id).await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, WorkCaseEventKind::Created);
+        assert_eq!(events[0].detail.as_deref(), Some("opened by host"));
+        assert_eq!(events[0].identity, None, "events never fabricate identity");
+        assert_eq!(events[1].kind, WorkCaseEventKind::StateChanged);
+        assert_eq!(
+            events[1].detail.as_deref(),
+            Some("proposed -> active (by host)")
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_open_stays_proposed_until_approval() {
+        let user_root = temp_user_root();
+        let service = new_service(user_root).await;
+
+        let case = service
+            .open_case(
+                "proposal".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Owner,
+            )
+            .await
+            .expect("owner open");
+
+        assert_eq!(case.state, WorkCaseState::Proposed);
+        let events = service.case_events(&case.id).await;
+        assert_eq!(events.len(), 1, "a proposal does not transition yet");
+        assert_eq!(events[0].kind, WorkCaseEventKind::Created);
+        assert_eq!(events[0].detail.as_deref(), Some("opened by owner"));
+
+        let approved = service
+            .approve_proposal(&case.id)
+            .await
+            .expect("approve proposal");
+        assert_eq!(approved.state, WorkCaseState::Active);
+
+        let events = service.case_events(&case.id).await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].kind, WorkCaseEventKind::StateChanged);
+        assert_eq!(
+            events[1].detail.as_deref(),
+            Some("proposed -> active (by owner)")
+        );
+
+        // Double-click idempotency: already active, no duplicate event.
+        let again = service
+            .approve_proposal(&case.id)
+            .await
+            .expect("approve again");
+        assert_eq!(again.state, WorkCaseState::Active);
+        assert_eq!(service.case_events(&case.id).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn approve_proposal_rejects_unknown_terminal_and_blocked_cases() {
+        let user_root = temp_user_root();
+        let service = new_service(user_root).await;
+
+        service
+            .approve_proposal("case_missing")
+            .await
+            .expect_err("unknown case must be rejected");
+
+        let cancelled = service
+            .open_case(
+                "withdrawn".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Owner,
+            )
+            .await
+            .expect("owner open");
+        service
+            .cancel_case(&cancelled.id, Some("withdrawn".to_string()))
+            .await
+            .expect("cancel proposal");
+        service
+            .approve_proposal(&cancelled.id)
+            .await
+            .expect_err("a cancelled proposal can no longer be approved");
+
+        let blocked = service
+            .open_case(
+                "blocked".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Host,
+            )
+            .await
+            .expect("host open");
+        service
+            .transition_case(&blocked.id, WorkCaseState::Blocked)
+            .await
+            .expect("block");
+        service
+            .approve_proposal(&blocked.id)
+            .await
+            .expect_err("only a proposed case can be approved");
+    }
+
+    #[tokio::test]
+    async fn cancel_case_records_actor_suffix_and_optional_reason() {
+        let user_root = temp_user_root();
+        let service = new_service(user_root).await;
+
+        let proposed = service
+            .open_case(
+                "duplicate".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Owner,
+            )
+            .await
+            .expect("owner open");
+        let cancelled = service
+            .cancel_case(&proposed.id, Some("  duplicate of #12  ".to_string()))
+            .await
+            .expect("cancel proposal");
+        assert_eq!(cancelled.state, WorkCaseState::Cancelled);
+        let events = service.case_events(&proposed.id).await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].kind, WorkCaseEventKind::StateChanged);
+        assert_eq!(
+            events[1].detail.as_deref(),
+            Some("proposed -> cancelled (by owner); reason: duplicate of #12")
+        );
+
+        // Replay idempotency: a second cancel is a no-op without an event.
+        service
+            .cancel_case(&proposed.id, None)
+            .await
+            .expect("cancel again");
+        assert_eq!(service.case_events(&proposed.id).await.len(), 2);
+
+        // Active cases cancel too; a blank reason is trimmed away.
+        let active = service
+            .open_case(
+                "cancel mid-flight".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Host,
+            )
+            .await
+            .expect("host open");
+        service
+            .cancel_case(&active.id, Some("   ".to_string()))
+            .await
+            .expect("cancel active");
+        let events = service.case_events(&active.id).await;
+        assert_eq!(
+            events.last().expect("cancel event").detail.as_deref(),
+            Some("active -> cancelled (by owner)")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_case_rejects_states_the_machine_cannot_cancel() {
+        let user_root = temp_user_root();
+        let service = new_service(user_root).await;
+
+        let review = service
+            .open_case(
+                "in review".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Host,
+            )
+            .await
+            .expect("host open");
+        service
+            .transition_case(&review.id, WorkCaseState::Review)
+            .await
+            .expect("review");
+        service
+            .cancel_case(&review.id, None)
+            .await
+            .expect_err("review -> cancelled is not declared");
+
+        let archived = service
+            .open_case(
+                "settled".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Host,
+            )
+            .await
+            .expect("host open");
+        for state in [
+            WorkCaseState::Review,
+            WorkCaseState::Closed,
+            WorkCaseState::Archived,
+        ] {
+            service
+                .transition_case(&archived.id, state)
+                .await
+                .expect("settle");
+        }
+        service
+            .cancel_case(&archived.id, None)
+            .await
+            .expect_err("terminal cases never cancel again");
+    }
+
+    #[tokio::test]
+    async fn open_case_trims_blank_fields_and_rejects_blank_titles() {
+        let user_root = temp_user_root();
+        let service = new_service(user_root).await;
+
+        let case = service
+            .open_case(
+                "  trimmed title  ".to_string(),
+                Some("   ".to_string()),
+                Some("  next step  ".to_string()),
+                vec![NewWorkItem {
+                    title: "  trimmed step  ".to_string(),
+                    acceptance: Some("   ".to_string()),
+                }],
+                WorkCaseActor::Owner,
+            )
+            .await
+            .expect("open with blank optional fields");
+
+        assert_eq!(case.title, "trimmed title");
+        assert_eq!(case.outcome, None);
+        assert_eq!(case.next_action.as_deref(), Some("next step"));
+        assert_eq!(case.work_items[0].title, "trimmed step");
+        assert_eq!(case.work_items[0].acceptance, None);
+
+        service
+            .open_case(
+                "   ".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Owner,
+            )
+            .await
+            .expect_err("blank case title rejected");
+        service
+            .open_case(
+                "case".to_string(),
+                None,
+                None,
+                vec![NewWorkItem {
+                    title: "   ".to_string(),
+                    acceptance: None,
+                }],
+                WorkCaseActor::Owner,
+            )
+            .await
+            .expect_err("blank work-item title rejected");
+    }
+
+    #[tokio::test]
+    async fn opened_case_and_actor_events_survive_reload() {
+        let user_root = temp_user_root();
+        let case_id;
+        {
+            let service = new_service(user_root.clone()).await;
+            let case = service
+                .open_case(
+                    "durable host case".to_string(),
+                    None,
+                    Some("keep going".to_string()),
+                    vec![NewWorkItem {
+                        title: "step".to_string(),
+                        acceptance: Some("cargo test".to_string()),
+                    }],
+                    WorkCaseActor::Host,
+                )
+                .await
+                .expect("host open");
+            case_id = case.id;
+        }
+
+        let reloaded = new_service(user_root).await;
+        let case = reloaded.get_case(&case_id).await.expect("case reloaded");
+        assert_eq!(case.state, WorkCaseState::Active);
+        assert_eq!(case.next_action.as_deref(), Some("keep going"));
+        assert_eq!(case.work_items.len(), 1);
+
+        let events = reloaded.case_events(&case_id).await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].detail.as_deref(), Some("opened by host"));
+        assert_eq!(
+            events[1].detail.as_deref(),
+            Some("proposed -> active (by host)")
+        );
     }
 }

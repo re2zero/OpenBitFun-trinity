@@ -34,15 +34,15 @@ use log::{info, warn};
 use tokio::sync::Mutex;
 
 use openbitfun_product_domains::the_host::{
-    first_unresolved_work_item, MainCiCheck, MainCiSignal, MainCiState, WorkCase, WorkCaseEvent,
-    WorkCaseEventKind, WorkCaseState, WorkItem, WorkItemState,
+    first_unresolved_work_item, MainCiCheck, MainCiSignal, MainCiState, SubjectIdentity, WorkCase,
+    WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItem, WorkItemState,
 };
 
 use crate::service::cron::{CronSchedule, CronWorkspaceRef};
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 
 use super::ci::{MainCiAlert, MainCiAlertSink, MainCiPoller, MainCiPollerConfig, MainCiProbe};
-use super::service::{now_ms, TheHostService};
+use super::service::{now_ms, NewWorkItem, TheHostService};
 use super::standing::StandingOrderScheduler;
 use super::verifier::{TheHostVerificationOutcome, TheHostVerifier};
 
@@ -303,11 +303,23 @@ pub struct RepairLoopTick {
 pub struct TheHostLedgerAlertSink {
     service: Arc<TheHostService>,
     case_id: Option<String>,
+    identity: SubjectIdentity,
 }
 
 impl TheHostLedgerAlertSink {
     pub fn new(service: Arc<TheHostService>, case_id: Option<String>) -> Self {
-        Self { service, case_id }
+        Self {
+            service,
+            case_id,
+            identity: SubjectIdentity::current_unhashed(),
+        }
+    }
+
+    /// Stamps the alert facts with `identity` instead of the explicit
+    /// unhashed runtime identity.
+    pub fn with_subject_identity(mut self, identity: SubjectIdentity) -> Self {
+        self.identity = identity;
+        self
     }
 }
 
@@ -318,11 +330,12 @@ impl MainCiAlertSink for TheHostLedgerAlertSink {
             Some(case_id) => {
                 if let Err(error) = self
                     .service
-                    .append_case_event(
+                    .append_case_event_with_identity(
                         case_id,
                         WorkCaseEventKind::Note,
                         None,
                         Some(format!("main CI alert: {}", alert.describe())),
+                        Some(self.identity.clone()),
                     )
                     .await
                 {
@@ -565,6 +578,10 @@ pub struct RepairLoop {
     config: RepairLoopConfig,
     previous_signal: StdMutex<Option<MainCiSignal>>,
     tick_lock: Mutex<()>,
+    /// Subject identity stamped on every ledger event this loop writes. R1 has
+    /// no focus-pack pipeline, so it defaults to the explicit unhashed runtime
+    /// identity; a future pipeline hands the real one in.
+    subject_identity: SubjectIdentity,
 }
 
 impl RepairLoop {
@@ -595,7 +612,20 @@ impl RepairLoop {
             config,
             previous_signal: StdMutex::new(None),
             tick_lock: Mutex::new(()),
+            subject_identity: SubjectIdentity::current_unhashed(),
         })
+    }
+
+    /// Stamps the loop's events with `identity` instead of the explicit
+    /// unhashed runtime identity.
+    pub fn with_subject_identity(mut self, identity: SubjectIdentity) -> Self {
+        self.subject_identity = identity;
+        self
+    }
+
+    /// The identity every event this loop writes carries.
+    pub fn subject_identity(&self) -> &SubjectIdentity {
+        &self.subject_identity
     }
 
     pub fn config(&self) -> &RepairLoopConfig {
@@ -611,10 +641,13 @@ impl RepairLoop {
         let _guard = self.tick_lock.lock().await;
         let existing = self.find_open_case().await;
 
-        let sink: Arc<dyn MainCiAlertSink> = Arc::new(TheHostLedgerAlertSink::new(
-            self.service.clone(),
-            existing.as_ref().map(|case| case.id.clone()),
-        ));
+        let sink: Arc<dyn MainCiAlertSink> = Arc::new(
+            TheHostLedgerAlertSink::new(
+                self.service.clone(),
+                existing.as_ref().map(|case| case.id.clone()),
+            )
+            .with_subject_identity(self.subject_identity.clone()),
+        );
         let poller = MainCiPoller::with_alert_sink(
             self.probe.clone(),
             MainCiPollerConfig::for_branch(&self.config.branch),
@@ -757,34 +790,30 @@ impl RepairLoop {
     ) -> OpenBitFunResult<()> {
         let case = self
             .service
-            .create_case(
+            .open_case_with_identity(
                 self.incident_title(signal.revision.as_deref()),
                 Some(format!(
                     "A draft pull request with a host-verified fix for the {} CI failure",
                     self.config.branch
                 )),
+                Some("start a repair run".to_string()),
+                vec![NewWorkItem {
+                    title: self.config.work_item_title.clone(),
+                    acceptance: self.config.acceptance_command.clone(),
+                }],
+                WorkCaseActor::Host,
+                Some(self.subject_identity.clone()),
             )
             .await?;
         self.service
-            .add_work_item(
-                &case.id,
-                self.config.work_item_title.clone(),
-                self.config.acceptance_command.clone(),
-            )
-            .await?;
-        self.service
-            .transition_case(&case.id, WorkCaseState::Active)
-            .await?;
-        self.service
-            .append_case_event(
+            .append_case_event_with_identity(
                 &case.id,
                 WorkCaseEventKind::Note,
                 None,
                 Some(self.describe_red_signal(signal)),
+                Some(self.subject_identity.clone()),
             )
             .await?;
-        self.set_next_action(&case.id, Some("start a repair run".to_string()))
-            .await;
         info!(
             "TheHost repair case opened: case={} branch={} revision={}",
             case.id,
@@ -849,7 +878,11 @@ impl RepairLoop {
             }
             LoopDecision::Activate => {
                 self.service
-                    .transition_case(&case.id, WorkCaseState::Active)
+                    .transition_case_with_identity(
+                        &case.id,
+                        WorkCaseState::Active,
+                        Some(self.subject_identity.clone()),
+                    )
                     .await?;
                 actions.push(RepairLoopAction::CaseActivated { case_id: case.id });
             }
@@ -904,13 +937,14 @@ impl RepairLoop {
         match self.starter.start_repair_run(request).await {
             Ok(()) => {
                 self.service
-                    .append_case_event(
+                    .append_case_event_with_identity(
                         &case.id,
                         WorkCaseEventKind::Note,
                         None,
                         Some(format!(
                             "{REPAIR_REQUESTED_DETAIL_PREFIX}{attempt} ({reason})"
                         )),
+                        Some(self.subject_identity.clone()),
                     )
                     .await?;
                 self.set_next_action(
@@ -929,11 +963,12 @@ impl RepairLoop {
             }
             Err(error) => {
                 self.service
-                    .append_case_event(
+                    .append_case_event_with_identity(
                         &case.id,
                         WorkCaseEventKind::Note,
                         None,
                         Some(format!("{REPAIR_REQUEST_FAILED_DETAIL_PREFIX}{error}")),
+                        Some(self.subject_identity.clone()),
                     )
                     .await?;
                 self.set_next_action(&case.id, Some("retry the repair run request".to_string()))
@@ -990,11 +1025,12 @@ impl RepairLoop {
                 }
                 Err(error) => {
                     self.service
-                        .append_case_event(
+                        .append_case_event_with_identity(
                             &case.id,
                             WorkCaseEventKind::Note,
                             None,
                             Some(format!("repair verification could not run: {error}")),
+                            Some(self.subject_identity.clone()),
                         )
                         .await?;
                     self.set_next_action(
@@ -1011,9 +1047,11 @@ impl RepairLoop {
             return Ok(());
         }
 
-        self.service.verify_work_item(&case.id, item_id).await?;
         self.service
-            .append_case_event(
+            .verify_work_item_with_identity(&case.id, item_id, Some(self.subject_identity.clone()))
+            .await?;
+        self.service
+            .append_case_event_with_identity(
                 &case.id,
                 WorkCaseEventKind::Note,
                 None,
@@ -1021,6 +1059,7 @@ impl RepairLoop {
                     "main CI green on branch {}: host verified work item {}",
                     signal.branch, item_id
                 )),
+                Some(self.subject_identity.clone()),
             )
             .await?;
         self.set_next_action(&case.id, Some("await draft PR".to_string()))
@@ -1048,16 +1087,20 @@ impl RepairLoop {
         match self.publisher.publish_draft_pr(request).await {
             Ok(pull_request) => {
                 self.service
-                    .append_case_event(
+                    .append_case_event_with_identity(
                         &case.id,
                         WorkCaseEventKind::PullRequestLinked,
                         None,
                         Some(pull_request.url.clone()),
+                        Some(self.subject_identity.clone()),
                     )
                     .await?;
                 self.set_next_action(&case.id, Some("draft PR linked; closing case".to_string()))
                     .await;
-                let closure = self.service.close_green_case(&case.id).await?;
+                let closure = self
+                    .service
+                    .close_green_case_with_identity(&case.id, self.subject_identity.clone())
+                    .await?;
                 info!(
                     "TheHost repair draft PR linked: case={} url={} closed={}",
                     case.id,
@@ -1077,11 +1120,12 @@ impl RepairLoop {
             }
             Err(error) => {
                 self.service
-                    .append_case_event(
+                    .append_case_event_with_identity(
                         &case.id,
                         WorkCaseEventKind::Note,
                         None,
                         Some(format!("draft PR creation failed: {error}")),
+                        Some(self.subject_identity.clone()),
                     )
                     .await?;
                 self.set_next_action(&case.id, Some("retry draft PR creation".to_string()))
@@ -1104,7 +1148,10 @@ impl RepairLoop {
         case: &WorkCase,
         actions: &mut Vec<RepairLoopAction>,
     ) -> OpenBitFunResult<()> {
-        let closure = self.service.close_green_case(&case.id).await?;
+        let closure = self
+            .service
+            .close_green_case_with_identity(&case.id, self.subject_identity.clone())
+            .await?;
         actions.push(RepairLoopAction::CaseClosed {
             case_id: case.id.clone(),
         });
@@ -1125,14 +1172,19 @@ impl RepairLoop {
         actions: &mut Vec<RepairLoopAction>,
     ) -> OpenBitFunResult<()> {
         self.service
-            .transition_case(&case.id, WorkCaseState::Blocked)
+            .transition_case_with_identity(
+                &case.id,
+                WorkCaseState::Blocked,
+                Some(self.subject_identity.clone()),
+            )
             .await?;
         self.service
-            .append_case_event(
+            .append_case_event_with_identity(
                 &case.id,
                 WorkCaseEventKind::Note,
                 None,
                 Some(format!("repair loop blocked: {reason}")),
+                Some(self.subject_identity.clone()),
             )
             .await?;
         self.set_next_action(
@@ -1158,14 +1210,19 @@ impl RepairLoop {
         actions: &mut Vec<RepairLoopAction>,
     ) -> OpenBitFunResult<()> {
         self.service
-            .transition_case(&case.id, WorkCaseState::Cancelled)
+            .transition_case_with_identity(
+                &case.id,
+                WorkCaseState::Cancelled,
+                Some(self.subject_identity.clone()),
+            )
             .await?;
         self.service
-            .append_case_event(
+            .append_case_event_with_identity(
                 &case.id,
                 WorkCaseEventKind::Note,
                 None,
                 Some(format!("repair case cancelled: {reason}")),
+                Some(self.subject_identity.clone()),
             )
             .await?;
         info!(
@@ -1410,7 +1467,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use openbitfun_product_domains::the_host::{
-        MainCiCheckSummary, WorkCaseEvent, WorkCaseEventKind,
+        MainCiCheckSummary, WorkCaseEvent, WorkCaseEventKind, SUBJECT_CONTRACT_VERSION,
+        SUBJECT_FOCUS_HASH_UNHASHED,
     };
 
     use super::super::ci::{MainCiObservation, MainCiProbeError};
@@ -1817,6 +1875,18 @@ mod tests {
                 .as_deref()
                 .is_some_and(|detail| detail.starts_with(REPAIR_REQUESTED_DETAIL_PREFIX))
         }));
+        // Every ledger event this loop wrote carries the explicit runtime
+        // identity: the current subject contract version with the unhashed
+        // marker. R1 has no focus-pack pipeline, so a hash would be a lie.
+        for event in &events {
+            let identity = event
+                .identity
+                .as_ref()
+                .unwrap_or_else(|| panic!("loop event {} carries identity", event.kind.as_str()));
+            assert_eq!(identity.version, SUBJECT_CONTRACT_VERSION);
+            assert_eq!(identity.focus_hash, SUBJECT_FOCUS_HASH_UNHASHED);
+            assert!(!identity.has_focus_hash());
+        }
     }
 
     #[tokio::test]
@@ -2362,6 +2432,7 @@ mod tests {
                 detail: Some(format!(
                     "{REPAIR_REQUESTED_DETAIL_PREFIX}1 (main CI is red)"
                 )),
+                identity: None,
             },
             WorkCaseEvent {
                 id: "evt_2".to_string(),
@@ -2370,6 +2441,7 @@ mod tests {
                 at_ms: 20,
                 run_id: Some("session_1".to_string()),
                 detail: None,
+                identity: None,
             },
             WorkCaseEvent {
                 id: "evt_3".to_string(),
@@ -2378,6 +2450,7 @@ mod tests {
                 at_ms: 30,
                 run_id: None,
                 detail: None,
+                identity: None,
             },
             WorkCaseEvent {
                 id: "evt_4".to_string(),
@@ -2386,6 +2459,7 @@ mod tests {
                 at_ms: 40,
                 run_id: None,
                 detail: Some(format!("{REPAIR_REQUEST_FAILED_DETAIL_PREFIX}boom")),
+                identity: None,
             },
             WorkCaseEvent {
                 id: "evt_5".to_string(),
@@ -2394,6 +2468,7 @@ mod tests {
                 at_ms: 50,
                 run_id: Some("session_2".to_string()),
                 detail: None,
+                identity: None,
             },
         ];
 
@@ -2414,6 +2489,7 @@ mod tests {
             at_ms: 60,
             run_id: Some("session_3".to_string()),
             detail: None,
+            identity: None,
         });
         let facts_after = repair_facts(&events_after_retry, "case_1");
         assert_eq!(facts_after.last_run_linked_seq, Some(5));
