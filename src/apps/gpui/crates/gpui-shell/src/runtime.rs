@@ -1752,6 +1752,42 @@ impl RuntimeHandle {
         });
     }
 
+    /// Turns one case's budget hard stop on or off: rewrites the case's own
+    /// budget with the enforce flag flipped (same allowance and threshold),
+    /// then republishes the workboard so the switch shows service truth.
+    pub(crate) fn the_host_set_case_budget(
+        &self,
+        case_id: String,
+        max_turns: u32,
+        warn_at_pct: u8,
+        enforce: bool,
+        tx: mpsc::UnboundedSender<RuntimeEvent>,
+    ) {
+        let loop_runtime = self.the_host.clone();
+        self.tokio.spawn(async move {
+            let Some(service) = openbitfun_core::service::the_host::get_global_the_host_service()
+            else {
+                let _ = tx.send(RuntimeEvent::TheHostActionFailed(
+                    "case budget: the host service is not initialized".to_string(),
+                ));
+                return;
+            };
+            let request = openbitfun_product_domains::the_host::CaseBudget {
+                max_turns,
+                warn_at_pct,
+                enforce,
+            };
+            if let Err(error) = service.set_case_budget(&case_id, Some(request)).await {
+                tracing::error!("Failed to set the-host case budget: {error}");
+                let _ = tx.send(RuntimeEvent::TheHostActionFailed(format!(
+                    "case budget: {error}"
+                )));
+            }
+            // Always republish: a failed write must snap the switch back.
+            publish_the_host_snapshot(&tx, loop_runtime.as_ref()).await;
+        });
+    }
+
     /// Enables or disables one managed standing order's cron job, then
     /// republishes the workboard so the card shows the cron-side truth instead
     /// of the optimistic local toggle.

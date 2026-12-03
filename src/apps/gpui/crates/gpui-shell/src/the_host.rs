@@ -134,7 +134,7 @@ const FIXTURE_SNAPSHOT: &str = r#"{
         }
       ],
       "runIds": ["run-29", "run-30"],
-      "budget": { "maxTurns": 2, "warnAtPct": 80 },
+      "budget": { "maxTurns": 2, "warnAtPct": 80, "enforce": true },
       "createdAtMs": 1764240000000,
       "updatedAtMs": 1764340200000,
       "revision": 14
@@ -4554,6 +4554,7 @@ pub(crate) struct CaseBudgetFacts<'a> {
     pub used_turns: u32,
     pub used_pct: u32,
     pub status: CaseBudgetStatus,
+    pub enforce: bool,
 }
 
 /// Projects the snapshot's budgeted cases in snapshot order (newest-updated
@@ -4573,6 +4574,7 @@ pub(crate) fn case_budget_facts(cases: &[WorkCase]) -> Vec<CaseBudgetFacts<'_>> 
                 used_turns,
                 used_pct: budget.used_pct(used_turns),
                 status: budget.status(used_turns),
+                enforce: budget.enforce,
             })
         })
         .collect()
@@ -4593,10 +4595,9 @@ fn render_quiet_row(
     cx: &App,
 ) -> gpui_kit::AnyElement {
     let stored = state.snapshot.quiet_window.clone();
-    let effective =
-        stored
-            .clone()
-            .unwrap_or(openbitfun_product_domains::the_host::TheHostQuietWindow::default_window());
+    let effective = stored
+        .clone()
+        .unwrap_or(openbitfun_product_domains::the_host::TheHostQuietWindow::default_window());
     let window_text = format!(
         "{}–{}",
         quiet_hhmm(effective.start_minute),
@@ -4771,6 +4772,47 @@ fn render_budget_card(
         let usage_selector = format!("the-host-budget-usage-{}", fact.case_id);
         let threshold_selector = format!("the-host-budget-threshold-{}", fact.case_id);
         let status_selector = format!("the-host-budget-status-{}", fact.case_id);
+        let mode_selector = format!("the-host-budget-mode-{}", fact.case_id);
+        let (mode_label, mode_tone) = if fact.enforce {
+            (text.the_host_budget_enforce.clone(), CaseStateTone::Danger)
+        } else {
+            (
+                text.the_host_budget_warn_only.clone(),
+                CaseStateTone::Warning,
+            )
+        };
+        // The enforce switch rewrites the case's own budget with the flag
+        // flipped (same allowance and threshold). Before the first live
+        // snapshot the fixture banner owns the page; the switch stays inert
+        // instead of writing demo budgets anywhere.
+        let switch_selector = format!("the-host-budget-enforce-switch-{}", fact.case_id);
+        let switch_view = view.clone();
+        let switch_case_id = fact.case_id.to_string();
+        let (switch_max_turns, switch_warn_at_pct) = (fact.max_turns, fact.warn_at_pct);
+        let enforce_switch =
+            gpui_kit::component::switch::Switch::new(SharedString::from(switch_selector.clone()))
+                .checked(fact.enforce)
+                .on_click(move |checked: &bool, _window, cx| {
+                    let Some(shell) = switch_view.upgrade() else {
+                        return;
+                    };
+                    let next = *checked;
+                    let case_id = switch_case_id.clone();
+                    shell.update(cx, |shell, cx| {
+                        if shell.the_host.live {
+                            if let Some(handle) = crate::runtime::runtime_handle() {
+                                handle.the_host_set_case_budget(
+                                    case_id,
+                                    switch_max_turns,
+                                    switch_warn_at_pct,
+                                    next,
+                                    shell.event_tx.clone(),
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
         let (status_label, status_tone) = match fact.status {
             CaseBudgetStatus::Within => (
                 text.the_host_budget_status_within.clone(),
@@ -4862,8 +4904,26 @@ fn render_budget_card(
                         )
                         .child(
                             div()
-                                .debug_selector(move || status_selector.clone())
-                                .child(badge(status_label, status_tone.color(cx), cx)),
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .debug_selector(move || mode_selector.clone())
+                                        .child(badge(mode_label, mode_tone.color(cx), cx)),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(move || status_selector.clone())
+                                        .child(badge(status_label, status_tone.color(cx), cx)),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(move || switch_selector.clone())
+                                        .child(enforce_switch),
+                                ),
                         ),
                 ),
         );
@@ -5928,6 +5988,10 @@ mod tests {
         assert_eq!((facts[1].used_turns, facts[1].used_pct), (1, 50));
         assert_eq!((facts[2].used_turns, facts[2].used_pct), (2, 100));
         assert_eq!(facts[2].warn_at_pct, 80, "the case's own threshold wins");
+        // Enforcement is a per-case flag: the fixture pins one enforced
+        // case (the exceeded one) and the projection carries it untouched.
+        let enforced: Vec<bool> = facts.iter().map(|fact| fact.enforce).collect();
+        assert_eq!(enforced, [false, false, true, false]);
         // The two unbudgeted fixture cases stay out of the projection.
         assert_eq!(facts.len(), state.snapshot.cases.len() - 2);
     }
@@ -5948,11 +6012,23 @@ mod tests {
         budgeted.budget = Some(CaseBudget {
             max_turns: 3,
             warn_at_pct: 0,
+            enforce: false,
         });
         budgeted.run_ids = Vec::new();
         let facts = case_budget_facts(std::slice::from_ref(&budgeted));
         assert_eq!(facts.len(), 1);
         assert_eq!((facts[0].used_turns, facts[0].used_pct), (0, 0));
         assert_eq!(facts[0].status, CaseBudgetStatus::Within);
+
+        // Enforcement changes the consequence, not the threshold math: an
+        // enforced budget with no runs stays within at zero usage.
+        budgeted.budget = Some(CaseBudget {
+            max_turns: 3,
+            warn_at_pct: 0,
+            enforce: true,
+        });
+        let facts = case_budget_facts(std::slice::from_ref(&budgeted));
+        assert_eq!(facts[0].status, CaseBudgetStatus::Within);
+        assert!(facts[0].enforce);
     }
 }
