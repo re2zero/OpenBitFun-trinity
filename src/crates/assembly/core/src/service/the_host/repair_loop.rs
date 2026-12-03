@@ -34,8 +34,9 @@ use log::{info, warn};
 use tokio::sync::Mutex;
 
 use openbitfun_product_domains::the_host::{
-    first_unresolved_work_item, MainCiCheck, MainCiSignal, MainCiState, SubjectIdentity, WorkCase,
-    WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItem, WorkItemState,
+    first_unresolved_work_item, MainCiCheck, MainCiSignal, MainCiState, SubjectIdentity,
+    TheHostQuietWindow, WorkCase, WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState,
+    WorkItem, WorkItemState,
 };
 
 use crate::service::cron::{CronSchedule, CronWorkspaceRef};
@@ -282,6 +283,12 @@ pub enum RepairLoopAction {
     StandingOrderRemoved {
         case_id: String,
     },
+    /// The quiet window held this tick's repair dispatch; the run waits
+    /// until the window ends (R4 F batch). Read-only pulses continue.
+    QuietHold {
+        case_id: String,
+        reason: String,
+    },
     Waiting {
         case_id: Option<String>,
         reason: String,
@@ -404,14 +411,30 @@ fn repair_facts(events: &[WorkCaseEvent], case_id: &str) -> RepairFacts {
 /// One step the ledger state calls for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LoopDecision {
-    Wait { reason: String },
+    Wait {
+        reason: String,
+    },
     Activate,
-    RequestRepair { reason: String },
-    Verify { item_id: String, by_command: bool },
+    RequestRepair {
+        reason: String,
+    },
+    /// The quiet window holds deep-work dispatch (R4 F batch): read-only
+    /// pulses keep running, the repair turn waits until the window ends.
+    QuietHold {
+        reason: String,
+    },
+    Verify {
+        item_id: String,
+        by_command: bool,
+    },
     PublishPullRequest,
     CloseBooks,
-    Block { reason: String },
-    Cancel { reason: String },
+    Block {
+        reason: String,
+    },
+    Cancel {
+        reason: String,
+    },
     Cleanup,
 }
 
@@ -446,6 +469,38 @@ fn verification_decision(item: &WorkItem, signal: &MainCiSignal) -> LoopDecision
     }
 }
 
+/// Minutes since local midnight for a tick timestamp. `None` when the local
+/// conversion fails; the quiet gate then fails open.
+#[cfg(any(test, all(feature = "scheduled-jobs", feature = "agent-runtime")))]
+pub(super) fn local_minute_of_day(now_ms: i64) -> Option<u32> {
+    use chrono::{TimeZone, Timelike};
+    let local = chrono::Local.timestamp_millis_opt(now_ms).single()?;
+    let time = local.time();
+    Some(time.hour() * 60 + time.minute())
+}
+
+/// Whether the quiet gate holds deep work at `now_ms`: a present window whose
+/// local minute sits inside. Fail-open on every degenerate input — an absent
+/// window, an unconvertible clock, a malformed shape — so the loop can never
+/// wedge itself quiet.
+fn quiet_holds(quiet_window: Option<&TheHostQuietWindow>, now_ms: i64) -> bool {
+    let Some(window) = quiet_window else {
+        return false;
+    };
+    if !window.enabled {
+        return false;
+    }
+    let Some(minute) = local_minute_of_day(now_ms) else {
+        return false;
+    };
+    window.contains_minute(minute)
+}
+
+/// "23:00" for minute 1380; the exclusive end 1440 renders as "24:00".
+fn hhmm(minute: u32) -> String {
+    format!("{:02}:{:02}", minute / 60, minute % 60)
+}
+
 /// Pure transition policy of the repair loop.
 ///
 /// The policy only reads durable facts plus one CI observation: it never
@@ -458,9 +513,10 @@ fn decide(
     in_flight: bool,
     has_pull_request: bool,
     config: &RepairLoopConfig,
+    quiet_window: Option<&TheHostQuietWindow>,
     now_ms: i64,
 ) -> LoopDecision {
-    match case.state {
+    let decision = match case.state {
         WorkCaseState::Archived => {
             // A case can be archived by the attribution bridge on a green turn
             // before this loop linked the draft PR. The books are only closed
@@ -565,7 +621,16 @@ fn decide(
                 }
             }
         }
+    };
+    // The quiet gate holds only deep-work dispatch: bookkeeping,
+    // verification, and closing the books are local or read-only and
+    // keep running through the night (只读脉冲照常).
+    if quiet_holds(quiet_window, now_ms) {
+        if let LoopDecision::RequestRepair { reason } = decision {
+            return LoopDecision::QuietHold { reason };
+        }
     }
+    decision
 }
 
 /// The `red -> case -> repair run -> verify -> draft PR -> close` loop.
@@ -850,6 +915,9 @@ impl RepairLoop {
             .iter()
             .any(|event| event.kind == WorkCaseEventKind::PullRequestLinked);
         let in_flight = self.starter.repair_run_in_flight(&case.id).await;
+        // The window is read fresh every tick: a setter change lands on the
+        // next 60s tick without any cache invalidation.
+        let quiet_window = self.service.quiet_window().await;
         let decision = decide(
             &case,
             &facts,
@@ -857,6 +925,7 @@ impl RepairLoop {
             in_flight,
             has_pull_request,
             &self.config,
+            Some(&quiet_window),
             now_ms(),
         );
         self.execute(case, decision, signal, &facts, actions).await
@@ -891,6 +960,28 @@ impl RepairLoop {
             LoopDecision::RequestRepair { reason } => {
                 self.request_repair(&case, signal, facts, &reason, actions)
                     .await?;
+            }
+            LoopDecision::QuietHold { reason } => {
+                // The hold is traced through the audited next-action channel:
+                // the value changes only on entry (per window night, dated),
+                // so the E-batch note path lands exactly one fact per hold
+                // and re-ticks stay silent.
+                let window = self.service.quiet_window().await;
+                let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+                self.set_next_action(
+                    &case.id,
+                    Some(format!(
+                        "quiet window: repair deferred until {} (window {}-{}, {date}); {reason}",
+                        hhmm(window.end_minute),
+                        hhmm(window.start_minute),
+                        hhmm(window.end_minute),
+                    )),
+                )
+                .await;
+                actions.push(RepairLoopAction::QuietHold {
+                    case_id: case.id,
+                    reason,
+                });
             }
             LoopDecision::Verify {
                 item_id,
@@ -1478,8 +1569,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use openbitfun_product_domains::the_host::{
-        MainCiCheckSummary, WorkCaseEvent, WorkCaseEventKind, SUBJECT_CONTRACT_VERSION,
-        SUBJECT_FOCUS_HASH_UNHASHED,
+        classify_main_ci, MainCiCheckSummary, WorkCaseEvent, WorkCaseEventKind,
+        SUBJECT_CONTRACT_VERSION, SUBJECT_FOCUS_HASH_UNHASHED,
     };
 
     use super::super::ci::{MainCiObservation, MainCiProbeError};
@@ -1763,6 +1854,18 @@ mod tests {
             let publisher = Arc::new(FakePublisher::new());
             let mut config = RepairLoopConfig::new("main", workspace.clone());
             config.acceptance_command = acceptance.map(str::to_string);
+            // The behavioral default window follows the real clock (D3: on,
+            // 23:00-07:30 local), which would make dispatch tests flaky by
+            // wall-clock. The fixture baseline is deterministic: gate off,
+            // and quiet tests opt in explicitly.
+            service
+                .set_quiet_window(Some(TheHostQuietWindow {
+                    enabled: false,
+                    start_minute: 0,
+                    end_minute: 1440,
+                }))
+                .await
+                .expect("fixture quiet window");
             Self {
                 service,
                 user_root,
@@ -2505,5 +2608,192 @@ mod tests {
         let facts_after = repair_facts(&events_after_retry, "case_1");
         assert_eq!(facts_after.last_run_linked_seq, Some(5));
         assert!(run_landed_after_failure(&facts_after, true));
+    }
+
+    /// Builds a quiet window around the current local minute so the gate is
+    /// timezone-independent: `[minute, minute+1)` always holds right now.
+    fn quiet_window_holding_now() -> TheHostQuietWindow {
+        let minute = local_minute_of_day(now_ms()).expect("local clock converts");
+        TheHostQuietWindow {
+            enabled: true,
+            start_minute: minute,
+            end_minute: (minute + 1).clamp(1, 1440),
+        }
+    }
+
+    #[test]
+    fn the_host_quiet_gate_downgrades_only_repair_requests() {
+        // A red main branch with an unstarted repair inside the window is
+        // held; with the window disabled it dispatches normally.
+        let case = WorkCase {
+            id: "case_quiet1".to_string(),
+            title: "main: quiet case@rev-red".to_string(),
+            state: WorkCaseState::Active,
+            outcome: None,
+            next_action: None,
+            work_items: vec![WorkItem {
+                id: "w1".to_string(),
+                title: "locate and repair".to_string(),
+                state: WorkItemState::Pending,
+                acceptance: None,
+                verified_at_ms: None,
+            }],
+            run_ids: Vec::new(),
+            standing_order_id: None,
+            budget: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            revision: 0,
+        };
+        let facts = RepairFacts::default();
+        let observation = red_observation("rev-red");
+        let signal = classify_main_ci(
+            &observation.branch,
+            observation.revision.clone(),
+            observation.checks,
+            observation.failing_checks,
+            now_ms(),
+        );
+        let config = RepairLoopConfig::new("main", std::env::temp_dir());
+        let now = now_ms();
+
+        let holding = quiet_window_holding_now();
+        assert!(matches!(
+            decide(
+                &case,
+                &facts,
+                &signal,
+                false,
+                false,
+                &config,
+                Some(&holding),
+                now
+            ),
+            LoopDecision::QuietHold { .. }
+        ));
+        let disabled = TheHostQuietWindow {
+            enabled: false,
+            ..holding
+        };
+        assert!(matches!(
+            decide(
+                &case,
+                &facts,
+                &signal,
+                false,
+                false,
+                &config,
+                Some(&disabled),
+                now
+            ),
+            LoopDecision::RequestRepair { .. }
+        ));
+        // An invalid shape fails open: no dispatch hold.
+        let invalid = TheHostQuietWindow {
+            enabled: true,
+            start_minute: 720,
+            end_minute: 720,
+        };
+        assert!(matches!(
+            decide(
+                &case,
+                &facts,
+                &signal,
+                false,
+                false,
+                &config,
+                Some(&invalid),
+                now
+            ),
+            LoopDecision::RequestRepair { .. }
+        ));
+        // Verification is local work and never holds: a finished run with a
+        // command acceptance verifies inside the window.
+        let mut verified_case = case.clone();
+        verified_case.run_ids.push("session_1".to_string());
+        let mut item = first_unresolved_work_item(&verified_case)
+            .expect("item")
+            .clone();
+        item.acceptance = Some("cargo test".to_string());
+        verified_case.work_items = vec![item];
+        assert!(matches!(
+            decide(
+                &verified_case,
+                &facts,
+                &signal,
+                false,
+                false,
+                &config,
+                Some(&holding),
+                now
+            ),
+            LoopDecision::Verify { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_host_quiet_window_holds_dispatch_until_disabled() {
+        let fixture = LoopFixture::new(Some("cargo test -p demo")).await;
+        fixture.probe.push(Ok(red_observation("rev-red")));
+        fixture
+            .service
+            .set_quiet_window(Some(quiet_window_holding_now()))
+            .await
+            .expect("enable the quiet window");
+        let loop_ = fixture.build();
+
+        // Bookkeeping proceeds inside the window: the case opens and gains
+        // its verifiable work item.
+        let first = loop_.tick().await.expect("first tick");
+        assert!(matches!(
+            first.actions[0],
+            RepairLoopAction::CaseOpened { .. }
+        ));
+        let case = fixture.only_case().await;
+
+        // The dispatch itself is held, and the hold is traced through the
+        // audited next-action channel.
+        let second = loop_.tick().await.expect("second tick");
+        assert!(
+            second
+                .actions
+                .iter()
+                .any(|action| matches!(action, RepairLoopAction::QuietHold { .. })),
+            "the quiet window holds the repair request: {:?}",
+            second.actions
+        );
+        assert!(fixture.starter.requests().is_empty());
+        let held = fixture.service.get_case(&case.id).await.expect("case");
+        assert!(
+            held.next_action
+                .as_deref()
+                .is_some_and(|action| action.starts_with("quiet window: repair deferred")),
+            "the hold names itself on the case: {:?}",
+            held.next_action
+        );
+        let events = fixture.service.case_events(&case.id).await;
+        assert!(events.iter().any(|event| {
+            event.kind == WorkCaseEventKind::Note
+                && event
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("next action set: quiet window"))
+        }));
+
+        // Disabling the window releases the dispatch on the next tick.
+        fixture
+            .service
+            .set_quiet_window(Some(TheHostQuietWindow {
+                enabled: false,
+                ..quiet_window_holding_now()
+            }))
+            .await
+            .expect("disable the quiet window");
+        let third = loop_.tick().await.expect("third tick");
+        assert!(third
+            .actions
+            .iter()
+            .any(|action| matches!(action, RepairLoopAction::RepairRequested { .. })));
+        assert_eq!(fixture.starter.requests().len(), 1);
     }
 }

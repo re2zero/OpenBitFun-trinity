@@ -51,8 +51,9 @@ use openbitfun_core::service::config::{
 use openbitfun_core::service::cron::{CronJob, CronWorkspaceRef};
 use openbitfun_core::service::review_platform::ReviewRepositoryLocator;
 use openbitfun_core::service::the_host::{
-    RepairLoop, RepairLoopConfig, ReviewPlatformMainCiProbe, ReviewPlatformRepairPrPublisher,
-    StandingOrderRepairStarter, TheHostService, TheHostVerifier, TheHostVerifierConfig,
+    RepairLoop, RepairLoopAction, RepairLoopConfig, ReviewPlatformMainCiProbe,
+    ReviewPlatformRepairPrPublisher, StandingOrderRepairStarter, TheHostService, TheHostVerifier,
+    TheHostVerifierConfig,
 };
 use openbitfun_core::service::workspace::{
     get_global_workspace_service, set_global_workspace_service, WorkspaceInfo, WorkspaceService,
@@ -348,7 +349,9 @@ pub(crate) enum RuntimeEvent {
     TheHostActionFailed(String),
     /// The audit-stream export finished and the JSONL file is at `path`
     /// (R4 E batch). The page shows the destination on the audit card.
-    TheHostAuditExported { path: String },
+    TheHostAuditExported {
+        path: String,
+    },
     /// Files-tab results for the global search page (M16).
     SearchContent {
         hits: Vec<openbitfun_core::service::search::WorkspaceSearchHit>,
@@ -5285,6 +5288,9 @@ pub(crate) struct TheHostLoopRuntime {
     last_tick_at_ms: std::sync::atomic::AtomicI64,
     /// The last classified main-branch signal the loop observed.
     main_ci: std::sync::Mutex<Option<openbitfun_product_domains::the_host::MainCiSignal>>,
+    /// Whether the last tick's repair dispatch was held by the quiet window
+    /// (R4 F batch); dies with the shell like every loop fact.
+    quiet_hold: std::sync::atomic::AtomicBool,
 }
 
 impl TheHostLoopRuntime {
@@ -5293,6 +5299,7 @@ impl TheHostLoopRuntime {
             on_duty: std::sync::atomic::AtomicBool::new(true),
             last_tick_at_ms: std::sync::atomic::AtomicI64::new(0),
             main_ci: std::sync::Mutex::new(None),
+            quiet_hold: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -5305,13 +5312,20 @@ impl TheHostLoopRuntime {
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Records one completed tick: its CI observation and completion time.
-    /// Called from the loop task after `RepairLoop::tick` returned.
-    fn record_tick(&self, signal: &openbitfun_product_domains::the_host::MainCiSignal) {
+    /// Records one completed tick: its CI observation, completion time, and
+    /// whether the quiet window held this tick's repair dispatch (R4 F
+    /// batch). Called from the loop task after `RepairLoop::tick` returned.
+    fn record_tick(
+        &self,
+        signal: &openbitfun_product_domains::the_host::MainCiSignal,
+        quiet_hold: bool,
+    ) {
         *self
             .main_ci
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(signal.clone());
+        self.quiet_hold
+            .store(quiet_hold, std::sync::atomic::Ordering::Relaxed);
         self.last_tick_at_ms.store(
             chrono::Utc::now().timestamp_millis(),
             std::sync::atomic::Ordering::Relaxed,
@@ -5319,7 +5333,7 @@ impl TheHostLoopRuntime {
     }
 
     /// The overview's loop projection: tick interval, last tick, latest
-    /// observation.
+    /// observation, quiet-gate state.
     pub(crate) fn status(
         &self,
     ) -> (
@@ -5338,6 +5352,7 @@ impl TheHostLoopRuntime {
             crate::the_host::TheHostLoopStatus {
                 tick_secs: THE_HOST_LOOP_TICK_SECS,
                 last_tick_at_ms: (last_tick_at_ms > 0).then_some(last_tick_at_ms),
+                quiet_hold: self.quiet_hold.load(std::sync::atomic::Ordering::Relaxed),
             },
             main_ci,
         )
@@ -6052,9 +6067,14 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
                 }
                 match repair_loop.tick().await {
                     Ok(tick) => {
-                        // The overview status strip projects this observation
-                        // and the tick clock; both die with the shell.
-                        loop_runtime.record_tick(&tick.signal);
+                        // The overview status strip projects this observation,
+                        // the tick clock, and the quiet-gate state; all die
+                        // with the shell.
+                        let quiet_hold = tick
+                            .actions
+                            .iter()
+                            .any(|action| matches!(action, RepairLoopAction::QuietHold { .. }));
+                        loop_runtime.record_tick(&tick.signal, quiet_hold);
                         tracing::info!(
                             "TheHost repair loop tick: branch={} signal={} actions={:?}",
                             tick.signal.branch,

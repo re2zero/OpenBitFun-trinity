@@ -16,9 +16,9 @@ use chrono::Utc;
 use log::info;
 use openbitfun_product_domains::the_host::{
     case_opened_detail, state_change_detail, workboard_snapshot, CaseBudget, CaseBudgetStatus,
-    KnowledgeClaim, KnowledgeSource, SkillSlot, SubjectIdentity, WorkCase, WorkCaseActor,
-    WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItem, WorkItemState, WorkboardSnapshot,
-    WORKBOARD_RECENT_EVENT_LIMIT,
+    KnowledgeClaim, KnowledgeSource, SkillSlot, SubjectIdentity, TheHostQuietWindow,
+    TheHostSettingsFile, WorkCase, WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState,
+    WorkItem, WorkItemState, WorkboardSnapshot, WORKBOARD_RECENT_EVENT_LIMIT,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -52,6 +52,9 @@ pub struct TheHostService {
     pub(super) store: TheHostCaseStore,
     cases: Arc<RwLock<HashMap<String, WorkCase>>>,
     events: Arc<RwLock<Vec<WorkCaseEvent>>>,
+    /// Governance settings (`settings.json`); absent fields read as the
+    /// behavioral defaults through the read models, not as stored "off".
+    settings: Arc<RwLock<TheHostSettingsFile>>,
     pub(super) knowledge: super::knowledge::TheHostKnowledge,
     pub(super) mutation_lock: Arc<Mutex<()>>,
     #[cfg(all(feature = "scheduled-jobs", feature = "agent-runtime"))]
@@ -68,6 +71,7 @@ impl TheHostService {
             .map(|case| (case.id.clone(), case))
             .collect();
         let events = store.load_events().await?;
+        let settings = store.load_settings().await?;
         let knowledge = super::knowledge::TheHostKnowledge::load(&store).await?;
         #[cfg(all(feature = "scheduled-jobs", feature = "agent-runtime"))]
         let standing = super::standing::StandingOrders::load(&store).await?;
@@ -81,6 +85,7 @@ impl TheHostService {
             store,
             cases: Arc::new(RwLock::new(cases)),
             events: Arc::new(RwLock::new(events)),
+            settings: Arc::new(RwLock::new(settings)),
             knowledge,
             mutation_lock: Arc::new(Mutex::new(())),
             #[cfg(all(feature = "scheduled-jobs", feature = "agent-runtime"))]
@@ -906,6 +911,40 @@ impl TheHostService {
     /// needs every fact, so this hands out the uncapped append-order tail.
     pub async fn all_events(&self) -> Vec<WorkCaseEvent> {
         self.events.read().await.clone()
+    }
+
+    /// The effective quiet window (R4 F batch): the stored value when one has
+    /// been written, otherwise the behavioral default (enabled, 23:00–07:30
+    /// local time). Absent storage is *unwritten storage*, not a stored
+    /// "off" — the D3 decision — so upgrades and fresh installs observe the
+    /// same default.
+    pub async fn quiet_window(&self) -> TheHostQuietWindow {
+        let stored = self.settings.read().await.quiet_window.clone();
+        stored.unwrap_or_else(TheHostQuietWindow::default_window)
+    }
+
+    /// Writes the quiet window. `None` clears back to unwritten storage,
+    /// which reads as the behavioral default. A degenerate window (edges
+    /// outside one day, empty span) is rejected: the gate must fail open on
+    /// absent config, never on a value that cannot be interpreted.
+    pub async fn set_quiet_window(
+        &self,
+        window: Option<TheHostQuietWindow>,
+    ) -> OpenBitFunResult<()> {
+        if let Some(window) = window.as_ref() {
+            if !window.is_valid() {
+                return Err(OpenBitFunError::validation(
+                    "TheHost quiet window edges must be minutes of one day and the span must not be empty"
+                        .to_string(),
+                ));
+            }
+        }
+        {
+            let mut settings = self.settings.write().await;
+            settings.quiet_window = window;
+        }
+        let snapshot = self.settings.read().await.clone();
+        self.store.save_settings(&snapshot).await
     }
 
     /// Distills the current append-only ledger log into the knowledge base.

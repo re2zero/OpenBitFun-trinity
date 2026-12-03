@@ -757,6 +757,9 @@ pub(crate) struct TheHostLoopStatus {
     pub tick_secs: u64,
     /// When the last tick completed; `None` before the first one.
     pub last_tick_at_ms: Option<i64>,
+    /// Whether the last tick's repair dispatch was held by the quiet window
+    /// (R4 F batch). Read-only pulses keep running regardless.
+    pub quiet_hold: bool,
 }
 
 impl Default for TheHostLoopStatus {
@@ -764,6 +767,7 @@ impl Default for TheHostLoopStatus {
         Self {
             tick_secs: 60,
             last_tick_at_ms: None,
+            quiet_hold: false,
         }
     }
 }
@@ -951,6 +955,7 @@ impl Default for TheHostPageState {
             loop_status: TheHostLoopStatus {
                 tick_secs: 60,
                 last_tick_at_ms: Some(FIXTURE_LAST_TICK_AT_MS),
+                quiet_hold: false,
             },
             knowledge_claims: serde_json::from_str(FIXTURE_KNOWLEDGE_CLAIMS)
                 .expect("embedded the-host fixture knowledge claims are valid JSON"),
@@ -5519,6 +5524,7 @@ mod tests {
         let status = TheHostLoopStatus {
             tick_secs: 60,
             last_tick_at_ms: Some(1_000_000),
+            quiet_hold: false,
         };
         assert_eq!(next_pulse_at_ms(true, status), Some(1_060_000));
         // Paused: no next pulse, the strip says so in words.
@@ -5529,7 +5535,8 @@ mod tests {
                 true,
                 TheHostLoopStatus {
                     tick_secs: 60,
-                    last_tick_at_ms: None
+                    last_tick_at_ms: None,
+                    quiet_hold: false
                 }
             ),
             None
