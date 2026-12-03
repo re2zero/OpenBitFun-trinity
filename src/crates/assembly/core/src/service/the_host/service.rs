@@ -5,6 +5,7 @@
 //! selects prompts. Standing orders stay ordinary cron jobs and are linked by
 //! id, and runs (= sessions) are attributed through `link_run`.
 
+use super::builtin_skill_slots;
 use super::knowledge::{KnowledgeDistillOutcome, NewKnowledgeClaim};
 use super::store::{
     generate_case_id, generate_event_id, generate_work_item_id, touch_case, TheHostCaseStore,
@@ -15,8 +16,8 @@ use chrono::Utc;
 use log::info;
 use openbitfun_product_domains::the_host::{
     case_opened_detail, state_change_detail, workboard_snapshot, CaseBudget, CaseBudgetStatus,
-    KnowledgeClaim, KnowledgeSource, SubjectIdentity, WorkCase, WorkCaseActor, WorkCaseEvent,
-    WorkCaseEventKind, WorkCaseState, WorkItem, WorkItemState, WorkboardSnapshot,
+    KnowledgeClaim, KnowledgeSource, SkillSlot, SubjectIdentity, WorkCase, WorkCaseActor,
+    WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItem, WorkItemState, WorkboardSnapshot,
     WORKBOARD_RECENT_EVENT_LIMIT,
 };
 use std::collections::HashMap;
@@ -797,6 +798,15 @@ impl TheHostService {
     /// Snapshot of the distilled knowledge claims, in claim order.
     pub async fn list_knowledge_claims(&self) -> Vec<KnowledgeClaim> {
         self.knowledge.list_claims().await
+    }
+
+    /// Snapshot of the skill slots projected on the capability page.
+    ///
+    /// V1 enumerates the real built-in closures (a pure product fact, no IO),
+    /// so the read never fails; the UI keeps its defensive empty state only
+    /// for contract drift.
+    pub async fn list_skill_slots(&self) -> Vec<SkillSlot> {
+        builtin_skill_slots()
     }
 
     /// Distills one candidate claim from a statement and its provenance.

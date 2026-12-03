@@ -10,6 +10,7 @@
 mod attribution;
 mod audit;
 mod blacklist;
+mod capability;
 mod ci;
 mod knowledge;
 #[cfg(all(
@@ -35,6 +36,7 @@ pub use attribution::{
 };
 pub use audit::audit_blacklist_hit;
 pub use blacklist::enforced_deny_rules;
+pub use capability::builtin_skill_slots;
 #[cfg(feature = "review-platform")]
 pub use ci::{observation_from_branch_ci, ReviewPlatformMainCiProbe};
 pub use ci::{
