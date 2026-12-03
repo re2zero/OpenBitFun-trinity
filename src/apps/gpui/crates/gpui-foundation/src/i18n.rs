@@ -1454,9 +1454,33 @@ pub struct ShellText {
     pub the_host_knowledge_source_retro: String,
     pub the_host_knowledge_fixture_gate: String,
     pub the_host_capability_page_desc: String,
-    pub the_host_capability_route: String,
+    pub the_host_capability_template_title: String,
+    pub the_host_capability_template_desc: String,
+    pub the_host_capability_template_engineering: String,
+    pub the_host_capability_template_engineering_desc: String,
+    pub the_host_capability_template_in_use: String,
+    pub the_host_capability_template_product: String,
+    pub the_host_capability_template_product_desc: String,
+    pub the_host_capability_template_deferred: String,
+    pub the_host_capability_slots_title: String,
+    pub the_host_capability_slots_desc: String,
+    pub the_host_skill_kind_builtin: String,
+    pub the_host_skill_kind_adapter: String,
+    pub the_host_skill_trust_verified: String,
+    pub the_host_skill_trust_pending_gate: String,
+    pub the_host_skill_envelope_free_zone: String,
+    pub the_host_skill_envelope_read_only: String,
+    pub the_host_skill_eval_not_built: String,
+    pub the_host_capability_gate_title: String,
+    pub the_host_capability_gate_step_1: String,
+    pub the_host_capability_gate_step_2: String,
+    pub the_host_capability_gate_step_3: String,
+    pub the_host_capability_gate_step_4: String,
+    pub the_host_capability_gate_step_5: String,
+    pub the_host_capability_gate_note: String,
     pub the_host_capability_empty_title: String,
     pub the_host_capability_empty_desc: String,
+    pub the_host_capability_fixture_gate: String,
     pub the_host_capability_open_skills: String,
     pub the_host_overview_page_desc: String,
     pub the_host_status_tick_label: String,
@@ -4319,12 +4343,47 @@ pub fn fallback_text(locale: LocaleId) -> ShellText {
             "Demo data: these claims come from the embedded fixture, not the host knowledge base."
                 .to_string(),
         the_host_capability_page_desc:
-            "Skill slots, not a skill pile. The behavior exists in R0 (tool closure); the contract (trust/envelope/eval) lands with R3."
+            "Skill slots, not a skill pile: what the host can do, each slot with its trust, envelope, and eval state."
                 .to_string(),
-        the_host_capability_route: "R3 · page route".to_string(),
-        the_host_capability_empty_title: "The capability page is on the R3 route".to_string(),
+        the_host_capability_template_title: "Config templates".to_string(),
+        the_host_capability_template_desc:
+            "A config template is a toolbox configuration, not a persona. V1 ships the engineering template only."
+                .to_string(),
+        the_host_capability_template_engineering: "Engineering".to_string(),
+        the_host_capability_template_engineering_desc:
+            "Skills shell · git · test-runner · ci-read | rubric: tests / builds / regressions"
+                .to_string(),
+        the_host_capability_template_in_use: "In use".to_string(),
+        the_host_capability_template_product: "Product".to_string(),
+        the_host_capability_template_product_desc:
+            "Outside the V1 scope · deferred to R5+ (growth/marketing work cases)".to_string(),
+        the_host_capability_template_deferred: "Deferred".to_string(),
+        the_host_capability_slots_title: "Skill slots".to_string(),
+        the_host_capability_slots_desc:
+            "Built-in closures ship with the host binary; the danger blacklist hard-blocks at the command layer, everything outside it is only audited."
+                .to_string(),
+        the_host_skill_kind_builtin: "Builtin".to_string(),
+        the_host_skill_kind_adapter: "Adapter".to_string(),
+        the_host_skill_trust_verified: "Verified".to_string(),
+        the_host_skill_trust_pending_gate: "Pending gate".to_string(),
+        the_host_skill_envelope_free_zone: "Free zone".to_string(),
+        the_host_skill_envelope_read_only: "Read-only".to_string(),
+        the_host_skill_eval_not_built: "eval not built".to_string(),
+        the_host_capability_gate_title: "Registration gate".to_string(),
+        the_host_capability_gate_step_1: "Discover".to_string(),
+        the_host_capability_gate_step_2: "Verify source".to_string(),
+        the_host_capability_gate_step_3: "Read contract".to_string(),
+        the_host_capability_gate_step_4: "Grant permissions".to_string(),
+        the_host_capability_gate_step_5: "Sandbox smoke + eval".to_string(),
+        the_host_capability_gate_note:
+            "The built-in closures ship with the host binary and never register dynamically; external capability registration, sandbox smoke, and eval stay on the later roadmap."
+                .to_string(),
+        the_host_capability_empty_title: "The capability list is empty".to_string(),
         the_host_capability_empty_desc:
-            "Config templates, envelope, eval, and the registration gate are not contracted yet; the behavior today rides the R0 tool closure and the blacklist hard block. This page renders no demo data."
+            "The host service projected no skill slots; this page renders no demo rows to fill the gap."
+                .to_string(),
+        the_host_capability_fixture_gate:
+            "Demo data: these skill slots come from the embedded fixture, not the host capability list."
                 .to_string(),
         the_host_capability_open_skills: "Open skill management".to_string(),
         the_host_overview_page_desc:
@@ -5904,9 +5963,41 @@ fn fetch_text(cx: &App, locale: LocaleId) -> ShellText {
         the_host_knowledge_source_retro: t("gpui-shell-the-host-knowledge-source-retro"),
         the_host_knowledge_fixture_gate: t("gpui-shell-the-host-knowledge-fixture-gate"),
         the_host_capability_page_desc: t("gpui-shell-the-host-capability-page-desc"),
-        the_host_capability_route: t("gpui-shell-the-host-capability-route"),
+        the_host_capability_template_title: t("gpui-shell-the-host-capability-template-title"),
+        the_host_capability_template_desc: t("gpui-shell-the-host-capability-template-desc"),
+        the_host_capability_template_engineering: t(
+            "gpui-shell-the-host-capability-template-engineering",
+        ),
+        the_host_capability_template_engineering_desc: t(
+            "gpui-shell-the-host-capability-template-engineering-desc",
+        ),
+        the_host_capability_template_in_use: t("gpui-shell-the-host-capability-template-in-use"),
+        the_host_capability_template_product: t("gpui-shell-the-host-capability-template-product"),
+        the_host_capability_template_product_desc: t(
+            "gpui-shell-the-host-capability-template-product-desc",
+        ),
+        the_host_capability_template_deferred: t(
+            "gpui-shell-the-host-capability-template-deferred",
+        ),
+        the_host_capability_slots_title: t("gpui-shell-the-host-capability-slots-title"),
+        the_host_capability_slots_desc: t("gpui-shell-the-host-capability-slots-desc"),
+        the_host_skill_kind_builtin: t("gpui-shell-the-host-skill-kind-builtin"),
+        the_host_skill_kind_adapter: t("gpui-shell-the-host-skill-kind-adapter"),
+        the_host_skill_trust_verified: t("gpui-shell-the-host-skill-trust-verified"),
+        the_host_skill_trust_pending_gate: t("gpui-shell-the-host-skill-trust-pending-gate"),
+        the_host_skill_envelope_free_zone: t("gpui-shell-the-host-skill-envelope-free-zone"),
+        the_host_skill_envelope_read_only: t("gpui-shell-the-host-skill-envelope-read-only"),
+        the_host_skill_eval_not_built: t("gpui-shell-the-host-skill-eval-not-built"),
+        the_host_capability_gate_title: t("gpui-shell-the-host-capability-gate-title"),
+        the_host_capability_gate_step_1: t("gpui-shell-the-host-capability-gate-step-1"),
+        the_host_capability_gate_step_2: t("gpui-shell-the-host-capability-gate-step-2"),
+        the_host_capability_gate_step_3: t("gpui-shell-the-host-capability-gate-step-3"),
+        the_host_capability_gate_step_4: t("gpui-shell-the-host-capability-gate-step-4"),
+        the_host_capability_gate_step_5: t("gpui-shell-the-host-capability-gate-step-5"),
+        the_host_capability_gate_note: t("gpui-shell-the-host-capability-gate-note"),
         the_host_capability_empty_title: t("gpui-shell-the-host-capability-empty-title"),
         the_host_capability_empty_desc: t("gpui-shell-the-host-capability-empty-desc"),
+        the_host_capability_fixture_gate: t("gpui-shell-the-host-capability-fixture-gate"),
         the_host_capability_open_skills: t("gpui-shell-the-host-capability-open-skills"),
         the_host_overview_page_desc: t("gpui-shell-the-host-overview-page-desc"),
         the_host_status_tick_label: t("gpui-shell-the-host-status-tick-label"),

@@ -6813,9 +6813,10 @@ fn nav_groups_map_active_state_to_tabs_and_sections() {
 /// 主理人 THE-HOST heading over the five the-host section rows, the 其他
 /// heading over the untouched scenes — and the task board no longer has a row
 /// (IA①). Clicking a the-host row opens the single scene at that section;
-/// knowledge/capability are honest R2/R3 route pages (R-route chip + empty
-/// card, no ledger banner), and the capability card's real action lands on the
-/// skills settings page.
+/// knowledge projects the distilled claims (T13) and capability the built-in
+/// skill slots (M4/D batch) — every section is a live projection with the
+/// provenance banner, and the capability page's real action still lands on
+/// the skills settings page.
 #[gpui_kit::test]
 fn the_host_nav_groups_route_rows_and_empty_pages(cx: &mut gpui_kit::TestAppContext) {
     use crate::the_host::TheHostSection;
@@ -6906,8 +6907,10 @@ fn the_host_nav_groups_route_rows_and_empty_pages(cx: &mut gpui_kit::TestAppCont
         "M5 lifts the section switch into the sidebar"
     );
 
-    // The 能力 row: same treatment plus the one real destination (the skills
-    // settings page the copy names).
+    // The 能力 row: the M4 capability projection. The three cards lay out
+    // (template, slots, gate), the fixture slots render under the demo gate,
+    // and the page shows the provenance banner like every other section —
+    // the route empty card is retired.
     window.update(|window, cx| window.click("nav-the-host-capability", cx));
     window.run_until_parked();
     window.update(|window, cx| window.render_frame(cx));
@@ -6915,13 +6918,49 @@ fn the_host_nav_groups_route_rows_and_empty_pages(cx: &mut gpui_kit::TestAppCont
         let shell = shell.read(cx);
         assert_eq!(shell.the_host.section, TheHostSection::Capability);
     });
+    for selector in [
+        "scene-card-the-host-capability-template",
+        "scene-card-the-host-capability-slots",
+        "scene-card-the-host-capability-gate",
+    ] {
+        assert!(
+            window.debug_bounds(selector).is_some(),
+            "{selector} lays out on the capability page"
+        );
+    }
     assert!(
-        window.debug_bounds("the-host-capability-route").is_some(),
-        "the capability route page lays out its empty card"
+        window.debug_bounds("the-host-capability-route").is_none(),
+        "the capability route empty card is retired"
+    );
+    assert!(
+        window.debug_bounds("the-host-slot-shell").is_some(),
+        "the fixture mode renders the built-in slot rows"
+    );
+    assert!(
+        window
+            .debug_bounds("the-host-slot-trust-verified-shell")
+            .is_some(),
+        "slot rows name their trust branch"
+    );
+    assert!(
+        window
+            .debug_bounds("the-host-slot-eval-not_built-ci-read")
+            .is_some(),
+        "the eval badge stays on the honest not-built branch"
+    );
+    assert!(
+        window
+            .debug_bounds("the-host-capability-fixture-gate")
+            .is_some(),
+        "fixture slots carry the demo gate line"
+    );
+    assert!(
+        window.debug_bounds("the-host-fixture-note").is_some(),
+        "the capability page is a projection now and shows the provenance banner"
     );
     window
         .debug_bounds("the-host-capability-open-skills")
-        .expect("the capability card carries the skills action");
+        .expect("the slots card carries the skills action");
     window.update(|window, cx| window.click("the-host-capability-open-skills", cx));
     window.run_until_parked();
     window.update(|_, cx| {
@@ -7061,6 +7100,7 @@ macro_rules! the_host_apply_empty_snapshot {
                     None,
                     crate::the_host::TheHostLoopStatus::default(),
                     Vec::new(),
+                    Vec::new(),
                 );
                 cx.notify();
             });
@@ -7123,6 +7163,7 @@ fn the_host_detail_falls_back_to_the_board_when_the_snapshot_drops_the_case(
                 None,
                 loop_status,
                 Vec::new(),
+                Vec::new(),
             );
             cx.notify();
         });
@@ -7176,6 +7217,7 @@ fn the_host_order_badge_when_the_cron_map_misses_the_job(cx: &mut gpui_kit::Test
                 std::collections::BTreeMap::new(),
                 None,
                 crate::the_host::TheHostLoopStatus::default(),
+                Vec::new(),
                 Vec::new(),
             );
             shell.the_host.section = crate::the_host::TheHostSection::Overview;
@@ -7266,6 +7308,7 @@ fn the_host_runtime_snapshot_carries_subject_identity_to_the_page(
                     main_ci: None,
                     loop_status: crate::the_host::TheHostLoopStatus::default(),
                     knowledge_claims: Vec::new(),
+                    skill_slots: Vec::new(),
                 },
                 window,
                 cx,
@@ -7350,6 +7393,7 @@ fn the_host_queue_actions_follow_the_live_gate(cx: &mut gpui_kit::TestAppContext
                 None,
                 crate::the_host::TheHostLoopStatus::default(),
                 Vec::new(),
+                Vec::new(),
             );
             cx.notify();
         });
@@ -7416,6 +7460,7 @@ fn the_host_open_case_dialog_opens_from_the_workbench_header(cx: &mut gpui_kit::
                 std::collections::BTreeMap::new(),
                 None,
                 crate::the_host::TheHostLoopStatus::default(),
+                Vec::new(),
                 Vec::new(),
             );
             cx.notify();
@@ -7500,6 +7545,7 @@ fn the_host_self_opened_active_case_shows_provenance_and_veto(cx: &mut gpui_kit:
                 std::collections::BTreeMap::new(),
                 None,
                 crate::the_host::TheHostLoopStatus::default(),
+                Vec::new(),
                 Vec::new(),
             );
             cx.notify();
@@ -7658,6 +7704,7 @@ fn the_host_knowledge_page_adopts_live_claims(cx: &mut gpui_kit::TestAppContext)
                 None,
                 TheHostLoopStatus::default(),
                 vec![claim.clone()],
+                Vec::new(),
             );
             cx.notify();
         });

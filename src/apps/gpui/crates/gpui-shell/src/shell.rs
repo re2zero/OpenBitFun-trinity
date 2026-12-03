@@ -1414,6 +1414,7 @@ impl ShellWindow {
                 main_ci,
                 loop_status,
                 knowledge_claims,
+                skill_slots,
             } => {
                 self.the_host.apply_host_snapshot(
                     snapshot,
@@ -1422,6 +1423,7 @@ impl ShellWindow {
                     main_ci,
                     loop_status,
                     knowledge_claims,
+                    skill_slots,
                 );
                 cx.notify();
             }

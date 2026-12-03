@@ -329,9 +329,10 @@ pub(crate) enum RuntimeEvent {
     CronFailed(String),
     /// The-host page projection: the live work-case ledger snapshot plus the
     /// managed standing orders, their cron enable state, the loop's latest
-    /// main-branch CI observation, the shell-local tick clock, and the
-    /// knowledge base's distilled claims. Sent at bootstrap, after every
-    /// repair-loop tick, and after attributed turns.
+    /// main-branch CI observation, the shell-local tick clock, the knowledge
+    /// base's distilled claims, and the capability page's built-in skill
+    /// slots. Sent at bootstrap, after every repair-loop tick, and after
+    /// attributed turns.
     TheHostSnapshot {
         snapshot: openbitfun_product_domains::the_host::WorkboardSnapshot,
         standing_orders: Vec<openbitfun_product_domains::the_host::StandingOrder>,
@@ -339,6 +340,7 @@ pub(crate) enum RuntimeEvent {
         main_ci: Option<openbitfun_product_domains::the_host::MainCiSignal>,
         loop_status: crate::the_host::TheHostLoopStatus,
         knowledge_claims: Vec<openbitfun_product_domains::the_host::KnowledgeClaim>,
+        skill_slots: Vec<openbitfun_product_domains::the_host::SkillSlot>,
     },
     /// A workbench action (open case, approve proposal, veto case) failed; the
     /// page shows the reason instead of dropping the failure. The ledger is
@@ -5316,6 +5318,7 @@ async fn publish_the_host_snapshot(
         tracing::warn!("TheHost knowledge distillation failed: {error}");
     }
     let knowledge_claims = service.list_knowledge_claims().await;
+    let skill_slots = service.list_skill_slots().await;
     let _ = tx.send(RuntimeEvent::TheHostSnapshot {
         snapshot,
         standing_orders,
@@ -5323,6 +5326,7 @@ async fn publish_the_host_snapshot(
         main_ci,
         loop_status,
         knowledge_claims,
+        skill_slots,
     });
 }
 

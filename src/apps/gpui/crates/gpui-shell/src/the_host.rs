@@ -32,12 +32,13 @@ use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::{div, prelude::*, px, App, FontWeight, IntoElement, SharedString, WeakEntity};
 use openbitfun_product_domains::the_host::{
     default_blacklist_entries, BlacklistEntry, BlacklistKind, CaseBudgetStatus, KnowledgeClaim,
-    KnowledgeReviewState, KnowledgeSourceKind, MainCiSignal, MainCiState, StandingOrder, WorkCase,
-    WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItemState,
-    WorkboardSnapshot, CASE_BUDGET_DEFAULT_WARN_AT_PCT,
+    KnowledgeReviewState, KnowledgeSourceKind, MainCiSignal, MainCiState, SkillEnvelope, SkillEval,
+    SkillKind, SkillSlot, SkillTrust, StandingOrder, WorkCase, WorkCaseActor, WorkCaseEvent,
+    WorkCaseEventKind, WorkCaseState, WorkItemState, WorkboardSnapshot,
+    CASE_BUDGET_DEFAULT_WARN_AT_PCT,
 };
 
-use crate::shell::{brand_empty_card, scene_card, scene_card_head, scene_card_row, ShellWindow};
+use crate::shell::{scene_card, scene_card_head, scene_card_row, ShellWindow};
 
 /// Fixture snapshot in the T3 `workboard_snapshot` wire shape (`camelCase`).
 /// Cases are ordered newest-updated first, like the read model's own sort.
@@ -402,6 +403,49 @@ fn fixture_blacklist() -> Vec<BlacklistEntry> {
     default_blacklist_entries().to_vec()
 }
 
+/// Fixture skill slots in the `SkillSlot` wire shape. The rows mirror the
+/// host service's built-in projection one to one (same four closures, same
+/// trust/envelope/eval facts), so the fixture mode exercises the same render
+/// branches as the live page — under its own demo gate.
+const FIXTURE_SKILL_SLOTS: &str = r#"[
+  {
+    "id": "shell",
+    "name": "shell",
+    "kind": "builtin",
+    "trust": "verified",
+    "envelope": "free_zone",
+    "eval": "not_built",
+    "summary": "Runs workspace commands; the danger blacklist hard-blocks at the command layer."
+  },
+  {
+    "id": "git",
+    "name": "git",
+    "kind": "builtin",
+    "trust": "verified",
+    "envelope": "free_zone",
+    "eval": "not_built",
+    "summary": "Branches, commits, and draft PRs; push-like actions pass the blacklist."
+  },
+  {
+    "id": "test-runner",
+    "name": "test-runner",
+    "kind": "builtin",
+    "trust": "verified",
+    "envelope": "free_zone",
+    "eval": "not_built",
+    "summary": "Runs the host verifier's acceptance commands for work items."
+  },
+  {
+    "id": "ci-read",
+    "name": "ci-read",
+    "kind": "adapter",
+    "trust": "verified",
+    "envelope": "read_only",
+    "eval": "not_built",
+    "summary": "Reads main-CI checks and logs via the review platform; Green/Red/Unknown."
+  }
+]"#;
+
 /// The case verification badge. `NeedsVerification` must never render like
 /// `Verified`: the first is a model self-report, the second a host stamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -662,9 +706,10 @@ pub(crate) enum TheHostSection {
     /// 知识: the R2 knowledge page — distilled claims with provenance,
     /// confidence, and review state, projected from the live host service.
     Knowledge,
-    /// 能力: the R3 route page (skill slots, trust/envelope/eval, the
-    /// registration gate). The skill behavior itself exists (R0 tool closure);
-    /// the page renders an honest empty card plus the real skills destination.
+    /// 能力: the live capability projection — the built-in skill slots with
+    /// their trust, envelope, and eval facts, the V1 config template, and the
+    /// registration-gate state line. The skill behavior itself exists (R0
+    /// tool closure); the page projects the contract, it does not gate.
     Capability,
     /// 边界: the three-zone boundary, the danger-operation blacklist, the
     /// blacklist-hit audit stream, and the subject's stop controls.
@@ -692,13 +737,6 @@ impl TheHostSection {
             Self::Capability => IconName::Plug,
             Self::Boundary => IconName::Shield,
         }
-    }
-
-    /// Whether the section is a planned (R3) route page rather than a live
-    /// projection. Knowledge graduated to a live projection with T13, so only
-    /// capability still renders the honest route card.
-    fn is_route(self) -> bool {
-        matches!(self, Self::Capability)
     }
 }
 
@@ -840,6 +878,11 @@ pub(crate) struct TheHostPageState {
     /// have no fact-shaped event yet, and the page says that instead of
     /// showing demo claims.
     pub knowledge_claims: Vec<KnowledgeClaim>,
+    /// The capability page's skill slots (the host service's built-in
+    /// projection). Read-only on this page: registration and gating stay with
+    /// the owning service. Empty is a defensive state (contract drift), and
+    /// the page says so instead of rendering demo rows.
+    pub skill_slots: Vec<SkillSlot>,
     /// `true` once the host service projected a real snapshot. `false` means
     /// the page still shows the embedded demo fixture (unit tests, degraded
     /// bootstrap) and must say so.
@@ -862,6 +905,7 @@ impl TheHostPageState {
         main_ci: Option<MainCiSignal>,
         loop_status: TheHostLoopStatus,
         knowledge_claims: Vec<KnowledgeClaim>,
+        skill_slots: Vec<SkillSlot>,
     ) {
         self.snapshot = snapshot;
         self.standing_orders = standing_orders;
@@ -869,6 +913,7 @@ impl TheHostPageState {
         self.main_ci = main_ci;
         self.loop_status = loop_status;
         self.knowledge_claims = knowledge_claims;
+        self.skill_slots = skill_slots;
         self.live = true;
     }
 }
@@ -898,6 +943,8 @@ impl Default for TheHostPageState {
             },
             knowledge_claims: serde_json::from_str(FIXTURE_KNOWLEDGE_CLAIMS)
                 .expect("embedded the-host fixture knowledge claims are valid JSON"),
+            skill_slots: serde_json::from_str(FIXTURE_SKILL_SLOTS)
+                .expect("embedded the-host fixture skill slots are valid JSON"),
             live: false,
             action_error: None,
         }
@@ -1235,11 +1282,7 @@ fn render_header(
             text.the_host_boundary_page_desc.clone(),
         ),
     };
-    let route_chip = match state.section {
-        TheHostSection::Capability => Some(text.the_host_capability_route.clone()),
-        _ => None,
-    };
-    let mut title_row = div()
+    let title_row = div()
         .flex()
         .flex_row()
         .items_center()
@@ -1252,9 +1295,6 @@ fn render_header(
                 .text_color(cx.theme().foreground)
                 .child(title),
         );
-    if let Some(route_chip) = route_chip {
-        title_row = title_row.child(badge(route_chip, cx.theme().info, cx));
-    }
     let mut header = div()
         .flex()
         .flex_row()
@@ -2161,10 +2201,12 @@ fn render_overview_body(
 /// switch into the 主理人 THE-HOST nav group). The overview carries the loop
 /// status strip and the human-attention surface; the workbench keeps the R0
 /// board/detail and standing orders; knowledge projects the distilled claims
-/// (T13); capability is the remaining R3 route page and renders an honest
-/// empty card; the boundary owns the three semantic zones, the
-/// danger-operation blacklist, the blacklist-hit audit stream, and the
-/// subject's stop controls.
+/// (T13); capability projects the built-in skill slots with their trust,
+/// envelope, and eval facts (M4/D batch); the boundary owns the three semantic
+/// zones, the danger-operation blacklist, the blacklist-hit audit stream, and
+/// the subject's stop controls. Every section is a live projection now: the
+/// provenance banner renders on all of them, and the last planned route page
+/// retired with the capability graduation.
 pub(crate) fn render_page(
     state: &TheHostPageState,
     view: WeakEntity<ShellWindow>,
@@ -2179,35 +2221,31 @@ pub(crate) fn render_page(
         .p_4()
         .debug_selector(|| "the-host-page-content".to_string())
         .child(render_header(state, view.clone(), text, cx));
-    if !state.section.is_route() {
-        // Loud provenance banner: live host projection once the service
-        // published a snapshot, demo fixture before that. The page never
-        // passes fixture cases off as host history. Route pages show no
-        // ledger data at all, so they omit the banner instead of claiming a
-        // projection they do not have.
+    // Loud provenance banner: live host projection once the service published
+    // a snapshot, demo fixture before that. The page never passes fixture data
+    // off as host history. Every section projects ledger- or contract-backed
+    // facts now, so no section opts out of the banner.
+    column = column.child(
+        div()
+            .debug_selector(|| "the-host-fixture-note".to_string())
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(if state.live {
+                text.the_host_live_note.clone()
+            } else {
+                text.the_host_fixture_note.clone()
+            }),
+    );
+    if let Some(error) = state.action_error.as_deref() {
+        // A failed open/approve/veto: the ledger did not change, so the page
+        // reports the failure instead of silently snapping back.
         column = column.child(
             div()
-                .debug_selector(|| "the-host-fixture-note".to_string())
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(if state.live {
-                    text.the_host_live_note.clone()
-                } else {
-                    text.the_host_fixture_note.clone()
-                }),
+                .debug_selector(|| "the-host-action-error".to_string())
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .child(format!("{} {error}", text.the_host_action_failed)),
         );
-        if let Some(error) = state.action_error.as_deref() {
-            // A failed open/approve/veto: the ledger did not change, so the
-            // page reports the failure instead of silently snapping back. The
-            // route pages show no ledger data and stay out of this lane.
-            column = column.child(
-                div()
-                    .debug_selector(|| "the-host-action-error".to_string())
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(format!("{} {error}", text.the_host_action_failed)),
-            );
-        }
     }
 
     match state.section {
@@ -2237,7 +2275,7 @@ pub(crate) fn render_page(
             column = column.child(render_knowledge(state, text, cx));
         }
         TheHostSection::Capability => {
-            column = column.child(render_route_empty(state.section, view, text, cx));
+            column = column.child(render_capability(state, view, text, cx));
         }
         TheHostSection::Boundary => {
             column = column.child(render_boundary_body(state, view, text, cx));
@@ -2438,51 +2476,296 @@ fn knowledge_source_label<'a>(kind: KnowledgeSourceKind, text: &'a ShellText) ->
     }
 }
 
-/// The remaining planned-route page (R3 capability): one honest empty card
-/// over the scene canvas — the design's full page is not implemented, so the
-/// page says so instead of rendering invented skills. The capability card
-/// carries the one real destination that exists today (the skills settings
-/// page).
-fn render_route_empty(
-    section: TheHostSection,
+/// 能力: the R3 capability page (M4/D batch). Three read-only cards project
+/// the capability contract: the V1 config template (a recorded product
+/// decision, not contract data), the built-in skill slots with their
+/// trust/envelope/eval facts, and the registration-gate state line. The page
+/// invents nothing: the slot rows render exactly the service projection, the
+/// eval badge stays "not built" instead of a fabricated score, and an empty
+/// projection keeps the honest empty card. Before the first live snapshot the
+/// embedded fixture renders under its own demo gate.
+fn render_capability(
+    state: &TheHostPageState,
     view: WeakEntity<ShellWindow>,
     text: &ShellText,
     cx: &App,
 ) -> gpui_kit::AnyElement {
-    if section != TheHostSection::Capability {
-        return div().into_any_element();
-    }
-    let open = view;
-    let action = Some(
-        Button::new("the-host-capability-open-skills")
-            .debug_selector(|| "the-host-capability-open-skills".to_string())
-            .label(text.the_host_capability_open_skills.clone())
-            .small()
-            .with_variant(ButtonVariant::Secondary)
-            .on_click(move |_, window, cx| {
-                let Some(shell) = open.upgrade() else {
-                    return;
-                };
-                shell.update(cx, |shell, cx| {
-                    shell.open_settings_entry(crate::settings::SettingsEntry::Skills, window, cx);
-                });
-            })
-            .into_any_element(),
-    );
-    div()
-        .debug_selector(|| "the-host-capability-route".to_string())
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .flex_col()
-        .child(brand_empty_card(
-            IconName::Plug,
-            &text.the_host_capability_empty_title,
-            &text.the_host_capability_empty_desc,
-            action,
+    let mut column = div().flex().flex_col().gap_3();
+
+    // 配置模板: the V1 scope decision (engineering only) as static product
+    // facts — the same treatment as the boundary page's zone explanations.
+    let template_card = scene_card("the-host-capability-template", cx)
+        .child(scene_card_head(
+            text.the_host_capability_template_title.clone(),
+            Some(text.the_host_capability_template_desc.clone()),
+            None,
             cx,
         ))
-        .into_any_element()
+        .child(
+            scene_card_row(false, cx)
+                .debug_selector(|| "the-host-capability-template-engineering".to_string())
+                .child(capability_row_labels(
+                    text.the_host_capability_template_engineering.clone(),
+                    text.the_host_capability_template_engineering_desc.clone(),
+                    cx,
+                ))
+                .child(div().flex().justify_end().child(badge(
+                    text.the_host_capability_template_in_use.clone(),
+                    cx.theme().success,
+                    cx,
+                ))),
+        )
+        .child(
+            scene_card_row(true, cx)
+                .debug_selector(|| "the-host-capability-template-product".to_string())
+                .child(capability_row_labels(
+                    text.the_host_capability_template_product.clone(),
+                    text.the_host_capability_template_product_desc.clone(),
+                    cx,
+                ))
+                .child(div().flex().justify_end().child(badge(
+                    text.the_host_capability_template_deferred.clone(),
+                    cx.theme().muted_foreground,
+                    cx,
+                ))),
+        );
+    column = column.child(template_card);
+
+    // 技能槽: one row per projected closure, badges naming their branch so
+    // the frame pass can point at one fact. The one real destination that
+    // exists today (the skills settings page) stays the card's action.
+    let mut slots_card = scene_card("the-host-capability-slots", cx).child(scene_card_head(
+        format!(
+            "{} ({})",
+            text.the_host_capability_slots_title,
+            state.skill_slots.len()
+        ),
+        Some(text.the_host_capability_slots_desc.clone()),
+        Some(open_skills_action(view, text).into_any_element()),
+        cx,
+    ));
+    if state.skill_slots.is_empty() {
+        slots_card = slots_card.child(
+            scene_card_row(false, cx)
+                .debug_selector(|| "the-host-capability-empty".to_string())
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().foreground)
+                        .child(text.the_host_capability_empty_title.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_capability_empty_desc.clone()),
+                ),
+        );
+    }
+    for (index, slot) in state.skill_slots.iter().enumerate() {
+        slots_card = slots_card.child(render_skill_slot(slot, index > 0, text, cx));
+    }
+    if !state.live {
+        slots_card = slots_card.child(
+            scene_card_row(true, cx)
+                .debug_selector(|| "the-host-capability-fixture-gate".to_string())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_capability_fixture_gate.clone()),
+                ),
+        );
+    }
+    column = column.child(slots_card);
+
+    // 注册门禁: the five-step state line. The built-in closures ship with the
+    // binary and never register dynamically, so steps ①-④ are the standing
+    // facts; step ⑤ (sandbox smoke + eval) has no mechanism yet and renders
+    // in the warning tone instead of pretending a gate ran.
+    let gate_steps = [
+        (text.the_host_capability_gate_step_1.clone(), true),
+        (text.the_host_capability_gate_step_2.clone(), true),
+        (text.the_host_capability_gate_step_3.clone(), true),
+        (text.the_host_capability_gate_step_4.clone(), true),
+        (text.the_host_capability_gate_step_5.clone(), false),
+    ];
+    let mut gate_row = div().flex().flex_row().flex_wrap().gap_2();
+    for (step, (label, hit)) in gate_steps.iter().enumerate() {
+        gate_row = gate_row.child(
+            div()
+                .debug_selector(|| format!("the-host-capability-gate-step-{}", step + 1))
+                .child(badge(
+                    label.clone(),
+                    if *hit {
+                        cx.theme().success
+                    } else {
+                        cx.theme().warning
+                    },
+                    cx,
+                )),
+        );
+    }
+    let gate_card = scene_card("the-host-capability-gate", cx)
+        .child(scene_card_head(
+            text.the_host_capability_gate_title.clone(),
+            None,
+            None,
+            cx,
+        ))
+        .child(scene_card_row(false, cx).child(gate_row))
+        .child(
+            scene_card_row(true, cx).child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text.the_host_capability_gate_note.clone()),
+            ),
+        );
+    column = column.child(gate_card);
+
+    column.into_any_element()
+}
+
+/// The skills-settings destination: the one real write surface the
+/// capability page has always pointed at, kept from the route-card days.
+fn open_skills_action(view: WeakEntity<ShellWindow>, text: &ShellText) -> Button {
+    Button::new("the-host-capability-open-skills")
+        .debug_selector(|| "the-host-capability-open-skills".to_string())
+        .label(text.the_host_capability_open_skills.clone())
+        .small()
+        .with_variant(ButtonVariant::Secondary)
+        .on_click(move |_, window, cx| {
+            let Some(shell) = view.upgrade() else {
+                return;
+            };
+            shell.update(cx, |shell, cx| {
+                shell.open_settings_entry(crate::settings::SettingsEntry::Skills, window, cx);
+            });
+        })
+}
+
+/// A skill-slot row: contract name and fact summary, then the badge line
+/// (kind, trust, envelope, eval). Selectors carry the closure id and the
+/// rendered branch, so tests and frames can point at one fact of one slot.
+fn render_skill_slot(slot: &SkillSlot, divider: bool, text: &ShellText, cx: &App) -> gpui_kit::Div {
+    let id = slot.id.clone();
+    // Selector strings are built eagerly and cloned into their closures: the
+    // four badge selectors share the slot id, and a moved `String` cannot be
+    // formatted twice.
+    let kind_selector = format!("the-host-slot-kind-{}-{id}", slot.kind.as_str());
+    let trust_selector = format!("the-host-slot-trust-{}-{id}", slot.trust.as_str());
+    let envelope_selector = format!("the-host-slot-envelope-{}-{id}", slot.envelope.as_str());
+    let eval_selector = format!("the-host-slot-eval-{}-{id}", slot.eval.as_str());
+    let badges = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap_1p5()
+        .child(
+            div()
+                .debug_selector(move || kind_selector.clone())
+                .child(badge(
+                    skill_kind_label(slot.kind, text),
+                    cx.theme().info,
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .debug_selector(move || trust_selector.clone())
+                .child(badge(
+                    skill_trust_label(slot.trust, text),
+                    trust_tone(slot.trust, cx),
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .debug_selector(move || envelope_selector.clone())
+                .child(badge(
+                    skill_envelope_label(slot.envelope, text),
+                    cx.theme().muted_foreground,
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .debug_selector(move || eval_selector.clone())
+                .child(badge(
+                    skill_eval_label(slot.eval, text),
+                    cx.theme().warning,
+                    cx,
+                )),
+        );
+    scene_card_row(divider, cx)
+        .debug_selector(move || format!("the-host-slot-{}", slot.id))
+        .gap_1()
+        .child(capability_row_labels(
+            slot.name.clone(),
+            slot.summary.clone(),
+            cx,
+        ))
+        .child(badges)
+}
+
+/// Left lane of a template/slot row: the bold name over the muted fact line.
+fn capability_row_labels(name: String, summary: String, cx: &App) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .min_w_0()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(cx.theme().foreground)
+                .child(name),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(summary),
+        )
+}
+
+fn skill_kind_label(kind: SkillKind, text: &ShellText) -> String {
+    match kind {
+        SkillKind::Builtin => text.the_host_skill_kind_builtin.clone(),
+        SkillKind::Adapter => text.the_host_skill_kind_adapter.clone(),
+    }
+}
+
+fn skill_trust_label(trust: SkillTrust, text: &ShellText) -> String {
+    match trust {
+        SkillTrust::Verified => text.the_host_skill_trust_verified.clone(),
+        SkillTrust::PendingGate => text.the_host_skill_trust_pending_gate.clone(),
+    }
+}
+
+fn trust_tone(trust: SkillTrust, cx: &App) -> gpui_kit::Hsla {
+    match trust {
+        SkillTrust::Verified => cx.theme().success,
+        // An unverified slot must read as not-yet-gated, never as trusted.
+        SkillTrust::PendingGate => cx.theme().warning,
+    }
+}
+
+fn skill_envelope_label(envelope: SkillEnvelope, text: &ShellText) -> String {
+    match envelope {
+        SkillEnvelope::FreeZone => text.the_host_skill_envelope_free_zone.clone(),
+        SkillEnvelope::ReadOnly => text.the_host_skill_envelope_read_only.clone(),
+    }
+}
+
+fn skill_eval_label(eval: SkillEval, text: &ShellText) -> String {
+    match eval {
+        SkillEval::NotBuilt => text.the_host_skill_eval_not_built.clone(),
+    }
 }
 
 fn render_overview(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui_kit::AnyElement {
@@ -4770,6 +5053,7 @@ mod tests {
             None,
             TheHostLoopStatus::default(),
             Vec::new(),
+            Vec::new(),
         );
 
         assert!(state.live);
@@ -4786,6 +5070,9 @@ mod tests {
         // Knowledge is live state too: an empty service registry must replace
         // the fixture claims, never leave demo records on the page.
         assert!(state.knowledge_claims.is_empty());
+        // Skill slots follow the same rule: the live projection replaces the
+        // fixture rows wholesale.
+        assert!(state.skill_slots.is_empty());
     }
 
     /// T13: the fixture exercises every knowledge display branch — two-source
@@ -4873,6 +5160,7 @@ mod tests {
             None,
             TheHostLoopStatus::default(),
             vec![claim.clone()],
+            Vec::new(),
         );
         assert_eq!(state.knowledge_claims, vec![claim]);
 
@@ -4882,6 +5170,7 @@ mod tests {
             BTreeMap::new(),
             None,
             TheHostLoopStatus::default(),
+            Vec::new(),
             Vec::new(),
         );
         assert!(state.knowledge_claims.is_empty());
