@@ -329,14 +329,16 @@ pub(crate) enum RuntimeEvent {
     CronFailed(String),
     /// The-host page projection: the live work-case ledger snapshot plus the
     /// managed standing orders, their cron enable state, the loop's latest
-    /// main-branch CI observation, and the shell-local tick clock. Sent at
-    /// bootstrap, after every repair-loop tick, and after attributed turns.
+    /// main-branch CI observation, the shell-local tick clock, and the
+    /// knowledge base's distilled claims. Sent at bootstrap, after every
+    /// repair-loop tick, and after attributed turns.
     TheHostSnapshot {
         snapshot: openbitfun_product_domains::the_host::WorkboardSnapshot,
         standing_orders: Vec<openbitfun_product_domains::the_host::StandingOrder>,
         standing_order_enabled: std::collections::BTreeMap<String, bool>,
         main_ci: Option<openbitfun_product_domains::the_host::MainCiSignal>,
         loop_status: crate::the_host::TheHostLoopStatus,
+        knowledge_claims: Vec<openbitfun_product_domains::the_host::KnowledgeClaim>,
     },
     /// A workbench action (open case, approve proposal, veto case) failed; the
     /// page shows the reason instead of dropping the failure. The ledger is
@@ -5306,12 +5308,21 @@ async fn publish_the_host_snapshot(
         None => std::collections::BTreeMap::new(),
     };
     let (loop_status, main_ci) = loop_runtime.status();
+    // The knowledge base is a distilled view over the ledger: re-running the
+    // ledger distillation here keeps the page current without a second timer.
+    // It is idempotent (writes only when a claim changed) and best-effort: a
+    // failed distillation still publishes the claims already on disk.
+    if let Err(error) = service.distill_ledger_knowledge().await {
+        tracing::warn!("TheHost knowledge distillation failed: {error}");
+    }
+    let knowledge_claims = service.list_knowledge_claims().await;
     let _ = tx.send(RuntimeEvent::TheHostSnapshot {
         snapshot,
         standing_orders,
         standing_order_enabled,
         main_ci,
         loop_status,
+        knowledge_claims,
     });
 }
 

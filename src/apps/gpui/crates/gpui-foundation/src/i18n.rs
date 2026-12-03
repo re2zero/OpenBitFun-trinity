@@ -1433,14 +1433,26 @@ pub struct ShellText {
     // the human-attention queue, the mandate placeholder, and the rhythm card.
     pub the_host_section_overview: String,
     pub the_host_section_workbench: String,
-    // M5 nav grouping: the two planned route sections and their empty cards
-    // (R2 knowledge / R3 capability). The pages show no demo data.
+    // M5 nav grouping: the knowledge page (R2, T13 claim projection) and the
+    // remaining R3 capability route page with its empty card.
     pub the_host_section_knowledge: String,
     pub the_host_section_capability: String,
     pub the_host_knowledge_page_desc: String,
-    pub the_host_knowledge_route: String,
+    pub the_host_knowledge_claims_title: String,
+    pub the_host_knowledge_claims_desc: String,
     pub the_host_knowledge_empty_title: String,
     pub the_host_knowledge_empty_desc: String,
+    pub the_host_knowledge_confidence_label: String,
+    pub the_host_knowledge_confidence_unscored: String,
+    pub the_host_knowledge_sources_label: String,
+    pub the_host_knowledge_sources_missing: String,
+    pub the_host_knowledge_review_proposed: String,
+    pub the_host_knowledge_review_approved: String,
+    pub the_host_knowledge_review_rejected: String,
+    pub the_host_knowledge_source_ledger_event: String,
+    pub the_host_knowledge_source_session: String,
+    pub the_host_knowledge_source_retro: String,
+    pub the_host_knowledge_fixture_gate: String,
     pub the_host_capability_page_desc: String,
     pub the_host_capability_route: String,
     pub the_host_capability_empty_title: String,
@@ -4196,7 +4208,7 @@ pub fn fallback_text(locale: LocaleId) -> ShellText {
         the_host_nav: "The-host".to_string(),
         the_host_title: "The-host".to_string(),
         the_host_subtitle: "Standing order: main turns red → diagnose and fix → draft PR".to_string(),
-        the_host_fixture_note: "Demo fixture: no live host snapshot has been received; switches here only affect this page.".to_string(),
+        the_host_fixture_note: "Demo fixture: no live host snapshot has been received; this page does not pass it off as host history.".to_string(),
         the_host_live_note: "Live host ledger: the repair loop runs only while this shell window is open; closing the app stops it.".to_string(),
         the_host_duty_on: "On duty".to_string(),
         the_host_duty_off: "Paused".to_string(),
@@ -4282,12 +4294,29 @@ pub fn fallback_text(locale: LocaleId) -> ShellText {
         the_host_section_knowledge: "Knowledge".to_string(),
         the_host_section_capability: "Capabilities".to_string(),
         the_host_knowledge_page_desc:
-            "Memory is the raw material, knowledge the product. The page makes every claim traceable to its source, confidence, and conflicts."
+            "Memory is the raw material, knowledge the product. The page makes every claim traceable to its source, confidence, and review state."
                 .to_string(),
-        the_host_knowledge_route: "R2 · page route".to_string(),
-        the_host_knowledge_empty_title: "The knowledge page is on the R2 route".to_string(),
+        the_host_knowledge_claims_title: "Claims".to_string(),
+        the_host_knowledge_claims_desc:
+            "Every claim carries its provenance pointers, confidence, and review state; a claim without a source is never created."
+                .to_string(),
+        the_host_knowledge_empty_title: "The knowledge base has no claims yet".to_string(),
         the_host_knowledge_empty_desc:
-            "Claims with provenance, confidence, and conflicts, the memory layers, and subject-bundle migration are not implemented yet; this page renders no demo data."
+            "The ledger has no fact-shaped event to distill yet (verified or failed items, linked PRs, blacklist hits, notes). Claims appear once the host works a case."
+                .to_string(),
+        the_host_knowledge_confidence_label: "Confidence".to_string(),
+        the_host_knowledge_confidence_unscored: "unscored".to_string(),
+        the_host_knowledge_sources_label: "Sources".to_string(),
+        the_host_knowledge_sources_missing:
+            "No provenance recorded (legacy claim)".to_string(),
+        the_host_knowledge_review_proposed: "Proposed".to_string(),
+        the_host_knowledge_review_approved: "Approved".to_string(),
+        the_host_knowledge_review_rejected: "Rejected".to_string(),
+        the_host_knowledge_source_ledger_event: "Ledger event".to_string(),
+        the_host_knowledge_source_session: "Session".to_string(),
+        the_host_knowledge_source_retro: "Retro".to_string(),
+        the_host_knowledge_fixture_gate:
+            "Demo data: these claims come from the embedded fixture, not the host knowledge base."
                 .to_string(),
         the_host_capability_page_desc:
             "Skill slots, not a skill pile. The behavior exists in R0 (tool closure); the contract (trust/envelope/eval) lands with R3."
@@ -5855,9 +5884,25 @@ fn fetch_text(cx: &App, locale: LocaleId) -> ShellText {
         the_host_section_knowledge: t("gpui-shell-the-host-section-knowledge"),
         the_host_section_capability: t("gpui-shell-the-host-section-capability"),
         the_host_knowledge_page_desc: t("gpui-shell-the-host-knowledge-page-desc"),
-        the_host_knowledge_route: t("gpui-shell-the-host-knowledge-route"),
+        the_host_knowledge_claims_title: t("gpui-shell-the-host-knowledge-claims-title"),
+        the_host_knowledge_claims_desc: t("gpui-shell-the-host-knowledge-claims-desc"),
         the_host_knowledge_empty_title: t("gpui-shell-the-host-knowledge-empty-title"),
         the_host_knowledge_empty_desc: t("gpui-shell-the-host-knowledge-empty-desc"),
+        the_host_knowledge_confidence_label: t("gpui-shell-the-host-knowledge-confidence-label"),
+        the_host_knowledge_confidence_unscored: t(
+            "gpui-shell-the-host-knowledge-confidence-unscored",
+        ),
+        the_host_knowledge_sources_label: t("gpui-shell-the-host-knowledge-sources-label"),
+        the_host_knowledge_sources_missing: t("gpui-shell-the-host-knowledge-sources-missing"),
+        the_host_knowledge_review_proposed: t("gpui-shell-the-host-knowledge-review-proposed"),
+        the_host_knowledge_review_approved: t("gpui-shell-the-host-knowledge-review-approved"),
+        the_host_knowledge_review_rejected: t("gpui-shell-the-host-knowledge-review-rejected"),
+        the_host_knowledge_source_ledger_event: t(
+            "gpui-shell-the-host-knowledge-source-ledger-event",
+        ),
+        the_host_knowledge_source_session: t("gpui-shell-the-host-knowledge-source-session"),
+        the_host_knowledge_source_retro: t("gpui-shell-the-host-knowledge-source-retro"),
+        the_host_knowledge_fixture_gate: t("gpui-shell-the-host-knowledge-fixture-gate"),
         the_host_capability_page_desc: t("gpui-shell-the-host-capability-page-desc"),
         the_host_capability_route: t("gpui-shell-the-host-capability-route"),
         the_host_capability_empty_title: t("gpui-shell-the-host-capability-empty-title"),

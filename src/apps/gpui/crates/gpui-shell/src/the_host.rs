@@ -31,9 +31,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::{div, prelude::*, px, App, FontWeight, IntoElement, SharedString, WeakEntity};
 use openbitfun_product_domains::the_host::{
-    default_blacklist_entries, BlacklistEntry, BlacklistKind, CaseBudgetStatus, MainCiSignal,
-    MainCiState, StandingOrder, WorkCase, WorkCaseActor, WorkCaseEvent, WorkCaseEventKind,
-    WorkCaseState, WorkItemState, WorkboardSnapshot, CASE_BUDGET_DEFAULT_WARN_AT_PCT,
+    default_blacklist_entries, BlacklistEntry, BlacklistKind, CaseBudgetStatus, KnowledgeClaim,
+    KnowledgeReviewState, KnowledgeSourceKind, MainCiSignal, MainCiState, StandingOrder, WorkCase,
+    WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItemState,
+    WorkboardSnapshot, CASE_BUDGET_DEFAULT_WARN_AT_PCT,
 };
 
 use crate::shell::{brand_empty_card, scene_card, scene_card_head, scene_card_row, ShellWindow};
@@ -347,6 +348,53 @@ const FIXTURE_STANDING_ORDERS: &str = r#"[
 const FIXTURE_STANDING_ORDER_ENABLED: [(&str, bool); 2] =
     [("job-main-red", true), ("job-weekly-summary", false)];
 
+/// Fixture knowledge claims in the T11 `KnowledgeClaim` wire shape. The set
+/// covers every display branch the page has to prove: two-source and
+/// single-source confidence (60/50%), an unscored legacy claim (`confidence`
+/// absent), empty provenance (an old record the parser tolerates), and all
+/// three review states. The demo gate labels them as fixtures; the page never
+/// passes them off as whatever `knowledge.json` holds.
+const FIXTURE_KNOWLEDGE_CLAIMS: &str = r#"[
+  {
+    "id": "claim_7a1f0c2e",
+    "statement": "the_host 的验收命令必须带 the-host、process-runtime、scheduled-jobs、agent-runtime 四个 feature，否则模块被 gate 掉、测试假绿",
+    "sources": [
+      { "kind": "ledger_event", "ref": "evt_4c1a9021" },
+      { "kind": "session", "ref": "session_a83f5d20" }
+    ],
+    "confidence": 60,
+    "reviewState": "approved"
+  },
+  {
+    "id": "claim_3b8d5e91",
+    "statement": "黑名单命中会同时写入审计事件与案事件，两处留痕才算闭环",
+    "sources": [{ "kind": "ledger_event", "ref": "evt_9e2b7f40" }],
+    "confidence": 50,
+    "reviewState": "proposed"
+  },
+  {
+    "id": "claim_9c4a7d10",
+    "statement": "升级依赖后先跑兼容回归，再动界面上限",
+    "sources": [{ "kind": "retro", "ref": "retro_51ca8e03" }],
+    "reviewState": "proposed"
+  },
+  {
+    "id": "claim_5e2f6a83",
+    "statement": "每周重建一次工作区能避免增量缓存漂移",
+    "sources": [
+      { "kind": "session", "ref": "session_2f7d90b1" },
+      { "kind": "retro", "ref": "retro_8d34ac72" }
+    ],
+    "confidence": 60,
+    "reviewState": "rejected"
+  },
+  {
+    "id": "claim_0f9e8d77",
+    "statement": "构建缓存偶尔会把旧产物带进新构建",
+    "reviewState": "proposed"
+  }
+]"#;
+
 /// Fixture blacklist: the contract's own default entries, so the fixture and
 /// the enforced rules can never drift. Read-only here — enforcement happens in
 /// the core service.
@@ -611,9 +659,8 @@ pub(crate) enum TheHostSection {
     Overview,
     /// 工作台: the case board, case detail, and standing orders.
     Workbench,
-    /// 知识: the R2 route page (claims with provenance/confidence, memory
-    /// layers, subject-bundle migration). Renders an honest empty card — the
-    /// page never shows demo data.
+    /// 知识: the R2 knowledge page — distilled claims with provenance,
+    /// confidence, and review state, projected from the live host service.
     Knowledge,
     /// 能力: the R3 route page (skill slots, trust/envelope/eval, the
     /// registration gate). The skill behavior itself exists (R0 tool closure);
@@ -647,10 +694,11 @@ impl TheHostSection {
         }
     }
 
-    /// Whether the section is a planned (R2/R3) route page rather than a
-    /// live projection.
+    /// Whether the section is a planned (R3) route page rather than a live
+    /// projection. Knowledge graduated to a live projection with T13, so only
+    /// capability still renders the honest route card.
     fn is_route(self) -> bool {
-        matches!(self, Self::Knowledge | Self::Capability)
+        matches!(self, Self::Capability)
     }
 }
 
@@ -786,6 +834,12 @@ pub(crate) struct TheHostPageState {
     pub main_ci: Option<MainCiSignal>,
     /// Tick interval and last tick, from the shell-local loop.
     pub loop_status: TheHostLoopStatus,
+    /// The knowledge base's distilled claims (`knowledge.json` through the
+    /// host service). Read-only on this page; distillation and review live in
+    /// the owning service. Empty is an honest state: the ledger may simply
+    /// have no fact-shaped event yet, and the page says that instead of
+    /// showing demo claims.
+    pub knowledge_claims: Vec<KnowledgeClaim>,
     /// `true` once the host service projected a real snapshot. `false` means
     /// the page still shows the embedded demo fixture (unit tests, degraded
     /// bootstrap) and must say so.
@@ -807,12 +861,14 @@ impl TheHostPageState {
         standing_order_enabled: BTreeMap<String, bool>,
         main_ci: Option<MainCiSignal>,
         loop_status: TheHostLoopStatus,
+        knowledge_claims: Vec<KnowledgeClaim>,
     ) {
         self.snapshot = snapshot;
         self.standing_orders = standing_orders;
         self.standing_order_enabled = standing_order_enabled;
         self.main_ci = main_ci;
         self.loop_status = loop_status;
+        self.knowledge_claims = knowledge_claims;
         self.live = true;
     }
 }
@@ -840,6 +896,8 @@ impl Default for TheHostPageState {
                 tick_secs: 60,
                 last_tick_at_ms: Some(FIXTURE_LAST_TICK_AT_MS),
             },
+            knowledge_claims: serde_json::from_str(FIXTURE_KNOWLEDGE_CLAIMS)
+                .expect("embedded the-host fixture knowledge claims are valid JSON"),
             live: false,
             action_error: None,
         }
@@ -1178,7 +1236,6 @@ fn render_header(
         ),
     };
     let route_chip = match state.section {
-        TheHostSection::Knowledge => Some(text.the_host_knowledge_route.clone()),
         TheHostSection::Capability => Some(text.the_host_capability_route.clone()),
         _ => None,
     };
@@ -2103,10 +2160,11 @@ fn render_overview_body(
 /// five sections are the sidebar nav destinations (M5 lifts the T4-T6 page
 /// switch into the 主理人 THE-HOST nav group). The overview carries the loop
 /// status strip and the human-attention surface; the workbench keeps the R0
-/// board/detail and standing orders; knowledge and capability are the R2/R3
-/// route pages and render honest empty cards; the boundary owns the three
-/// semantic zones, the danger-operation blacklist, the blacklist-hit audit
-/// stream, and the subject's stop controls.
+/// board/detail and standing orders; knowledge projects the distilled claims
+/// (T13); capability is the remaining R3 route page and renders an honest
+/// empty card; the boundary owns the three semantic zones, the
+/// danger-operation blacklist, the blacklist-hit audit stream, and the
+/// subject's stop controls.
 pub(crate) fn render_page(
     state: &TheHostPageState,
     view: WeakEntity<ShellWindow>,
@@ -2175,7 +2233,10 @@ pub(crate) fn render_page(
                 column = column.child(render_standing_orders(state, view, text, cx));
             }
         }
-        TheHostSection::Knowledge | TheHostSection::Capability => {
+        TheHostSection::Knowledge => {
+            column = column.child(render_knowledge(state, text, cx));
+        }
+        TheHostSection::Capability => {
             column = column.child(render_route_empty(state.section, view, text, cx));
         }
         TheHostSection::Boundary => {
@@ -2186,68 +2247,241 @@ pub(crate) fn render_page(
     column.into_any_element()
 }
 
-/// A planned-route page (R2 knowledge / R3 capability): one honest empty card
-/// over the scene canvas — the design's full pages are not implemented, so the
-/// page says so instead of rendering demo claims or invented skills. The
-/// capability card carries the one real destination that exists today (the
-/// skills settings page); the knowledge card stays actionless because no
-/// knowledge surface exists yet.
+/// 知识: the R2 knowledge page (T13). Each claim renders its statement, the
+/// provenance pointers it was distilled from, its confidence, and its review
+/// state. The page invents nothing: an empty provenance list renders as a
+/// missing-provenance line, an unscored claim says 未评分 instead of 0%, and
+/// an empty base keeps the honest empty card. Before the first live snapshot
+/// the embedded fixture renders under its own demo gate.
+fn render_knowledge(state: &TheHostPageState, text: &ShellText, cx: &App) -> gpui_kit::AnyElement {
+    let mut card = scene_card("the-host-knowledge", cx).child(scene_card_head(
+        format!(
+            "{} ({})",
+            text.the_host_knowledge_claims_title,
+            state.knowledge_claims.len()
+        ),
+        Some(text.the_host_knowledge_claims_desc.clone()),
+        None,
+        cx,
+    ));
+    if state.knowledge_claims.is_empty() {
+        card = card.child(
+            scene_card_row(false, cx)
+                .debug_selector(|| "the-host-knowledge-empty".to_string())
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().foreground)
+                        .child(text.the_host_knowledge_empty_title.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_knowledge_empty_desc.clone()),
+                ),
+        );
+    }
+    for (index, claim) in state.knowledge_claims.iter().enumerate() {
+        card = card.child(render_knowledge_claim(claim, index > 0, text, cx));
+    }
+    if !state.live {
+        card = card.child(
+            scene_card_row(true, cx)
+                .debug_selector(|| "the-host-knowledge-fixture-gate".to_string())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.the_host_knowledge_fixture_gate.clone()),
+                ),
+        );
+    }
+    card.into_any_element()
+}
+
+/// One claim row: statement, confidence and review badges, then the
+/// provenance chips. The selectors carry the claim id so the frame pass can
+/// point at one record.
+fn render_knowledge_claim(
+    claim: &KnowledgeClaim,
+    divider: bool,
+    text: &ShellText,
+    cx: &App,
+) -> gpui_kit::Div {
+    let row_selector = format!("the-host-claim-{}", claim.id);
+    // The selector names the rendered branch, so the frame/test pass can tell
+    // an unscored badge from a scored one without reading pixels.
+    let confidence_selector = match claim.confidence_pct() {
+        Some(_) => format!("the-host-claim-confidence-{}", claim.id),
+        None => format!("the-host-claim-confidence-unscored-{}", claim.id),
+    };
+    let review_selector = format!(
+        "the-host-claim-review-{}-{}",
+        claim.review_state.as_str(),
+        claim.id
+    );
+    let (confidence_label, confidence_tone) = match claim.confidence_pct() {
+        Some(pct) => (
+            format!("{} {}%", text.the_host_knowledge_confidence_label, pct),
+            cx.theme().info,
+        ),
+        // Absent confidence is unknown, not zero: the contract says readers
+        // must not invent a value.
+        None => (
+            format!(
+                "{} {}",
+                text.the_host_knowledge_confidence_label,
+                text.the_host_knowledge_confidence_unscored
+            ),
+            cx.theme().muted_foreground,
+        ),
+    };
+    let mut row = scene_card_row(divider, cx)
+        .debug_selector(move || row_selector.clone())
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(cx.theme().foreground)
+                        .child(claim.statement.clone()),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || confidence_selector.clone())
+                        .child(badge(confidence_label, confidence_tone, cx)),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || review_selector.clone())
+                        .child(badge(
+                            knowledge_review_label(claim.review_state, text).to_string(),
+                            knowledge_review_tone(claim.review_state, cx),
+                            cx,
+                        )),
+                ),
+        );
+    let sources_selector = format!("the-host-claim-sources-{}", claim.id);
+    if claim.sources.is_empty() {
+        // The tolerant parser accepts old records without provenance; the
+        // page reports that gap instead of pretending the claim is grounded.
+        let missing_selector = format!("the-host-claim-sources-missing-{}", claim.id);
+        row = row.child(
+            div()
+                .debug_selector(move || missing_selector.clone())
+                .text_xs()
+                .text_color(cx.theme().warning)
+                .child(text.the_host_knowledge_sources_missing.clone()),
+        );
+    } else {
+        let mut sources = div()
+            .debug_selector(move || sources_selector.clone())
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(text.the_host_knowledge_sources_label.clone()),
+            );
+        for source in &claim.sources {
+            sources = sources.child(badge(
+                format!(
+                    "{} · {}",
+                    knowledge_source_label(source.kind, text),
+                    source.reference
+                ),
+                cx.theme().info,
+                cx,
+            ));
+        }
+        row = row.child(sources);
+    }
+    row
+}
+
+fn knowledge_review_label<'a>(state: KnowledgeReviewState, text: &'a ShellText) -> &'a str {
+    match state {
+        KnowledgeReviewState::Proposed => &text.the_host_knowledge_review_proposed,
+        KnowledgeReviewState::Approved => &text.the_host_knowledge_review_approved,
+        KnowledgeReviewState::Rejected => &text.the_host_knowledge_review_rejected,
+    }
+}
+
+fn knowledge_review_tone(state: KnowledgeReviewState, cx: &App) -> gpui_kit::Hsla {
+    match state {
+        KnowledgeReviewState::Proposed => cx.theme().warning,
+        KnowledgeReviewState::Approved => cx.theme().success,
+        KnowledgeReviewState::Rejected => cx.theme().danger,
+    }
+}
+
+fn knowledge_source_label<'a>(kind: KnowledgeSourceKind, text: &'a ShellText) -> &'a str {
+    match kind {
+        KnowledgeSourceKind::LedgerEvent => &text.the_host_knowledge_source_ledger_event,
+        KnowledgeSourceKind::Session => &text.the_host_knowledge_source_session,
+        KnowledgeSourceKind::Retro => &text.the_host_knowledge_source_retro,
+    }
+}
+
+/// The remaining planned-route page (R3 capability): one honest empty card
+/// over the scene canvas — the design's full page is not implemented, so the
+/// page says so instead of rendering invented skills. The capability card
+/// carries the one real destination that exists today (the skills settings
+/// page).
 fn render_route_empty(
     section: TheHostSection,
     view: WeakEntity<ShellWindow>,
     text: &ShellText,
     cx: &App,
 ) -> gpui_kit::AnyElement {
-    let (selector, icon, title, description) = match section {
-        TheHostSection::Knowledge => (
-            "the-host-knowledge-route",
-            IconName::BookOpen,
-            &text.the_host_knowledge_empty_title,
-            &text.the_host_knowledge_empty_desc,
-        ),
-        TheHostSection::Capability => (
-            "the-host-capability-route",
-            IconName::Plug,
-            &text.the_host_capability_empty_title,
-            &text.the_host_capability_empty_desc,
-        ),
-        // The route renderer only serves the two planned sections.
-        TheHostSection::Overview | TheHostSection::Workbench | TheHostSection::Boundary => {
-            return div().into_any_element();
-        }
-    };
-    let action = if section == TheHostSection::Capability {
-        let open = view;
-        Some(
-            Button::new("the-host-capability-open-skills")
-                .debug_selector(|| "the-host-capability-open-skills".to_string())
-                .label(text.the_host_capability_open_skills.clone())
-                .small()
-                .with_variant(ButtonVariant::Secondary)
-                .on_click(move |_, window, cx| {
-                    let Some(shell) = open.upgrade() else {
-                        return;
-                    };
-                    shell.update(cx, |shell, cx| {
-                        shell.open_settings_entry(
-                            crate::settings::SettingsEntry::Skills,
-                            window,
-                            cx,
-                        );
-                    });
-                })
-                .into_any_element(),
-        )
-    } else {
-        None
-    };
+    if section != TheHostSection::Capability {
+        return div().into_any_element();
+    }
+    let open = view;
+    let action = Some(
+        Button::new("the-host-capability-open-skills")
+            .debug_selector(|| "the-host-capability-open-skills".to_string())
+            .label(text.the_host_capability_open_skills.clone())
+            .small()
+            .with_variant(ButtonVariant::Secondary)
+            .on_click(move |_, window, cx| {
+                let Some(shell) = open.upgrade() else {
+                    return;
+                };
+                shell.update(cx, |shell, cx| {
+                    shell.open_settings_entry(crate::settings::SettingsEntry::Skills, window, cx);
+                });
+            })
+            .into_any_element(),
+    );
     div()
-        .debug_selector(move || selector.to_string())
+        .debug_selector(|| "the-host-capability-route".to_string())
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
-        .child(brand_empty_card(icon, title, description, action, cx))
+        .child(brand_empty_card(
+            IconName::Plug,
+            &text.the_host_capability_empty_title,
+            &text.the_host_capability_empty_desc,
+            action,
+            cx,
+        ))
         .into_any_element()
 }
 
@@ -4535,6 +4769,7 @@ mod tests {
             BTreeMap::new(),
             None,
             TheHostLoopStatus::default(),
+            Vec::new(),
         );
 
         assert!(state.live);
@@ -4548,6 +4783,136 @@ mod tests {
         assert_eq!(state.loop_status.last_tick_at_ms, None);
         // The blacklist is the contract's compiled default, not page state.
         assert_eq!(state.blacklist.len(), default_blacklist_entries().len());
+        // Knowledge is live state too: an empty service registry must replace
+        // the fixture claims, never leave demo records on the page.
+        assert!(state.knowledge_claims.is_empty());
+    }
+
+    /// T13: the fixture exercises every knowledge display branch — two-source
+    /// confidence (60%), single-source confidence (50%), an unscored legacy
+    /// claim (absent confidence), missing provenance, and all three review
+    /// states. The parser is the contract's own tolerant reader, so the
+    /// fixture also proves the wire shape the page consumes.
+    #[test]
+    fn knowledge_fixture_covers_confidence_and_review_branches() {
+        let state = TheHostPageState::default();
+        assert_eq!(state.knowledge_claims.len(), 5);
+
+        let approved = state
+            .knowledge_claims
+            .iter()
+            .find(|claim| claim.id == "claim_7a1f0c2e")
+            .expect("fixture carries the two-source approved claim");
+        assert_eq!(approved.sources.len(), 2);
+        assert_eq!(approved.confidence_pct(), Some(60));
+        assert_eq!(approved.review_state, KnowledgeReviewState::Approved);
+        assert!(approved
+            .sources
+            .iter()
+            .any(|source| source.kind == KnowledgeSourceKind::Session));
+
+        let proposed = state
+            .knowledge_claims
+            .iter()
+            .find(|claim| claim.id == "claim_3b8d5e91")
+            .expect("fixture carries the single-source proposed claim");
+        assert_eq!(proposed.sources.len(), 1);
+        assert_eq!(proposed.confidence_pct(), Some(50));
+        assert_eq!(proposed.review_state, KnowledgeReviewState::Proposed);
+
+        let unscored = state
+            .knowledge_claims
+            .iter()
+            .find(|claim| claim.id == "claim_9c4a7d10")
+            .expect("fixture carries the unscored legacy claim");
+        assert_eq!(
+            unscored.confidence_pct(),
+            None,
+            "absent confidence stays unknown; the page must not render 0%"
+        );
+        assert_eq!(unscored.review_state, KnowledgeReviewState::Proposed);
+
+        let rejected = state
+            .knowledge_claims
+            .iter()
+            .find(|claim| claim.id == "claim_5e2f6a83")
+            .expect("fixture carries the rejected claim");
+        assert_eq!(rejected.confidence_pct(), Some(60));
+        assert_eq!(rejected.review_state, KnowledgeReviewState::Rejected);
+
+        let legacy = state
+            .knowledge_claims
+            .iter()
+            .find(|claim| claim.id == "claim_0f9e8d77")
+            .expect("fixture carries the provenance-less legacy claim");
+        assert!(!legacy.has_sources());
+        assert_eq!(legacy.confidence_pct(), None);
+    }
+
+    /// T13: a live snapshot adopts the service's claims verbatim (no sorting
+    /// or filtering on this page), and the next snapshot may empty them.
+    #[test]
+    fn live_snapshot_adopts_the_service_knowledge_claims() {
+        use openbitfun_product_domains::the_host::KnowledgeSource;
+
+        let mut state = TheHostPageState::default();
+        let claim = KnowledgeClaim {
+            id: "claim_live_1".to_string(),
+            statement: "the host service owns distillation".to_string(),
+            sources: vec![KnowledgeSource {
+                kind: KnowledgeSourceKind::LedgerEvent,
+                reference: "evt_live_1".to_string(),
+            }],
+            confidence: Some(50),
+            review_state: KnowledgeReviewState::Proposed,
+        };
+        state.apply_host_snapshot(
+            WorkboardSnapshot::default(),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+            TheHostLoopStatus::default(),
+            vec![claim.clone()],
+        );
+        assert_eq!(state.knowledge_claims, vec![claim]);
+
+        state.apply_host_snapshot(
+            WorkboardSnapshot::default(),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+            TheHostLoopStatus::default(),
+            Vec::new(),
+        );
+        assert!(state.knowledge_claims.is_empty());
+    }
+
+    /// T13: every review state has its own label; the page never reuses the
+    /// proposed wording for a reviewed claim.
+    #[test]
+    fn knowledge_review_labels_are_distinct() {
+        let text =
+            gpui_foundation::i18n::fallback_text(openbitfun_core::service::i18n::LocaleId::EnUS);
+        let proposed = knowledge_review_label(KnowledgeReviewState::Proposed, &text);
+        let approved = knowledge_review_label(KnowledgeReviewState::Approved, &text);
+        let rejected = knowledge_review_label(KnowledgeReviewState::Rejected, &text);
+        assert_eq!(proposed, "Proposed");
+        assert_eq!(approved, "Approved");
+        assert_eq!(rejected, "Rejected");
+        assert_ne!(proposed, approved);
+        assert_ne!(approved, rejected);
+        assert_eq!(
+            knowledge_source_label(KnowledgeSourceKind::LedgerEvent, &text),
+            "Ledger event"
+        );
+        assert_eq!(
+            knowledge_source_label(KnowledgeSourceKind::Session, &text),
+            "Session"
+        );
+        assert_eq!(
+            knowledge_source_label(KnowledgeSourceKind::Retro, &text),
+            "Retro"
+        );
     }
 
     #[test]

@@ -6854,8 +6854,10 @@ fn the_host_nav_groups_route_rows_and_empty_pages(cx: &mut gpui_kit::TestAppCont
         "IA①: the task board owns no nav row (the workbench is the task board)"
     );
 
-    // The 知识 row opens the scene at the R2 route page: no ledger banner, the
-    // honest route chip and empty card instead.
+    // The 知识 row opens the scene at the R2 knowledge page. T13 turned it
+    // into a live projection; before the first snapshot it renders the
+    // fixture claims under the loud demo gate (the page-level banner), never
+    // as host knowledge.
     window.update(|window, cx| window.click("nav-the-host-knowledge", cx));
     window.run_until_parked();
     window.update(|window, cx| window.render_frame(cx));
@@ -6873,16 +6875,30 @@ fn the_host_nav_groups_route_rows_and_empty_pages(cx: &mut gpui_kit::TestAppCont
         );
     });
     assert!(
-        window.debug_bounds("the-host-knowledge-route").is_some(),
-        "the knowledge route page lays out its empty card"
+        window
+            .debug_bounds("scene-card-the-host-knowledge")
+            .is_some(),
+        "the knowledge page lays out its claims card"
     );
     assert!(
-        window.debug_bounds("brand-empty-card").is_some(),
-        "the knowledge route page uses the shared empty card"
+        window
+            .debug_bounds("the-host-claim-claim_7a1f0c2e")
+            .is_some(),
+        "the fixture mode renders the embedded claims"
     );
     assert!(
-        window.debug_bounds("the-host-fixture-note").is_none(),
-        "route pages make no ledger projection claim"
+        window
+            .debug_bounds("the-host-knowledge-fixture-gate")
+            .is_some(),
+        "fixture claims carry the demo gate line"
+    );
+    assert!(
+        window.debug_bounds("the-host-fixture-note").is_some(),
+        "the knowledge page is a projection now and shows the provenance banner"
+    );
+    assert!(
+        window.debug_bounds("the-host-knowledge-route").is_none(),
+        "the knowledge route empty card is retired"
     );
     // The page keeps no in-page section tabs: the nav rows are the switch.
     assert!(
@@ -7044,6 +7060,7 @@ macro_rules! the_host_apply_empty_snapshot {
                     std::collections::BTreeMap::new(),
                     None,
                     crate::the_host::TheHostLoopStatus::default(),
+                    Vec::new(),
                 );
                 cx.notify();
             });
@@ -7099,9 +7116,14 @@ fn the_host_detail_falls_back_to_the_board_when_the_snapshot_drops_the_case(
             let orders = shell.the_host.standing_orders.clone();
             let enabled = shell.the_host.standing_order_enabled.clone();
             let loop_status = shell.the_host.loop_status.clone();
-            shell
-                .the_host
-                .apply_host_snapshot(snapshot, orders, enabled, None, loop_status);
+            shell.the_host.apply_host_snapshot(
+                snapshot,
+                orders,
+                enabled,
+                None,
+                loop_status,
+                Vec::new(),
+            );
             cx.notify();
         });
     });
@@ -7154,6 +7176,7 @@ fn the_host_order_badge_when_the_cron_map_misses_the_job(cx: &mut gpui_kit::Test
                 std::collections::BTreeMap::new(),
                 None,
                 crate::the_host::TheHostLoopStatus::default(),
+                Vec::new(),
             );
             shell.the_host.section = crate::the_host::TheHostSection::Overview;
             cx.notify();
@@ -7242,6 +7265,7 @@ fn the_host_runtime_snapshot_carries_subject_identity_to_the_page(
                     standing_order_enabled: std::collections::BTreeMap::new(),
                     main_ci: None,
                     loop_status: crate::the_host::TheHostLoopStatus::default(),
+                    knowledge_claims: Vec::new(),
                 },
                 window,
                 cx,
@@ -7325,6 +7349,7 @@ fn the_host_queue_actions_follow_the_live_gate(cx: &mut gpui_kit::TestAppContext
                 std::collections::BTreeMap::new(),
                 None,
                 crate::the_host::TheHostLoopStatus::default(),
+                Vec::new(),
             );
             cx.notify();
         });
@@ -7391,6 +7416,7 @@ fn the_host_open_case_dialog_opens_from_the_workbench_header(cx: &mut gpui_kit::
                 std::collections::BTreeMap::new(),
                 None,
                 crate::the_host::TheHostLoopStatus::default(),
+                Vec::new(),
             );
             cx.notify();
         });
@@ -7474,6 +7500,7 @@ fn the_host_self_opened_active_case_shows_provenance_and_veto(cx: &mut gpui_kit:
                 std::collections::BTreeMap::new(),
                 None,
                 crate::the_host::TheHostLoopStatus::default(),
+                Vec::new(),
             );
             cx.notify();
         });
@@ -7495,4 +7522,178 @@ fn the_host_self_opened_active_case_shows_provenance_and_veto(cx: &mut gpui_kit:
             .is_none(),
         "provenance never upgrades an owner case to self-opened"
     );
+}
+
+/// T13 (R2 知识页): the knowledge section projects distilled claims — the
+/// statement row with provenance chips, confidence (an absent score renders
+/// as unscored, never 0%), and one review badge per state. Before the first
+/// live snapshot the fixture claims sit under the loud demo gate; the page
+/// never passes them off as `knowledge.json` content.
+#[gpui_kit::test]
+fn the_host_knowledge_page_projects_claims_and_marks_fixtures(cx: &mut gpui_kit::TestAppContext) {
+    use crate::the_host::TheHostSection;
+
+    let (shell, mut window) = the_host_review_shell!(cx);
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.the_host.section = TheHostSection::Knowledge;
+            cx.notify();
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+
+    for selector in [
+        "scene-card-the-host-knowledge",
+        "the-host-claim-claim_7a1f0c2e",
+        "the-host-claim-claim_9c4a7d10",
+        "the-host-claim-claim_0f9e8d77",
+        "the-host-claim-confidence-claim_7a1f0c2e",
+        "the-host-claim-confidence-unscored-claim_9c4a7d10",
+        "the-host-claim-review-approved-claim_7a1f0c2e",
+        "the-host-claim-review-proposed-claim_3b8d5e91",
+        "the-host-claim-review-rejected-claim_5e2f6a83",
+        "the-host-claim-sources-claim_7a1f0c2e",
+        "the-host-claim-sources-missing-claim_0f9e8d77",
+        "the-host-knowledge-fixture-gate",
+    ] {
+        let bounds = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders on the knowledge page"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+    assert!(
+        window
+            .debug_bounds("the-host-claim-confidence-unscored-claim_7a1f0c2e")
+            .is_none(),
+        "a scored claim never renders the unscored branch"
+    );
+    assert!(
+        window.debug_bounds("the-host-fixture-note").is_some(),
+        "fixture mode keeps the loud provenance banner"
+    );
+}
+
+/// T13: a live snapshot with an empty knowledge registry replaces the fixture
+/// claims and keeps the honest empty card — plus the live provenance banner,
+/// not the demo gate.
+#[gpui_kit::test]
+fn the_host_knowledge_page_keeps_the_honest_empty_state_live(cx: &mut gpui_kit::TestAppContext) {
+    use crate::the_host::TheHostSection;
+
+    let (shell, mut window) = the_host_review_shell!(cx);
+    the_host_apply_empty_snapshot!(&shell, window);
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.the_host.section = TheHostSection::Knowledge;
+            cx.notify();
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+
+    for selector in ["scene-card-the-host-knowledge", "the-host-knowledge-empty"] {
+        let bounds = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders for an empty live knowledge base"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+    assert!(
+        window
+            .debug_bounds("the-host-claim-claim_7a1f0c2e")
+            .is_none(),
+        "an empty live knowledge base must not keep fixture claims"
+    );
+    assert!(
+        window
+            .debug_bounds("the-host-knowledge-fixture-gate")
+            .is_none(),
+        "a live projection carries no demo gate"
+    );
+    assert!(
+        window.debug_bounds("the-host-fixture-note").is_some(),
+        "a live projection keeps the provenance banner (showing the live copy)"
+    );
+}
+
+/// T13: the runtime snapshot's claims reach the page verbatim — one row per
+/// claim, with its confidence and review selectors — and the fixture rows
+/// disappear.
+#[gpui_kit::test]
+fn the_host_knowledge_page_adopts_live_claims(cx: &mut gpui_kit::TestAppContext) {
+    use crate::the_host::{TheHostLoopStatus, TheHostSection};
+    use openbitfun_product_domains::the_host::{
+        KnowledgeClaim, KnowledgeReviewState, KnowledgeSource, KnowledgeSourceKind,
+        WorkboardSnapshot,
+    };
+
+    let (shell, mut window) = the_host_review_shell!(cx);
+    let claim = KnowledgeClaim {
+        id: "claim_live_7".to_string(),
+        statement: "the host service owns claim distillation".to_string(),
+        sources: vec![
+            KnowledgeSource {
+                kind: KnowledgeSourceKind::LedgerEvent,
+                reference: "evt_live_1".to_string(),
+            },
+            KnowledgeSource {
+                kind: KnowledgeSourceKind::Retro,
+                reference: "retro_live_1".to_string(),
+            },
+        ],
+        confidence: Some(60),
+        review_state: KnowledgeReviewState::Approved,
+    };
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.the_host.section = TheHostSection::Knowledge;
+            shell.the_host.apply_host_snapshot(
+                WorkboardSnapshot::default(),
+                Vec::new(),
+                std::collections::BTreeMap::new(),
+                None,
+                TheHostLoopStatus::default(),
+                vec![claim.clone()],
+            );
+            cx.notify();
+        });
+    });
+    window.update(|window, cx| window.render_frame(cx));
+
+    for selector in [
+        "the-host-claim-claim_live_7",
+        "the-host-claim-confidence-claim_live_7",
+        "the-host-claim-review-approved-claim_live_7",
+        "the-host-claim-sources-claim_live_7",
+    ] {
+        let bounds = window
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} renders for the live claim"));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{selector} has a non-empty layout"
+        );
+    }
+    assert!(
+        window
+            .debug_bounds("the-host-claim-claim_7a1f0c2e")
+            .is_none(),
+        "the live projection replaces the fixture claims"
+    );
+    assert!(
+        window
+            .debug_bounds("the-host-knowledge-fixture-gate")
+            .is_none(),
+        "a live projection carries no demo gate"
+    );
+    window.update(|_, cx| {
+        let shell = shell.read(cx);
+        assert_eq!(shell.the_host.knowledge_claims.len(), 1);
+        assert_eq!(shell.the_host.knowledge_claims[0].id, "claim_live_7");
+        assert!(shell.the_host.live);
+    });
 }

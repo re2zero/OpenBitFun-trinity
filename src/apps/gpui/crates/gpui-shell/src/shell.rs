@@ -1413,6 +1413,7 @@ impl ShellWindow {
                 standing_order_enabled,
                 main_ci,
                 loop_status,
+                knowledge_claims,
             } => {
                 self.the_host.apply_host_snapshot(
                     snapshot,
@@ -1420,6 +1421,7 @@ impl ShellWindow {
                     standing_order_enabled,
                     main_ci,
                     loop_status,
+                    knowledge_claims,
                 );
                 cx.notify();
             }
