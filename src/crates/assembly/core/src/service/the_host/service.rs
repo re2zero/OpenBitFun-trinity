@@ -531,12 +531,14 @@ impl TheHostService {
             validate_case_budget(budget)?;
         }
         let requested = budget;
+        let mut previous_budget = None;
         let (snapshot, changed) = self
             .mutate(case_id, |case| {
                 ensure_case_mutable(case)?;
                 if case.budget == requested {
                     return Ok(false);
                 }
+                previous_budget = case.budget.clone();
                 case.budget = requested;
                 Ok(true)
             })
@@ -552,6 +554,34 @@ impl TheHostService {
             };
             self.record_event(case_id, WorkCaseEventKind::Note, None, Some(detail), None)
                 .await;
+        }
+        // R4 G batch: a raise that leaves an enforced, previously-exceeded
+        // budget releases a blocked case automatically (Blocked -> Active is
+        // a legal transition), so the owner fix needs no second manual step.
+        // The rule reads the *previous* budget, not the ledger history: a
+        // case blocked for any other reason (or blocked while warn-only)
+        // never auto-releases.
+        if snapshot.state == WorkCaseState::Blocked {
+            if let Some(previous) = previous_budget.as_ref().filter(|budget| budget.enforce) {
+                let used = snapshot.run_ids.len() as u32;
+                if previous.status(used) == CaseBudgetStatus::Exceeded {
+                    self.transition_case_with_identity(case_id, WorkCaseState::Active, None)
+                        .await?;
+                    if let Some(budget) = snapshot.budget.as_ref() {
+                        self.record_event(
+                            case_id,
+                            WorkCaseEventKind::Note,
+                            None,
+                            Some(format!(
+                                "{BUDGET_RAISED_NOTE_PREFIX}case released at {used}/{} turns",
+                                budget.max_turns
+                            )),
+                            None,
+                        )
+                        .await;
+                    }
+                }
+            }
         }
         // Runs may predate the budget: recompute now so a migration warns
         // immediately. A repeated set heals a crash between persist and note
@@ -1092,6 +1122,8 @@ pub(super) const BUDGET_NOTE_PREFIX: &str = "budget ";
 /// knowledge distillation keeps excluding audit facts from claims. The
 /// eight event kinds stay unchanged; audit traces are plain notes.
 pub(super) const BUDGET_SET_NOTE_PREFIX: &str = "budget set: ";
+pub(super) const BUDGET_HELD_NOTE_PREFIX: &str = "budget held: ";
+pub(super) const BUDGET_RAISED_NOTE_PREFIX: &str = "budget raised: ";
 pub(super) const STANDING_ORDER_CREATED_NOTE_PREFIX: &str = "standing order created: job ";
 pub(super) const STANDING_ORDER_REMOVED_NOTE_PREFIX: &str = "standing order removed: job ";
 pub(super) const NEXT_ACTION_SET_NOTE_PREFIX: &str = "next action set: ";
@@ -1113,7 +1145,10 @@ pub(super) fn is_audit_note_detail(detail: &str) -> bool {
 /// budget lands `budget set:` audit notes that share the `budget ` prefix
 /// but are not usage facts, so they must not anchor the dedupe.
 fn is_budget_fact_note(detail: &str) -> bool {
-    detail.starts_with(BUDGET_NOTE_PREFIX) && !detail.starts_with(BUDGET_SET_NOTE_PREFIX)
+    detail.starts_with(BUDGET_NOTE_PREFIX)
+        && !detail.starts_with(BUDGET_SET_NOTE_PREFIX)
+        && !detail.starts_with(BUDGET_HELD_NOTE_PREFIX)
+        && !detail.starts_with(BUDGET_RAISED_NOTE_PREFIX)
 }
 
 /// Actor of an owner-visible case mutation, attributed in audit notes.
@@ -1209,6 +1244,7 @@ mod tests {
         CaseBudget {
             max_turns,
             warn_at_pct,
+            enforce: false,
         }
     }
 
@@ -2358,6 +2394,77 @@ mod tests {
             .expect("write window");
         let snapshot = service.workboard_snapshot().await;
         assert_eq!(snapshot.quiet_window, Some(window));
+    }
+
+    #[tokio::test]
+    async fn the_host_raising_enforced_budget_releases_only_budget_blocks() {
+        let service = new_service(temp_user_root()).await;
+        let case = service
+            .open_case(
+                "budgeted".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Owner,
+                Some(CaseBudget {
+                    max_turns: 2,
+                    warn_at_pct: 80,
+                    enforce: true,
+                }),
+            )
+            .await
+            .expect("open with enforced budget");
+        service
+            .transition_case(&case.id, WorkCaseState::Active)
+            .await
+            .expect("activate");
+        service
+            .link_run(&case.id, "session_1")
+            .await
+            .expect("link 1");
+        service
+            .link_run(&case.id, "session_2")
+            .await
+            .expect("link 2");
+        service
+            .transition_case(&case.id, WorkCaseState::Blocked)
+            .await
+            .expect("block while exceeded");
+
+        // Raising the enforced allowance past the usage releases the case.
+        service
+            .set_case_budget(&case.id, Some(budget(4, 80)))
+            .await
+            .expect("raise budget");
+        let released = service.get_case(&case.id).await.expect("case");
+        assert_eq!(
+            released.state,
+            WorkCaseState::Active,
+            "raising the allowance releases the budget-blocked case"
+        );
+        assert!(service.case_events(&case.id).await.iter().any(|event| {
+            event
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with("budget raised: case released"))
+        }));
+
+        // A blocked case whose previous budget was within its allowance
+        // never auto-releases: the rule reads the previous budget, not the
+        // ledger history.
+        service
+            .transition_case(&case.id, WorkCaseState::Blocked)
+            .await
+            .expect("re-block");
+        service
+            .set_case_budget(&case.id, Some(budget(6, 80)))
+            .await
+            .expect("raise again");
+        assert_eq!(
+            service.get_case(&case.id).await.expect("case").state,
+            WorkCaseState::Blocked,
+            "a non-budget block never auto-releases"
+        );
     }
 
     #[tokio::test]

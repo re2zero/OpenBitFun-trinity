@@ -162,12 +162,15 @@ fn default_warn_at_pct() -> u8 {
     CASE_BUDGET_DEFAULT_WARN_AT_PCT
 }
 
-/// Advisory run budget of one work case.
+/// Run budget of one work case.
 ///
-/// The budget is warn-only by owner decision (2026-12-03): reaching the
-/// warning threshold or the limit never moves the case to `Blocked`; the host
-/// service records a warning event and the boundary page shows the state.
-/// Usage is derived from the runs attributed to the case, not stored here.
+/// Default semantics stay warn-only by owner decision (2026-12-03): reaching
+/// the warning threshold or the limit records advisory events and never moves
+/// the case. With `enforce` set (R4, owner decision 2026-12-03: opt-in per
+/// case), `Exceeded` additionally hard-stops the case: the repair loop blocks
+/// it, refuses new dispatch, and the attribution bridge stops reviving it —
+/// raising the allowance releases the case again. Usage is derived from the
+/// runs attributed to the case, not stored here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CaseBudget {
@@ -178,6 +181,10 @@ pub struct CaseBudget {
     /// [`CASE_BUDGET_DEFAULT_WARN_AT_PCT`] when absent.
     #[serde(default = "default_warn_at_pct")]
     pub warn_at_pct: u8,
+    /// Whether exceeding the allowance hard-stops the case. Absent reads as
+    /// `false`, so every pre-R4 payload keeps the warn-only semantics.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforce: bool,
 }
 
 /// Advisory status of a case budget at a given turn count.
@@ -188,7 +195,8 @@ pub enum CaseBudgetStatus {
     Within,
     /// Usage reached the warning threshold but the budget is not used up.
     Warning,
-    /// Usage reached the whole allowance. Advisory only: never blocks.
+    /// Usage reached the whole allowance. Advisory unless `enforce` is set,
+    /// in which case the loop hard-stops the case.
     Exceeded,
 }
 
@@ -206,8 +214,8 @@ impl CaseBudget {
     /// Budget status at `turns_used`.
     ///
     /// `Exceeded` means the allowance is used up (`turns_used >= max_turns`);
-    /// it is still advisory and never blocks the case. A zero allowance is
-    /// degenerate and reports `Exceeded` from the start.
+    /// it blocks only when `enforce` is set, otherwise it stays advisory. A
+    /// zero allowance is degenerate and reports `Exceeded` from the start.
     pub fn status(&self, turns_used: u32) -> CaseBudgetStatus {
         if self.max_turns == 0 || turns_used >= self.max_turns {
             CaseBudgetStatus::Exceeded
@@ -713,6 +721,7 @@ mod tests {
         let budget = CaseBudget {
             max_turns: 12,
             warn_at_pct: 75,
+            enforce: false,
         };
         let json = serde_json::to_value(&budget).expect("serialize");
         assert_eq!(json["maxTurns"], 12);
@@ -748,6 +757,7 @@ mod tests {
         case.budget = Some(CaseBudget {
             max_turns: 6,
             warn_at_pct: 60,
+            enforce: false,
         });
         let json = serde_json::to_value(&case).expect("serialize");
         assert_eq!(json["budget"]["maxTurns"], 6);
@@ -757,10 +767,39 @@ mod tests {
     }
 
     #[test]
+    fn the_host_case_budget_enforce_defaults_false_and_round_trips() {
+        // A pre-R4 payload carries no enforce key: it reads as warn-only,
+        // and serializing back keeps the key off the wire.
+        let legacy: CaseBudget = serde_json::from_value(serde_json::json!({
+            "maxTurns": 6,
+            "warnAtPct": 60
+        }))
+        .expect("legacy budget must parse");
+        assert!(!legacy.enforce, "absent enforce reads as warn-only");
+        let encoded = serde_json::to_value(&legacy).expect("serialize");
+        assert!(
+            encoded.get("enforce").is_none(),
+            "warn-only stays off the wire so old readers never see the key"
+        );
+
+        // An explicit opt-in survives the round trip.
+        let enforced = CaseBudget {
+            max_turns: 3,
+            warn_at_pct: 80,
+            enforce: true,
+        };
+        let json = serde_json::to_value(&enforced).expect("serialize");
+        assert_eq!(json["enforce"], true);
+        let parsed: CaseBudget = serde_json::from_value(json).expect("round trip");
+        assert_eq!(parsed, enforced);
+    }
+
+    #[test]
     fn the_host_case_budget_status_covers_thresholds_without_blocking() {
         let budget = CaseBudget {
             max_turns: 10,
             warn_at_pct: 80,
+            enforce: false,
         };
         assert_eq!(budget.used_pct(0), 0);
         assert_eq!(budget.used_pct(8), 80);
@@ -791,6 +830,7 @@ mod tests {
         let first_turn_warns = CaseBudget {
             max_turns: 5,
             warn_at_pct: 0,
+            enforce: false,
         };
         assert_eq!(first_turn_warns.status(0), CaseBudgetStatus::Within);
         assert_eq!(first_turn_warns.status(1), CaseBudgetStatus::Warning);
@@ -799,6 +839,7 @@ mod tests {
         let zero_allowance = CaseBudget {
             max_turns: 0,
             warn_at_pct: 80,
+            enforce: false,
         };
         assert_eq!(zero_allowance.used_pct(0), 100);
         assert_eq!(zero_allowance.status(0), CaseBudgetStatus::Exceeded);

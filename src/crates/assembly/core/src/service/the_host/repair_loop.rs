@@ -34,9 +34,9 @@ use log::{info, warn};
 use tokio::sync::Mutex;
 
 use openbitfun_product_domains::the_host::{
-    first_unresolved_work_item, MainCiCheck, MainCiSignal, MainCiState, SubjectIdentity,
-    TheHostQuietWindow, WorkCase, WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState,
-    WorkItem, WorkItemState,
+    first_unresolved_work_item, CaseBudgetStatus, MainCiCheck, MainCiSignal, MainCiState,
+    SubjectIdentity, TheHostQuietWindow, WorkCase, WorkCaseActor, WorkCaseEvent, WorkCaseEventKind,
+    WorkCaseState, WorkItem, WorkItemState,
 };
 
 use crate::service::cron::{CronSchedule, CronWorkspaceRef};
@@ -516,6 +516,22 @@ fn decide(
     quiet_window: Option<&TheHostQuietWindow>,
     now_ms: i64,
 ) -> LoopDecision {
+    // R4 G batch: an enforced, exceeded budget hard-stops an Active case
+    // before any other step. Warn-only budgets (the default) never reach
+    // this: exceeding without `enforce` stays advisory everywhere.
+    if case.state == WorkCaseState::Active {
+        if let Some(budget) = case.budget.as_ref().filter(|budget| budget.enforce) {
+            let used = case.run_ids.len() as u32;
+            if budget.status(used) == CaseBudgetStatus::Exceeded {
+                return LoopDecision::Block {
+                    reason: format!(
+                        "budget exceeded: {used}/{} turns with enforcement on",
+                        budget.max_turns
+                    ),
+                };
+            }
+        }
+    }
     let decision = match case.state {
         WorkCaseState::Archived => {
             // A case can be archived by the attribution bridge on a green turn
@@ -1017,6 +1033,22 @@ impl RepairLoop {
         reason: &str,
         actions: &mut Vec<RepairLoopAction>,
     ) -> OpenBitFunResult<()> {
+        // Defense in depth: decide blocks an enforced, exceeded budget, so
+        // this refusal only fires on the race between the two reads.
+        if let Some(budget) = case.budget.as_ref().filter(|budget| budget.enforce) {
+            let used = case.run_ids.len() as u32;
+            if budget.status(used) == CaseBudgetStatus::Exceeded {
+                warn!(
+                    "TheHost repair dispatch refused: case={} budget exceeded with enforcement on",
+                    case.id
+                );
+                actions.push(RepairLoopAction::Waiting {
+                    case_id: Some(case.id.clone()),
+                    reason: "budget exceeded with enforcement on; dispatch refused".to_string(),
+                });
+                return Ok(());
+            }
+        }
         let attempt = facts.attempts.saturating_add(1);
         let request = RepairRunRequest {
             case_id: case.id.clone(),
@@ -2729,6 +2761,181 @@ mod tests {
             ),
             LoopDecision::Verify { .. }
         ));
+    }
+
+    /// An Active case with an exhausted enforced budget.
+    fn enforced_exceeded_case(enforce: bool) -> WorkCase {
+        WorkCase {
+            id: "case_budget1".to_string(),
+            title: "Keep main CI green: main@rev-red".to_string(),
+            state: WorkCaseState::Active,
+            outcome: None,
+            next_action: None,
+            work_items: vec![WorkItem {
+                id: "w1".to_string(),
+                title: "fix main CI failure".to_string(),
+                state: WorkItemState::Pending,
+                acceptance: None,
+                verified_at_ms: None,
+            }],
+            run_ids: vec!["session_1".to_string(), "session_2".to_string()],
+            standing_order_id: None,
+            budget: Some(openbitfun_product_domains::the_host::CaseBudget {
+                max_turns: 2,
+                warn_at_pct: 80,
+                enforce,
+            }),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            revision: 0,
+        }
+    }
+
+    #[test]
+    fn the_host_enforced_budget_blocks_only_when_enforce_is_set() {
+        let facts = RepairFacts::default();
+        let observation = red_observation("rev-red");
+        let signal = classify_main_ci(
+            &observation.branch,
+            observation.revision.clone(),
+            observation.checks,
+            observation.failing_checks,
+            now_ms(),
+        );
+        let config = RepairLoopConfig::new("main", std::env::temp_dir());
+        let window = TheHostQuietWindow {
+            enabled: false,
+            start_minute: 0,
+            end_minute: 1440,
+        };
+
+        // Warn-only (the default): exceeding stays advisory — whatever the
+        // ledger facts call for, it is never a block.
+        assert!(!matches!(
+            decide(
+                &enforced_exceeded_case(false),
+                &RepairFacts::default(),
+                &signal,
+                false,
+                false,
+                &config,
+                Some(&window),
+                now_ms()
+            ),
+            LoopDecision::Block { .. }
+        ));
+        // Enforcement on: the case hard-stops before any dispatch.
+        assert!(matches!(
+            decide(
+                &enforced_exceeded_case(true),
+                &facts,
+                &signal,
+                false,
+                false,
+                &config,
+                Some(&window),
+                now_ms()
+            ),
+            LoopDecision::Block { reason } if reason.contains("budget exceeded")
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_host_enforced_budget_blocks_the_loop_case() {
+        let fixture = LoopFixture::new(None).await;
+        fixture.probe.push(Ok(red_observation("rev-red")));
+        // A case the owner opened inside the loop's title scope, with an
+        // exhausted enforced budget (two runs attributed, allowance two).
+        let case = fixture
+            .service
+            .open_case(
+                "Keep main CI green: main@rev-red".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Owner,
+                Some(openbitfun_product_domains::the_host::CaseBudget {
+                    max_turns: 2,
+                    warn_at_pct: 80,
+                    enforce: true,
+                }),
+            )
+            .await
+            .expect("open budgeted case");
+        fixture
+            .service
+            .link_run(&case.id, "session_1")
+            .await
+            .expect("link 1");
+        fixture
+            .service
+            .link_run(&case.id, "session_2")
+            .await
+            .expect("link 2");
+        let loop_ = fixture.build();
+
+        // First tick activates the proposal; second tick sees Active plus an
+        // enforced, exceeded budget and hard-stops with the owner report.
+        loop_.tick().await.expect("first tick");
+        let second = loop_.tick().await.expect("second tick");
+        assert!(second.actions.contains(&RepairLoopAction::CaseBlocked {
+            case_id: case.id.clone(),
+            reason: "budget exceeded: 2/2 turns with enforcement on".to_string(),
+        }));
+        let blocked = fixture.service.get_case(&case.id).await.expect("case");
+        assert_eq!(blocked.state, WorkCaseState::Blocked);
+        let events = fixture.service.case_events(&case.id).await;
+        assert!(events.iter().any(|event| {
+            event
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("blocked: budget exceeded"))
+        }));
+        // Warn-only budgets never reach the block path: the same shape
+        // without `enforce` dispatches a repair request instead.
+        fixture
+            .service
+            .set_case_budget(
+                &case.id,
+                Some(openbitfun_product_domains::the_host::CaseBudget {
+                    max_turns: 99,
+                    warn_at_pct: 80,
+                    enforce: false,
+                }),
+            )
+            .await
+            .expect("relax budget");
+        // The relaxation releases the case (Blocked -> Active); the released
+        // case keeps moving without a new block. Its item already carries
+        // runs, so the loop verifies instead of dispatching again.
+        assert_eq!(
+            fixture
+                .service
+                .get_case(&case.id)
+                .await
+                .expect("case")
+                .state,
+            WorkCaseState::Active,
+            "raising the allowance releases the budget-blocked case"
+        );
+        let third = loop_.tick().await.expect("third tick");
+        assert!(
+            !third
+                .actions
+                .iter()
+                .any(|action| matches!(action, RepairLoopAction::CaseBlocked { .. })),
+            "the released case is never re-blocked: {:?}",
+            third.actions
+        );
+        assert_eq!(
+            fixture
+                .service
+                .get_case(&case.id)
+                .await
+                .expect("case")
+                .state,
+            WorkCaseState::Active
+        );
     }
 
     #[tokio::test]

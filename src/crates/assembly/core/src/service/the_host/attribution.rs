@@ -23,14 +23,14 @@ use async_trait::async_trait;
 use log::{info, warn};
 use openbitfun_agent_runtime::event_bus::EventSubscriberResult;
 use openbitfun_product_domains::the_host::{
-    case_is_green, first_unresolved_work_item, green_closure_targets, SubjectIdentity, WorkCase,
-    WorkCaseEventKind, WorkCaseState,
+    case_is_green, first_unresolved_work_item, green_closure_targets, CaseBudgetStatus,
+    SubjectIdentity, WorkCase, WorkCaseEventKind, WorkCaseState,
 };
 
 use crate::agentic::events::{AgenticEvent, EventSubscriber};
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 
-use super::service::{unknown_case_error, TheHostService};
+use super::service::{unknown_case_error, TheHostService, BUDGET_HELD_NOTE_PREFIX};
 
 /// Prefix of every turn id the cron service mints
 /// (`cron/service.rs`: `cronjob_{job_id}_{pending_trigger_at_ms}`).
@@ -347,18 +347,40 @@ impl TheHostService {
             return Ok(CronTurnAttribution::Attributed(report));
         }
 
-        // Open the case on its first attributed run.
-        if matches!(case.state, WorkCaseState::Proposed | WorkCaseState::Blocked) {
+        // Open the case on its first attributed run. R4 G batch: an
+        // enforced, exceeded budget keeps the case down — a cron turn must
+        // not revive what the budget stopped. The run still links below, so
+        // the fact lands on the ledger either way.
+        let budget_holds = case.budget.as_ref().is_some_and(|budget| {
+            budget.enforce && budget.status(case.run_ids.len() as u32) == CaseBudgetStatus::Exceeded
+        });
+        if matches!(case.state, WorkCaseState::Proposed | WorkCaseState::Blocked) && !budget_holds {
             self.transition_case_with_identity(&case_id, WorkCaseState::Active, identity.clone())
                 .await?;
             report.opened_case = true;
         }
 
         // Link the run unless the ledger already knows it (replay / restart).
+        let mut linked_new_run = false;
         if !case.run_ids.iter().any(|run| run == session_id) {
             self.link_run_with_identity(&case_id, session_id, identity.clone())
                 .await?;
             report.linked_run = true;
+            linked_new_run = true;
+        }
+        // One interception fact per newly linked run while the enforced
+        // budget keeps the case down (replays re-link nothing, so no spam).
+        if budget_holds && linked_new_run {
+            self.append_case_event_with_identity(
+                &case_id,
+                WorkCaseEventKind::Note,
+                Some(session_id.to_string()),
+                Some(format!(
+                    "{BUDGET_HELD_NOTE_PREFIX}dispatch refused for run {session_id} (enforcement on)"
+                )),
+                identity.clone(),
+            )
+            .await?;
         }
 
         // Success-colored finish: close and archive when the case is green.
@@ -805,6 +827,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_host_attribution_keeps_enforced_budget_cases_down() {
+        let fixture = case_with_standing_order("budget-hold").await;
+        let subscriber = TheHostAttributionSubscriber::new(fixture.service.clone());
+        // An exhausted enforced budget: one attributed run against an
+        // allowance of one.
+        fixture
+            .service
+            .set_case_budget(
+                &fixture.case_id,
+                Some(openbitfun_product_domains::the_host::CaseBudget {
+                    max_turns: 1,
+                    warn_at_pct: 80,
+                    enforce: true,
+                }),
+            )
+            .await
+            .expect("set enforced budget");
+        fixture
+            .service
+            .link_run(&fixture.case_id, "session_0")
+            .await
+            .expect("seed run");
+        assert_eq!(
+            fixture
+                .service
+                .get_case(&fixture.case_id)
+                .await
+                .expect("case")
+                .budget,
+            Some(openbitfun_product_domains::the_host::CaseBudget {
+                max_turns: 1,
+                warn_at_pct: 80,
+                enforce: true,
+            })
+        );
+
+        // A cron turn on top must not revive the case; the run still links
+        // and one interception fact lands for it.
+        let turn_id = cron_turn_id(&fixture, TURN_STAMP);
+        subscriber
+            .on_event(&turn_started(&turn_id, "session_1"))
+            .await
+            .expect("started event");
+        let case = fixture
+            .service
+            .get_case(&fixture.case_id)
+            .await
+            .expect("case");
+        assert_eq!(
+            case.state,
+            WorkCaseState::Proposed,
+            "an enforced, exceeded budget keeps the case from activating"
+        );
+        assert!(case.run_ids.contains(&"session_1".to_string()));
+        let events = snapshot_events(&fixture.service).await;
+        assert!(events.iter().any(|event| {
+            event
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("budget held: dispatch refused"))
+        }));
+    }
+
     async fn the_host_attribution_is_idempotent_across_repeated_events() {
         let fixture = case_with_standing_order("idempotent").await;
         let subscriber = TheHostAttributionSubscriber::new(fixture.service.clone());
