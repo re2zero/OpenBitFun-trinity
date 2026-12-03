@@ -13,9 +13,9 @@ use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use chrono::Utc;
 use log::info;
 use openbitfun_product_domains::the_host::{
-    case_opened_detail, state_change_detail, workboard_snapshot, SubjectIdentity, WorkCase,
-    WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItem, WorkItemState,
-    WorkboardSnapshot, WORKBOARD_RECENT_EVENT_LIMIT,
+    case_opened_detail, state_change_detail, workboard_snapshot, CaseBudget, CaseBudgetStatus,
+    SubjectIdentity, WorkCase, WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState,
+    WorkItem, WorkItemState, WorkboardSnapshot, WORKBOARD_RECENT_EVENT_LIMIT,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -148,6 +148,8 @@ impl TheHostService {
     /// transition. `Owner` opens a `Proposed` case that waits for
     /// [`Self::approve_proposal`]. Work items are attached atomically with the
     /// case, so a crash cannot leave the case without its verifiable item.
+    /// The optional `budget` is advisory and never blocks the case; usage is
+    /// derived from the runs attributed later.
     pub async fn open_case(
         &self,
         title: String,
@@ -155,8 +157,9 @@ impl TheHostService {
         next_action: Option<String>,
         items: Vec<NewWorkItem>,
         opened_by: WorkCaseActor,
+        budget: Option<CaseBudget>,
     ) -> OpenBitFunResult<WorkCase> {
-        self.open_case_with_identity(title, outcome, next_action, items, opened_by, None)
+        self.open_case_with_identity(title, outcome, next_action, items, opened_by, None, budget)
             .await
     }
 
@@ -171,12 +174,16 @@ impl TheHostService {
         items: Vec<NewWorkItem>,
         opened_by: WorkCaseActor,
         identity: Option<SubjectIdentity>,
+        budget: Option<CaseBudget>,
     ) -> OpenBitFunResult<WorkCase> {
         let title = title.trim().to_string();
         if title.is_empty() {
             return Err(OpenBitFunError::validation(
                 "TheHost work case title must not be empty".to_string(),
             ));
+        }
+        if let Some(budget) = budget.as_ref() {
+            validate_case_budget(budget)?;
         }
         let outcome = trim_optional(outcome);
         let next_action = trim_optional(next_action);
@@ -210,7 +217,7 @@ impl TheHostService {
                 work_items: Vec::new(),
                 run_ids: Vec::new(),
                 standing_order_id: None,
-                budget: None,
+                budget,
                 created_at_ms: now,
                 updated_at_ms: now,
                 revision: 0,
@@ -258,6 +265,7 @@ impl TheHostService {
             )
             .await;
         }
+        self.record_budget_note_if_needed(&case.id).await;
         Ok(case)
     }
 
@@ -451,6 +459,36 @@ impl TheHostService {
         Ok(snapshot)
     }
 
+    /// Sets (or clears) the advisory run budget of a case. The budget never
+    /// blocks: when usage is already past the threshold the new budget lands
+    /// an advisory note, never a `Blocked` state. A zero allowance and a
+    /// threshold above 100% are rejected so no degenerate budget is persisted.
+    pub async fn set_case_budget(
+        &self,
+        case_id: &str,
+        budget: Option<CaseBudget>,
+    ) -> OpenBitFunResult<WorkCase> {
+        if let Some(budget) = budget.as_ref() {
+            validate_case_budget(budget)?;
+        }
+        let requested = budget;
+        let (snapshot, _) = self
+            .mutate(case_id, |case| {
+                ensure_case_mutable(case)?;
+                if case.budget == requested {
+                    return Ok(false);
+                }
+                case.budget = requested;
+                Ok(true)
+            })
+            .await?;
+        // Runs may predate the budget: recompute now so a migration warns
+        // immediately. A repeated set heals a crash between persist and note
+        // without duplicating an existing fact.
+        self.record_budget_note_if_needed(case_id).await;
+        Ok(snapshot)
+    }
+
     /// Case ids attributed to a run (= session), most recently updated first.
     /// Audit paths use this to land facts on every case the run serves.
     pub async fn case_ids_for_run(&self, session_id: &str) -> Vec<String> {
@@ -506,6 +544,7 @@ impl TheHostService {
                 identity,
             )
             .await;
+            self.record_budget_note_if_needed(case_id).await;
         }
         Ok(snapshot)
     }
@@ -684,13 +723,28 @@ impl TheHostService {
         detail: Option<String>,
         identity: Option<SubjectIdentity>,
     ) -> OpenBitFunResult<WorkCaseEvent> {
-        let run_id = run_id.filter(|value| !value.trim().is_empty());
-        let detail = detail.filter(|value| !value.trim().is_empty());
-
         let _guard = self.mutation_lock.lock().await;
         if !self.cases.read().await.contains_key(case_id) {
             return Err(unknown_case_error(case_id));
         }
+        self.append_event_locked(case_id, kind, run_id, detail, identity)
+            .await
+    }
+
+    /// Appends one fact while the caller holds `mutation_lock`. Automatic
+    /// writers that already hold the lock (for example the advisory budget
+    /// check) use this instead of re-entering the public API.
+    async fn append_event_locked(
+        &self,
+        case_id: &str,
+        kind: WorkCaseEventKind,
+        run_id: Option<String>,
+        detail: Option<String>,
+        identity: Option<SubjectIdentity>,
+    ) -> OpenBitFunResult<WorkCaseEvent> {
+        let run_id = run_id.filter(|value| !value.trim().is_empty());
+        let detail = detail.filter(|value| !value.trim().is_empty());
+
         let mut events = self.events.write().await;
         let event = WorkCaseEvent {
             id: generate_event_id(&events),
@@ -758,6 +812,54 @@ impl TheHostService {
         }
     }
 
+    /// Recomputes the advisory budget of a case from its attributed runs and
+    /// lands a `note` fact when usage reaches the warning threshold or the
+    /// allowance. Warn-only: the case state is never touched. The latest
+    /// budget note is compared first, so recomputing at the same usage does
+    /// not duplicate a fact, and no private marker is persisted for dedupe.
+    async fn record_budget_note_if_needed(&self, case_id: &str) {
+        let _guard = self.mutation_lock.lock().await;
+        let case = match self.cases.read().await.get(case_id).cloned() {
+            Some(case) => case,
+            None => return,
+        };
+        let Some(budget) = case.budget.as_ref() else {
+            return;
+        };
+        let used = case.run_ids.len() as u32;
+        let Some(detail) = budget_note_detail(budget, used) else {
+            return;
+        };
+        let latest_budget_note = {
+            let events = self.events.read().await;
+            events
+                .iter()
+                .rev()
+                .find(|event| {
+                    event.case_id == case_id
+                        && event.kind == WorkCaseEventKind::Note
+                        && event
+                            .detail
+                            .as_deref()
+                            .is_some_and(|detail| detail.starts_with(BUDGET_NOTE_PREFIX))
+                })
+                .and_then(|event| event.detail.clone())
+        };
+        if latest_budget_note.as_deref() == Some(detail.as_str()) {
+            return;
+        }
+        if let Err(error) = self
+            .append_event_locked(case_id, WorkCaseEventKind::Note, None, Some(detail), None)
+            .await
+        {
+            log::warn!(
+                "TheHost budget note append failed: case={} error={}",
+                case_id,
+                error
+            );
+        }
+    }
+
     /// Single serialized read-modify-write-persist cycle for one case. The
     /// closure returns whether the case actually changed; no-change closures
     /// skip the timestamp bump and the disk write. Returns the snapshot and
@@ -802,6 +904,41 @@ fn trim_optional(value: Option<String>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Stable prefix shared by every advisory budget note, used to find the most
+/// recent budget fact without adding a dedicated event kind or marker.
+const BUDGET_NOTE_PREFIX: &str = "budget ";
+
+fn validate_case_budget(budget: &CaseBudget) -> OpenBitFunResult<()> {
+    if budget.max_turns == 0 {
+        return Err(OpenBitFunError::validation(
+            "TheHost case budget max turns must be greater than zero".to_string(),
+        ));
+    }
+    if budget.warn_at_pct > 100 {
+        return Err(OpenBitFunError::validation(
+            "TheHost case budget warn threshold must be between 0 and 100".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Stable ledger detail of an advisory budget fact. `None` means usage is
+/// still below the warning threshold and no fact should land.
+fn budget_note_detail(budget: &CaseBudget, used: u32) -> Option<String> {
+    let pct = budget.used_pct(used);
+    match budget.status(used) {
+        CaseBudgetStatus::Within => None,
+        CaseBudgetStatus::Warning => Some(format!(
+            "budget warning: {used}/{} turns ({pct}%, threshold {}%)",
+            budget.max_turns, budget.warn_at_pct
+        )),
+        CaseBudgetStatus::Exceeded => Some(format!(
+            "budget exceeded: {used}/{} turns ({pct}%)",
+            budget.max_turns
+        )),
+    }
+}
+
 pub(super) fn unknown_case_error(case_id: &str) -> OpenBitFunError {
     OpenBitFunError::validation(format!("Unknown the_host work case: {case_id}"))
 }
@@ -839,6 +976,27 @@ mod tests {
         TheHostService::new(Arc::new(PathManager::with_user_root_for_tests(user_root)))
             .await
             .expect("the_host service creation")
+    }
+
+    fn budget(max_turns: u32, warn_at_pct: u8) -> CaseBudget {
+        CaseBudget {
+            max_turns,
+            warn_at_pct,
+        }
+    }
+
+    fn budget_notes(events: &[WorkCaseEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter(|event| {
+                event.kind == WorkCaseEventKind::Note
+                    && event
+                        .detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.starts_with(BUDGET_NOTE_PREFIX))
+            })
+            .filter_map(|event| event.detail.as_deref())
+            .collect()
     }
 
     #[tokio::test]
@@ -1225,6 +1383,7 @@ mod tests {
                     acceptance: Some("cargo test -p demo".to_string()),
                 }],
                 WorkCaseActor::Host,
+                None,
             )
             .await
             .expect("host self-open");
@@ -1263,6 +1422,7 @@ mod tests {
                 None,
                 Vec::new(),
                 WorkCaseActor::Owner,
+                None,
             )
             .await
             .expect("owner open");
@@ -1313,6 +1473,7 @@ mod tests {
                 None,
                 Vec::new(),
                 WorkCaseActor::Owner,
+                None,
             )
             .await
             .expect("owner open");
@@ -1332,6 +1493,7 @@ mod tests {
                 None,
                 Vec::new(),
                 WorkCaseActor::Host,
+                None,
             )
             .await
             .expect("host open");
@@ -1357,6 +1519,7 @@ mod tests {
                 None,
                 Vec::new(),
                 WorkCaseActor::Owner,
+                None,
             )
             .await
             .expect("owner open");
@@ -1388,6 +1551,7 @@ mod tests {
                 None,
                 Vec::new(),
                 WorkCaseActor::Host,
+                None,
             )
             .await
             .expect("host open");
@@ -1414,6 +1578,7 @@ mod tests {
                 None,
                 Vec::new(),
                 WorkCaseActor::Host,
+                None,
             )
             .await
             .expect("host open");
@@ -1433,6 +1598,7 @@ mod tests {
                 None,
                 Vec::new(),
                 WorkCaseActor::Host,
+                None,
             )
             .await
             .expect("host open");
@@ -1467,6 +1633,7 @@ mod tests {
                     acceptance: Some("   ".to_string()),
                 }],
                 WorkCaseActor::Owner,
+                None,
             )
             .await
             .expect("open with blank optional fields");
@@ -1484,6 +1651,7 @@ mod tests {
                 None,
                 Vec::new(),
                 WorkCaseActor::Owner,
+                None,
             )
             .await
             .expect_err("blank case title rejected");
@@ -1497,6 +1665,7 @@ mod tests {
                     acceptance: None,
                 }],
                 WorkCaseActor::Owner,
+                None,
             )
             .await
             .expect_err("blank work-item title rejected");
@@ -1518,6 +1687,7 @@ mod tests {
                         acceptance: Some("cargo test".to_string()),
                     }],
                     WorkCaseActor::Host,
+                    None,
                 )
                 .await
                 .expect("host open");
@@ -1537,5 +1707,254 @@ mod tests {
             events[1].detail.as_deref(),
             Some("proposed -> active (by host)")
         );
+    }
+
+    #[tokio::test]
+    async fn the_host_budget_warns_from_linked_runs_without_blocking() {
+        let user_root = temp_user_root();
+        let service = new_service(user_root).await;
+        let case = service
+            .open_case(
+                "budgeted".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Host,
+                Some(budget(3, 50)),
+            )
+            .await
+            .expect("host open with budget");
+        assert_eq!(case.state, WorkCaseState::Active);
+        assert_eq!(case.budget, Some(budget(3, 50)));
+        assert!(
+            budget_notes(&service.case_events(&case.id).await).is_empty(),
+            "an empty case is below the warning threshold"
+        );
+
+        // 1/3 = 33% stays within; 2/3 = 66% crosses the 50% threshold.
+        service
+            .link_run(&case.id, "session_1")
+            .await
+            .expect("link 1");
+        assert!(budget_notes(&service.case_events(&case.id).await).is_empty());
+        let warned = service
+            .link_run(&case.id, "session_2")
+            .await
+            .expect("link 2");
+        assert_eq!(
+            warned.state,
+            WorkCaseState::Active,
+            "budget warnings never block the case"
+        );
+        assert_eq!(
+            budget_notes(&service.case_events(&case.id).await),
+            vec!["budget warning: 2/3 turns (66%, threshold 50%)"]
+        );
+
+        // 3/3 uses the allowance up: exceeded, still advisory.
+        let exceeded = service
+            .link_run(&case.id, "session_3")
+            .await
+            .expect("link 3");
+        assert_eq!(exceeded.state, WorkCaseState::Active);
+        assert_eq!(
+            budget_notes(&service.case_events(&case.id).await),
+            vec![
+                "budget warning: 2/3 turns (66%, threshold 50%)",
+                "budget exceeded: 3/3 turns (100%)",
+            ]
+        );
+
+        // A replayed attribution is a no-op: no fourth run, no duplicate note.
+        service
+            .link_run(&case.id, "session_3")
+            .await
+            .expect("replay link");
+        assert_eq!(budget_notes(&service.case_events(&case.id).await).len(), 2);
+        assert_eq!(
+            service
+                .get_case(&case.id)
+                .await
+                .expect("case")
+                .run_ids
+                .len(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn the_host_budget_zero_threshold_warns_from_the_first_run() {
+        let service = new_service(temp_user_root()).await;
+        let case = service
+            .open_case(
+                "eager".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Host,
+                Some(budget(5, 0)),
+            )
+            .await
+            .expect("open with zero threshold");
+        assert!(
+            budget_notes(&service.case_events(&case.id).await).is_empty(),
+            "zero usage never warns even with a zero threshold"
+        );
+        service.link_run(&case.id, "session_1").await.expect("link");
+        assert_eq!(
+            budget_notes(&service.case_events(&case.id).await),
+            vec!["budget warning: 1/5 turns (20%, threshold 0%)"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_host_set_case_budget_tracks_existing_runs_and_persists() {
+        let user_root = temp_user_root();
+        let case_id;
+        {
+            let service = new_service(user_root.clone()).await;
+            let case = service
+                .open_case(
+                    "legacy".to_string(),
+                    None,
+                    None,
+                    Vec::new(),
+                    WorkCaseActor::Host,
+                    None,
+                )
+                .await
+                .expect("open without budget");
+            case_id = case.id.clone();
+            service.link_run(&case_id, "session_1").await.expect("link");
+            service.link_run(&case_id, "session_2").await.expect("link");
+            assert!(
+                budget_notes(&service.case_events(&case_id).await).is_empty(),
+                "runs without a budget never warn"
+            );
+
+            // A budget set below the derived usage warns immediately.
+            let updated = service
+                .set_case_budget(&case_id, Some(budget(2, 80)))
+                .await
+                .expect("set budget");
+            assert_eq!(updated.budget, Some(budget(2, 80)));
+            assert_eq!(
+                budget_notes(&service.case_events(&case_id).await),
+                vec!["budget exceeded: 2/2 turns (100%)"]
+            );
+
+            // Repeating the same budget duplicates no fact.
+            service
+                .set_case_budget(&case_id, Some(budget(2, 80)))
+                .await
+                .expect("set same budget");
+            assert_eq!(budget_notes(&service.case_events(&case_id).await).len(), 1);
+        }
+
+        let reloaded = new_service(user_root.clone()).await;
+        let case = reloaded.get_case(&case_id).await.expect("case reloaded");
+        assert_eq!(case.budget, Some(budget(2, 80)));
+        assert_eq!(budget_notes(&reloaded.case_events(&case_id).await).len(), 1);
+
+        // Clearing the budget stops advisory tracking without changing runs.
+        reloaded
+            .set_case_budget(&case_id, None)
+            .await
+            .expect("clear budget");
+        reloaded
+            .link_run(&case_id, "session_3")
+            .await
+            .expect("link after clear");
+        assert_eq!(budget_notes(&reloaded.case_events(&case_id).await).len(), 1);
+        let cleared = reloaded.get_case(&case_id).await.expect("case");
+        assert_eq!(cleared.budget, None);
+        assert_eq!(cleared.run_ids.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn the_host_budget_rejects_degenerate_allowance_and_threshold() {
+        let service = new_service(temp_user_root()).await;
+        service
+            .open_case(
+                "zero allowance".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Host,
+                Some(budget(0, 80)),
+            )
+            .await
+            .expect_err("zero allowance must be rejected");
+        service
+            .open_case(
+                "threshold over 100".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Host,
+                Some(budget(3, 101)),
+            )
+            .await
+            .expect_err("threshold above 100 must be rejected");
+        assert!(
+            service.list_cases().await.is_empty(),
+            "a rejected budget must not leave a case behind"
+        );
+
+        let case = service
+            .open_case(
+                "valid".to_string(),
+                None,
+                None,
+                Vec::new(),
+                WorkCaseActor::Host,
+                Some(budget(3, 50)),
+            )
+            .await
+            .expect("open with valid budget");
+        service
+            .set_case_budget(&case.id, Some(budget(0, 50)))
+            .await
+            .expect_err("zero allowance must be rejected on update");
+        service
+            .set_case_budget(&case.id, Some(budget(3, 101)))
+            .await
+            .expect_err("threshold above 100 must be rejected on update");
+        let unchanged = service.get_case(&case.id).await.expect("case");
+        assert_eq!(unchanged.budget, Some(budget(3, 50)));
+
+        // Settled cases keep their books frozen.
+        for state in [WorkCaseState::Review, WorkCaseState::Closed] {
+            service
+                .transition_case(&case.id, state)
+                .await
+                .expect("settle");
+        }
+        service
+            .set_case_budget(&case.id, Some(budget(5, 80)))
+            .await
+            .expect_err("closed cases reject budget changes");
+    }
+
+    #[tokio::test]
+    async fn the_host_legacy_cases_without_budget_never_warn() {
+        let service = new_service(temp_user_root()).await;
+        let case = service
+            .create_case("legacy".to_string(), None)
+            .await
+            .expect("create");
+        for index in 0..10 {
+            service
+                .link_run(&case.id, &format!("session_{index}"))
+                .await
+                .expect("link");
+        }
+        assert!(
+            budget_notes(&service.case_events(&case.id).await).is_empty(),
+            "a case without budget never lands budget facts"
+        );
+        let stored = service.get_case(&case.id).await.expect("case");
+        assert_eq!(stored.budget, None);
+        assert_eq!(stored.run_ids.len(), 10);
     }
 }

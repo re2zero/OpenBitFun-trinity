@@ -803,6 +803,7 @@ impl RepairLoop {
                 }],
                 WorkCaseActor::Host,
                 Some(self.subject_identity.clone()),
+                None,
             )
             .await?;
         self.service
