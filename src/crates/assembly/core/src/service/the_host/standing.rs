@@ -24,7 +24,7 @@ use crate::service::cron::{
     CronWorkspaceRef, UpdateCronJobRequest,
 };
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
-use openbitfun_product_domains::the_host::StandingOrder;
+use openbitfun_product_domains::the_host::{StandingOrder, SubjectIdentity};
 
 use super::service::{unknown_case_error, TheHostService};
 use super::store::generate_standing_order_id;
@@ -321,8 +321,17 @@ impl TheHostService {
         }
 
         // The ledger link is recoverable from the registry, so its write is
-        // best-effort: a failed link leaves the registry authoritative.
-        if let Err(error) = self.set_standing_order(case_id, Some(job.id.clone())).await {
+        // best-effort: a failed link leaves the registry authoritative. The
+        // link runs in tick context, so the audit note carries the constant
+        // unhashed runtime identity, same as every loop-written event.
+        if let Err(error) = self
+            .set_standing_order(
+                case_id,
+                Some(job.id.clone()),
+                Some(SubjectIdentity::current_unhashed()),
+            )
+            .await
+        {
             log::warn!(
                 "TheHost standing order case link write failed: case={} job={} error={}",
                 case_id,
@@ -405,7 +414,12 @@ impl TheHostService {
         }
         // The link clear goes through the case mutation path, which takes
         // the mutation lock itself, so it stays outside the block above.
-        if let Err(error) = self.set_standing_order(case_id, None).await {
+        // Tick context: the audit note carries the constant unhashed
+        // runtime identity.
+        if let Err(error) = self
+            .set_standing_order(case_id, None, Some(SubjectIdentity::current_unhashed()))
+            .await
+        {
             log::warn!(
                 "TheHost standing order case link clear failed: case={} error={}",
                 case_id,

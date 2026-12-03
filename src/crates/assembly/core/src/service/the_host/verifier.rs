@@ -327,6 +327,7 @@ mod tests {
                 case_id,
                 "acceptance step".to_string(),
                 Some(acceptance.into()),
+                None,
             )
             .await
             .expect("add item with acceptance")

@@ -42,7 +42,7 @@ use crate::service::cron::{CronSchedule, CronWorkspaceRef};
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 
 use super::ci::{MainCiAlert, MainCiAlertSink, MainCiPoller, MainCiPollerConfig, MainCiProbe};
-use super::service::{now_ms, NewWorkItem, TheHostService};
+use super::service::{now_ms, CaseActionActor, NewWorkItem, TheHostService};
 use super::standing::StandingOrderScheduler;
 use super::verifier::{TheHostVerificationOutcome, TheHostVerifier};
 
@@ -761,6 +761,7 @@ impl RepairLoop {
                 &case.id,
                 self.config.work_item_title.clone(),
                 self.config.acceptance_command.clone(),
+                Some(self.subject_identity.clone()),
             )
             .await?;
         Ok(self
@@ -1254,7 +1255,16 @@ impl RepairLoop {
     }
 
     async fn set_next_action(&self, case_id: &str, next_action: Option<String>) {
-        if let Err(error) = self.service.set_next_action(case_id, next_action).await {
+        if let Err(error) = self
+            .service
+            .set_next_action(
+                case_id,
+                next_action,
+                CaseActionActor::Host,
+                Some(self.subject_identity.clone()),
+            )
+            .await
+        {
             warn!(
                 "TheHost repair next-action write failed: case={} error={}",
                 case_id, error
@@ -2176,7 +2186,7 @@ mod tests {
             .expect("case");
         let item = fixture
             .service
-            .add_work_item(&case.id, "fix".to_string(), None)
+            .add_work_item(&case.id, "fix".to_string(), None, None)
             .await
             .expect("item");
         fixture
@@ -2288,7 +2298,7 @@ mod tests {
             .expect("case");
         let item = fixture
             .service
-            .add_work_item(&case.id, "fix".to_string(), None)
+            .add_work_item(&case.id, "fix".to_string(), None, None)
             .await
             .expect("item");
         fixture
@@ -2346,7 +2356,7 @@ mod tests {
             .expect("case");
         let item = fixture
             .service
-            .add_work_item(&case.id, "fix".to_string(), None)
+            .add_work_item(&case.id, "fix".to_string(), None, None)
             .await
             .expect("item");
         fixture

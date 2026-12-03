@@ -7,7 +7,7 @@
 //!
 //! - Only fact-bearing ledger events produce a statement: verified/failed
 //!   work items, blacklist hits, linked pull requests, and free-form notes
-//!   that are not advisory budget restatements. Structural bookkeeping (case
+//!   that are not audit/advisory facts. Structural bookkeeping (case
 //!   created, state changes, run links) is not knowledge.
 //! - No source, no claim: a candidate without at least one non-blank source
 //!   pointer is rejected and nothing is written.
@@ -19,7 +19,7 @@
 //!   each additional distinct source adds 10, capped at 90. Merging never
 //!   lowers an existing confidence.
 
-use super::service::BUDGET_NOTE_PREFIX;
+use super::service::is_audit_note_detail;
 use super::store::{generate_claim_id, TheHostCaseStore};
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use openbitfun_product_domains::the_host::{
@@ -155,9 +155,10 @@ fn ledger_fact_statement(event: &WorkCaseEvent) -> Option<String> {
         | WorkCaseEventKind::ItemFailed
         | WorkCaseEventKind::BlacklistHit
         | WorkCaseEventKind::PullRequestLinked => true,
-        // Advisory budget notes restate usage that is derived from run links;
-        // they are not durable knowledge.
-        WorkCaseEventKind::Note => !detail.starts_with(BUDGET_NOTE_PREFIX),
+        // Audit and advisory notes restate facts derived from other ledger
+        // records (budget usage, standing-order links, next-action edits,
+        // work-item additions); they are traceability, not knowledge.
+        WorkCaseEventKind::Note => !is_audit_note_detail(detail),
         WorkCaseEventKind::Created
         | WorkCaseEventKind::StateChanged
         | WorkCaseEventKind::RunLinked => false,
@@ -681,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn the_host_knowledge_ledger_candidates_skip_bookkeeping_and_budget_notes() {
+    fn the_host_knowledge_ledger_candidates_skip_bookkeeping_and_audit_notes() {
         assert!(NewKnowledgeClaim::from_ledger_event(&ledger_event(
             "evt_1",
             WorkCaseEventKind::Created,
@@ -700,12 +701,24 @@ mod tests {
             Some("session_1")
         ))
         .is_none());
-        assert!(NewKnowledgeClaim::from_ledger_event(&ledger_event(
-            "evt_1",
-            WorkCaseEventKind::Note,
-            Some("budget warning: 5/10 turns (50%, threshold 50%)")
-        ))
-        .is_none());
+        for audit_detail in [
+            "budget warning: 5/10 turns (50%, threshold 50%)",
+            "budget set: 2/4 turns, warn at 50%",
+            "standing order created: job cron_1",
+            "standing order removed: job cron_1",
+            "next action set: await draft PR (by host)",
+            "work item added: repair the build",
+        ] {
+            assert!(
+                NewKnowledgeClaim::from_ledger_event(&ledger_event(
+                    "evt_1",
+                    WorkCaseEventKind::Note,
+                    Some(audit_detail)
+                ))
+                .is_none(),
+                "audit notes are traceability, not knowledge: {audit_detail}"
+            );
+        }
         assert!(NewKnowledgeClaim::from_ledger_event(&ledger_event(
             "  ",
             WorkCaseEventKind::ItemVerified,

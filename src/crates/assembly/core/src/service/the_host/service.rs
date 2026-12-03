@@ -425,13 +425,18 @@ impl TheHostService {
         Ok(snapshot)
     }
 
-    /// Sets (or clears) the single next action of a case.
+    /// Sets (or clears) the single next action of a case. The change lands an
+    /// audit note attributed to `actor`, so the ledger answers who moved the
+    /// case forward. `identity` follows the writer context: the repair loop
+    /// stamps its runtime identity, interactive callers pass `None`.
     pub async fn set_next_action(
         &self,
         case_id: &str,
         next_action: Option<String>,
+        actor: CaseActionActor,
+        identity: Option<SubjectIdentity>,
     ) -> OpenBitFunResult<WorkCase> {
-        let (snapshot, _) = self
+        let (snapshot, changed) = self
             .mutate(case_id, |case| {
                 ensure_case_mutable(case)?;
                 let next_action = next_action.filter(|value| !value.trim().is_empty());
@@ -442,26 +447,69 @@ impl TheHostService {
                 Ok(true)
             })
             .await?;
+        if changed {
+            let detail = match snapshot.next_action.as_deref() {
+                Some(action) => format!(
+                    "{NEXT_ACTION_SET_NOTE_PREFIX}{action} (by {})",
+                    actor.as_str()
+                ),
+                None => format!(
+                    "{NEXT_ACTION_SET_NOTE_PREFIX}cleared (by {})",
+                    actor.as_str()
+                ),
+            };
+            self.record_event(
+                case_id,
+                WorkCaseEventKind::Note,
+                None,
+                Some(detail),
+                identity,
+            )
+            .await;
+        }
         Ok(snapshot)
     }
 
     /// Links (or unlinks) the standing-order cron job that keeps producing
-    /// runs for this case.
+    /// runs for this case. A link change lands an audit note (`created` when
+    /// a job is linked, `removed` when it is cleared); re-linking the same
+    /// job is a no-op so repair attempts never re-trace the fact. `identity`
+    /// follows the writer context, same contract as [`Self::set_next_action`].
     pub async fn set_standing_order(
         &self,
         case_id: &str,
         cron_job_id: Option<String>,
+        identity: Option<SubjectIdentity>,
     ) -> OpenBitFunResult<WorkCase> {
-        let (snapshot, _) = self
+        let mut previous_job_id = None;
+        let (snapshot, changed) = self
             .mutate(case_id, |case| {
                 let cron_job_id = cron_job_id.filter(|value| !value.trim().is_empty());
                 if case.standing_order_id == cron_job_id {
                     return Ok(false);
                 }
+                previous_job_id = case.standing_order_id.clone();
                 case.standing_order_id = cron_job_id;
                 Ok(true)
             })
             .await?;
+        if changed {
+            let detail = match snapshot.standing_order_id.as_deref() {
+                Some(job_id) => format!("{STANDING_ORDER_CREATED_NOTE_PREFIX}{job_id}"),
+                None => format!(
+                    "{STANDING_ORDER_REMOVED_NOTE_PREFIX}{}",
+                    previous_job_id.unwrap_or_default()
+                ),
+            };
+            self.record_event(
+                case_id,
+                WorkCaseEventKind::Note,
+                None,
+                Some(detail),
+                identity,
+            )
+            .await;
+        }
         Ok(snapshot)
     }
 
@@ -478,7 +526,7 @@ impl TheHostService {
             validate_case_budget(budget)?;
         }
         let requested = budget;
-        let (snapshot, _) = self
+        let (snapshot, changed) = self
             .mutate(case_id, |case| {
                 ensure_case_mutable(case)?;
                 if case.budget == requested {
@@ -488,6 +536,18 @@ impl TheHostService {
                 Ok(true)
             })
             .await?;
+        if changed {
+            let used = snapshot.run_ids.len() as u32;
+            let detail = match snapshot.budget.as_ref() {
+                Some(budget) => format!(
+                    "{BUDGET_SET_NOTE_PREFIX}{used}/{} turns, warn at {}%",
+                    budget.max_turns, budget.warn_at_pct
+                ),
+                None => format!("{BUDGET_SET_NOTE_PREFIX}cleared"),
+            };
+            self.record_event(case_id, WorkCaseEventKind::Note, None, Some(detail), None)
+                .await;
+        }
         // Runs may predate the budget: recompute now so a migration warns
         // immediately. A repeated set heals a crash between persist and note
         // without duplicating an existing fact.
@@ -555,12 +615,15 @@ impl TheHostService {
         Ok(snapshot)
     }
 
-    /// Adds a verifiable work item to a case.
+    /// Adds a verifiable work item to a case. The addition lands an audit
+    /// note; `identity` follows the writer context, same contract as
+    /// [`Self::set_next_action`].
     pub async fn add_work_item(
         &self,
         case_id: &str,
         title: String,
         acceptance: Option<String>,
+        identity: Option<SubjectIdentity>,
     ) -> OpenBitFunResult<WorkItem> {
         let title = title.trim().to_string();
         if title.is_empty() {
@@ -569,10 +632,13 @@ impl TheHostService {
             ));
         }
 
-        let _guard = self.mutation_lock.lock().await;
-        let mut cases = self.cases.write().await;
         let now = now_ms();
+        // The audit note goes through the public event API, which takes the
+        // mutation lock itself: the lock is scoped to the mutation below so
+        // the record call never runs while it is held.
         let (case_snapshot, item) = {
+            let _guard = self.mutation_lock.lock().await;
+            let mut cases = self.cases.write().await;
             let case = cases
                 .get_mut(case_id)
                 .ok_or_else(|| unknown_case_error(case_id))?;
@@ -586,13 +652,22 @@ impl TheHostService {
             };
             case.work_items.push(item.clone());
             touch_case(case);
-            (case.clone(), item)
+            let case_snapshot = case.clone();
+            self.persist_locked(&cases).await?;
+            info!(
+                "TheHost work item added: case={} item={} at={}",
+                case_snapshot.id, item.id, now
+            );
+            (case_snapshot, item)
         };
-        self.persist_locked(&cases).await?;
-        info!(
-            "TheHost work item added: case={} item={} at={}",
-            case_snapshot.id, item.id, now
-        );
+        self.record_event(
+            case_id,
+            WorkCaseEventKind::Note,
+            None,
+            Some(format!("{WORK_ITEM_ADDED_NOTE_PREFIX}{}", item.title)),
+            identity,
+        )
+        .await;
         Ok(item)
     }
 
@@ -888,10 +963,7 @@ impl TheHostService {
                 .find(|event| {
                     event.case_id == case_id
                         && event.kind == WorkCaseEventKind::Note
-                        && event
-                            .detail
-                            .as_deref()
-                            .is_some_and(|detail| detail.starts_with(BUDGET_NOTE_PREFIX))
+                        && event.detail.as_deref().is_some_and(is_budget_fact_note)
                 })
                 .and_then(|event| event.detail.clone())
         };
@@ -957,6 +1029,54 @@ fn trim_optional(value: Option<String>) -> Option<String> {
 /// Stable prefix shared by every advisory budget note, used to find the most
 /// recent budget fact without adding a dedicated event kind or marker.
 pub(super) const BUDGET_NOTE_PREFIX: &str = "budget ";
+
+/// Stable prefixes of the audit notes landed by the case-domain mutation
+/// APIs (R4 E batch). Every new audit trace must be added here so the
+/// knowledge distillation keeps excluding audit facts from claims. The
+/// eight event kinds stay unchanged; audit traces are plain notes.
+pub(super) const BUDGET_SET_NOTE_PREFIX: &str = "budget set: ";
+pub(super) const STANDING_ORDER_CREATED_NOTE_PREFIX: &str = "standing order created: job ";
+pub(super) const STANDING_ORDER_REMOVED_NOTE_PREFIX: &str = "standing order removed: job ";
+pub(super) const NEXT_ACTION_SET_NOTE_PREFIX: &str = "next action set: ";
+pub(super) const WORK_ITEM_ADDED_NOTE_PREFIX: &str = "work item added: ";
+
+/// Whether a ledger note detail is an audit/advisory fact rather than
+/// distillable knowledge. Producers and the distillation rule share this
+/// list so a new audit note can never silently become a knowledge claim.
+pub(super) fn is_audit_note_detail(detail: &str) -> bool {
+    detail.starts_with(BUDGET_NOTE_PREFIX)
+        || detail.starts_with(STANDING_ORDER_CREATED_NOTE_PREFIX)
+        || detail.starts_with(STANDING_ORDER_REMOVED_NOTE_PREFIX)
+        || detail.starts_with(NEXT_ACTION_SET_NOTE_PREFIX)
+        || detail.starts_with(WORK_ITEM_ADDED_NOTE_PREFIX)
+}
+
+/// Budget fact notes whose latest instance is the dedupe anchor for
+/// [`TheHostService::record_budget_note_if_needed`]. Setting or raising a
+/// budget lands `budget set:` audit notes that share the `budget ` prefix
+/// but are not usage facts, so they must not anchor the dedupe.
+fn is_budget_fact_note(detail: &str) -> bool {
+    detail.starts_with(BUDGET_NOTE_PREFIX) && !detail.starts_with(BUDGET_SET_NOTE_PREFIX)
+}
+
+/// Actor of an owner-visible case mutation, attributed in audit notes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaseActionActor {
+    /// Reserved for the owner-facing case editing UI; production callers
+    /// are the repair loop (`Host`) and the attribution paths today.
+    #[allow(dead_code)]
+    Owner,
+    Host,
+}
+
+impl CaseActionActor {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            CaseActionActor::Owner => "owner",
+            CaseActionActor::Host => "host",
+        }
+    }
+}
 
 fn validate_case_budget(budget: &CaseBudget) -> OpenBitFunResult<()> {
     if budget.max_turns == 0 {
@@ -1095,7 +1215,12 @@ mod tests {
             .await
             .expect("create");
         let item = service
-            .add_work_item(&case.id, "step".to_string(), Some("cargo test".into()))
+            .add_work_item(
+                &case.id,
+                "step".to_string(),
+                Some("cargo test".into()),
+                None,
+            )
             .await
             .expect("add item");
 
@@ -1133,7 +1258,7 @@ mod tests {
                 .await
                 .expect("create");
             service
-                .set_standing_order(&case.id, Some("cron_9f8e7d6c".into()))
+                .set_standing_order(&case.id, Some("cron_9f8e7d6c".into()), None)
                 .await
                 .expect("standing order");
             service.link_run(&case.id, "session_1").await.expect("link");
@@ -1220,7 +1345,12 @@ mod tests {
             .await
             .expect("activate");
         let item = service
-            .add_work_item(&kept.id, "step".to_string(), Some("cargo test".into()))
+            .add_work_item(
+                &kept.id,
+                "step".to_string(),
+                Some("cargo test".into()),
+                None,
+            )
             .await
             .expect("item");
         service
@@ -1241,8 +1371,9 @@ mod tests {
         assert_eq!(snapshot.cases.len(), 2);
         assert!(snapshot.cases.iter().any(|case| case.id == moved.id));
 
-        // Automatic events: two created, one state_changed, one run_linked.
-        // Self-reports to NeedsVerification deliberately do not add events.
+        // Automatic events: two created, one state_changed, one run_linked,
+        // plus the work-item audit note (E batch). Self-reports to
+        // NeedsVerification deliberately do not add events.
         let mut kinds: Vec<&str> = snapshot
             .recent_events
             .iter()
@@ -1251,7 +1382,7 @@ mod tests {
         kinds.sort_unstable();
         assert_eq!(
             kinds,
-            vec!["created", "created", "run_linked", "state_changed"]
+            vec!["created", "created", "note", "run_linked", "state_changed"]
         );
 
         let linked = snapshot
@@ -1882,7 +2013,9 @@ mod tests {
                 "runs without a budget never warn"
             );
 
-            // A budget set below the derived usage warns immediately.
+            // A budget set below the derived usage warns immediately. The
+            // set action itself is an audit fact (E batch), so the ledger
+            // carries both the action note and the derived usage fact.
             let updated = service
                 .set_case_budget(&case_id, Some(budget(2, 80)))
                 .await
@@ -1890,7 +2023,10 @@ mod tests {
             assert_eq!(updated.budget, Some(budget(2, 80)));
             assert_eq!(
                 budget_notes(&service.case_events(&case_id).await),
-                vec!["budget exceeded: 2/2 turns (100%)"]
+                vec![
+                    "budget set: 2/2 turns, warn at 80%",
+                    "budget exceeded: 2/2 turns (100%)",
+                ]
             );
 
             // Repeating the same budget duplicates no fact.
@@ -1898,13 +2034,13 @@ mod tests {
                 .set_case_budget(&case_id, Some(budget(2, 80)))
                 .await
                 .expect("set same budget");
-            assert_eq!(budget_notes(&service.case_events(&case_id).await).len(), 1);
+            assert_eq!(budget_notes(&service.case_events(&case_id).await).len(), 2);
         }
 
         let reloaded = new_service(user_root.clone()).await;
         let case = reloaded.get_case(&case_id).await.expect("case reloaded");
         assert_eq!(case.budget, Some(budget(2, 80)));
-        assert_eq!(budget_notes(&reloaded.case_events(&case_id).await).len(), 1);
+        assert_eq!(budget_notes(&reloaded.case_events(&case_id).await).len(), 2);
 
         // Clearing the budget stops advisory tracking without changing runs.
         reloaded
@@ -1915,10 +2051,220 @@ mod tests {
             .link_run(&case_id, "session_3")
             .await
             .expect("link after clear");
-        assert_eq!(budget_notes(&reloaded.case_events(&case_id).await).len(), 1);
+        assert_eq!(budget_notes(&reloaded.case_events(&case_id).await).len(), 3);
         let cleared = reloaded.get_case(&case_id).await.expect("case");
         assert_eq!(cleared.budget, None);
         assert_eq!(cleared.run_ids.len(), 3);
+    }
+
+    /// Collects the note details of one case, in ledger order.
+    async fn note_details(service: &TheHostService, case_id: &str) -> Vec<String> {
+        service
+            .case_events(case_id)
+            .await
+            .iter()
+            .filter(|event| event.kind == WorkCaseEventKind::Note)
+            .filter_map(|event| event.detail.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_host_audit_notes_trace_case_domain_actions() {
+        let service = new_service(temp_user_root()).await;
+        let case = service
+            .create_case("audited".to_string(), None)
+            .await
+            .expect("create");
+
+        service
+            .set_case_budget(&case.id, Some(budget(4, 50)))
+            .await
+            .expect("set budget");
+        service
+            .set_standing_order(&case.id, Some("cron_audit_1".into()), None)
+            .await
+            .expect("link standing order");
+        service
+            .set_next_action(
+                &case.id,
+                Some("await draft PR".into()),
+                CaseActionActor::Owner,
+                None,
+            )
+            .await
+            .expect("set next action");
+        service
+            .add_work_item(&case.id, "repair the build".to_string(), None, None)
+            .await
+            .expect("add work item");
+
+        assert_eq!(
+            note_details(&service, &case.id).await,
+            vec![
+                "budget set: 0/4 turns, warn at 50%",
+                "standing order created: job cron_audit_1",
+                "next action set: await draft PR (by owner)",
+                "work item added: repair the build",
+            ]
+        );
+
+        // Unlinking and clearing are traced facts, too.
+        service
+            .set_standing_order(&case.id, None, None)
+            .await
+            .expect("unlink standing order");
+        service
+            .set_case_budget(&case.id, None)
+            .await
+            .expect("clear budget");
+        let details = note_details(&service, &case.id).await;
+        let tail = &details[details.len() - 2..];
+        assert_eq!(
+            tail,
+            vec![
+                "standing order removed: job cron_audit_1",
+                "budget set: cleared",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_host_audit_notes_stay_silent_without_a_change() {
+        let service = new_service(temp_user_root()).await;
+        let case = service
+            .create_case("idempotent".to_string(), None)
+            .await
+            .expect("create");
+
+        service
+            .set_case_budget(&case.id, Some(budget(4, 50)))
+            .await
+            .expect("set budget");
+        service
+            .set_standing_order(&case.id, Some("cron_audit_1".into()), None)
+            .await
+            .expect("link standing order");
+        service
+            .set_next_action(
+                &case.id,
+                Some("await draft PR".into()),
+                CaseActionActor::Host,
+                None,
+            )
+            .await
+            .expect("set next action");
+        assert_eq!(note_details(&service, &case.id).await.len(), 3);
+
+        // Repeating the same values is a no-op on the ledger: repair
+        // attempts re-link the same standing order every tick and must not
+        // re-trace the fact.
+        service
+            .set_case_budget(&case.id, Some(budget(4, 50)))
+            .await
+            .expect("set same budget");
+        service
+            .set_standing_order(&case.id, Some("cron_audit_1".into()), None)
+            .await
+            .expect("re-link same standing order");
+        service
+            .set_next_action(
+                &case.id,
+                Some("await draft PR".into()),
+                CaseActionActor::Host,
+                None,
+            )
+            .await
+            .expect("set same next action");
+        assert_eq!(
+            note_details(&service, &case.id).await.len(),
+            3,
+            "same-value sets never land a second audit note"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_host_audit_next_action_actor_is_attributed() {
+        let service = new_service(temp_user_root()).await;
+        let case = service
+            .create_case("actors".to_string(), None)
+            .await
+            .expect("create");
+
+        service
+            .set_next_action(
+                &case.id,
+                Some("await review".into()),
+                CaseActionActor::Owner,
+                None,
+            )
+            .await
+            .expect("owner set");
+        service
+            .set_next_action(
+                &case.id,
+                Some("retry the repair run".into()),
+                CaseActionActor::Host,
+                None,
+            )
+            .await
+            .expect("host set");
+        service
+            .set_next_action(&case.id, None, CaseActionActor::Host, None)
+            .await
+            .expect("host clear");
+
+        assert_eq!(
+            note_details(&service, &case.id).await,
+            vec![
+                "next action set: await review (by owner)",
+                "next action set: retry the repair run (by host)",
+                "next action set: cleared (by host)",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_host_budget_set_note_never_anchors_budget_dedupe() {
+        let service = new_service(temp_user_root()).await;
+        let case = service
+            .create_case("anchored".to_string(), None)
+            .await
+            .expect("create");
+        service
+            .link_run(&case.id, "session_1")
+            .await
+            .expect("link run");
+
+        // 1/2 = 50% crosses the 50% threshold: the set action lands its
+        // audit note and the derived warning fact follows.
+        service
+            .set_case_budget(&case.id, Some(budget(2, 50)))
+            .await
+            .expect("set budget");
+        let facts: Vec<String> = note_details(&service, &case.id)
+            .await
+            .into_iter()
+            .filter(|detail| detail.starts_with("budget warning: "))
+            .collect();
+        assert_eq!(facts.len(), 1, "the warning fact landed once");
+
+        // A replayed link recomputes at the same usage. The latest
+        // `budget `-prefixed note is the `budget set:` action, not the
+        // warning fact, so the dedupe anchor must skip it.
+        service
+            .link_run(&case.id, "session_1")
+            .await
+            .expect("replay link");
+        let facts: Vec<String> = note_details(&service, &case.id)
+            .await
+            .into_iter()
+            .filter(|detail| detail.starts_with("budget warning: "))
+            .collect();
+        assert_eq!(
+            facts.len(),
+            1,
+            "the set note must not anchor the budget dedupe"
+        );
     }
 
     #[tokio::test]

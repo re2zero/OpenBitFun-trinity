@@ -839,7 +839,8 @@ mod tests {
         // proposed -> active, then the three closure hops; no duplicates.
         assert_eq!(count_events(&events, WorkCaseEventKind::StateChanged), 4);
         assert_eq!(count_events(&events, WorkCaseEventKind::RunLinked), 1);
-        assert_eq!(count_events(&events, WorkCaseEventKind::Note), 1);
+        // The green-closure fact plus the work-item audit note (E batch).
+        assert_eq!(count_events(&events, WorkCaseEventKind::Note), 2);
 
         let snapshot = fixture.service.workboard_snapshot().await;
         assert_eq!(snapshot.counts.total_cases, 1);
@@ -956,6 +957,7 @@ mod tests {
                 &fixture.case_id,
                 "stabilize main".to_string(),
                 Some("cargo test".to_string()),
+                None,
             )
             .await
             .expect("work item");
@@ -1047,6 +1049,7 @@ mod tests {
                 &fixture.case_id,
                 "stabilize main".to_string(),
                 Some("cargo test".to_string()),
+                None,
             )
             .await
             .expect("work item");
@@ -1151,6 +1154,7 @@ mod tests {
                     &fixture.case_id,
                     "stabilize main".to_string(),
                     Some("cargo test".to_string()),
+                    None,
                 )
                 .await
                 .expect("work item");
