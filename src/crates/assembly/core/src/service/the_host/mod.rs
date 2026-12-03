@@ -11,6 +11,7 @@ mod attribution;
 mod audit;
 mod blacklist;
 mod ci;
+mod knowledge;
 #[cfg(all(
     feature = "review-platform",
     feature = "scheduled-jobs",
@@ -40,6 +41,7 @@ pub use ci::{
     LoggingMainCiAlertSink, MainCiAlert, MainCiAlertSink, MainCiObservation, MainCiPollOutcome,
     MainCiPoller, MainCiPollerConfig, MainCiProbe, MainCiProbeError, DEFAULT_MAIN_CI_MAX_ATTEMPTS,
 };
+pub use knowledge::{KnowledgeDistillOutcome, NewKnowledgeClaim};
 #[cfg(all(
     feature = "review-platform",
     feature = "scheduled-jobs",

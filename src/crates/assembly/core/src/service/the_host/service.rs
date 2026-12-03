@@ -5,6 +5,7 @@
 //! selects prompts. Standing orders stay ordinary cron jobs and are linked by
 //! id, and runs (= sessions) are attributed through `link_run`.
 
+use super::knowledge::{KnowledgeDistillOutcome, NewKnowledgeClaim};
 use super::store::{
     generate_case_id, generate_event_id, generate_work_item_id, touch_case, TheHostCaseStore,
 };
@@ -14,8 +15,9 @@ use chrono::Utc;
 use log::info;
 use openbitfun_product_domains::the_host::{
     case_opened_detail, state_change_detail, workboard_snapshot, CaseBudget, CaseBudgetStatus,
-    SubjectIdentity, WorkCase, WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState,
-    WorkItem, WorkItemState, WorkboardSnapshot, WORKBOARD_RECENT_EVENT_LIMIT,
+    KnowledgeClaim, KnowledgeSource, SubjectIdentity, WorkCase, WorkCaseActor, WorkCaseEvent,
+    WorkCaseEventKind, WorkCaseState, WorkItem, WorkItemState, WorkboardSnapshot,
+    WORKBOARD_RECENT_EVENT_LIMIT,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -49,6 +51,7 @@ pub struct TheHostService {
     pub(super) store: TheHostCaseStore,
     cases: Arc<RwLock<HashMap<String, WorkCase>>>,
     events: Arc<RwLock<Vec<WorkCaseEvent>>>,
+    pub(super) knowledge: super::knowledge::TheHostKnowledge,
     pub(super) mutation_lock: Arc<Mutex<()>>,
     #[cfg(all(feature = "scheduled-jobs", feature = "agent-runtime"))]
     pub(super) standing: super::standing::StandingOrders,
@@ -64,6 +67,7 @@ impl TheHostService {
             .map(|case| (case.id.clone(), case))
             .collect();
         let events = store.load_events().await?;
+        let knowledge = super::knowledge::TheHostKnowledge::load(&store).await?;
         #[cfg(all(feature = "scheduled-jobs", feature = "agent-runtime"))]
         let standing = super::standing::StandingOrders::load(&store).await?;
         info!(
@@ -76,6 +80,7 @@ impl TheHostService {
             store,
             cases: Arc::new(RwLock::new(cases)),
             events: Arc::new(RwLock::new(events)),
+            knowledge,
             mutation_lock: Arc::new(Mutex::new(())),
             #[cfg(all(feature = "scheduled-jobs", feature = "agent-runtime"))]
             standing,
@@ -789,6 +794,41 @@ impl TheHostService {
         workboard_snapshot(&case_values, &events, WORKBOARD_RECENT_EVENT_LIMIT)
     }
 
+    /// Snapshot of the distilled knowledge claims, in claim order.
+    pub async fn list_knowledge_claims(&self) -> Vec<KnowledgeClaim> {
+        self.knowledge.list_claims().await
+    }
+
+    /// Distills one candidate claim from a statement and its provenance.
+    ///
+    /// The rules are fixed and pinned by tests: the statement is trimmed and
+    /// whitespace-normalized, at least one non-blank source is required ("no
+    /// source, no claim"), a matching statement merges provenance into the
+    /// existing claim instead of creating a duplicate, and confidence follows
+    /// the documented fixed rule.
+    pub async fn distill_knowledge_claim(
+        &self,
+        statement: String,
+        sources: Vec<KnowledgeSource>,
+    ) -> OpenBitFunResult<KnowledgeDistillOutcome> {
+        self.knowledge
+            .distill(&self.store, NewKnowledgeClaim::new(statement, sources))
+            .await
+    }
+
+    /// Distills the current append-only ledger log into the knowledge base.
+    ///
+    /// Idempotent: structural bookkeeping and advisory budget notes are
+    /// skipped, and re-running only merges provenance that is not cited yet.
+    pub async fn distill_ledger_knowledge(&self) -> OpenBitFunResult<Vec<KnowledgeDistillOutcome>> {
+        let events = self.events.read().await.clone();
+        let candidates: Vec<NewKnowledgeClaim> = events
+            .iter()
+            .filter_map(NewKnowledgeClaim::from_ledger_event)
+            .collect();
+        self.knowledge.distill_all(&self.store, candidates).await
+    }
+
     /// Best-effort ledger recording for automatic events: a failed audit
     /// write never fails the case mutation itself, it is logged loudly.
     async fn record_event(
@@ -906,7 +946,7 @@ fn trim_optional(value: Option<String>) -> Option<String> {
 
 /// Stable prefix shared by every advisory budget note, used to find the most
 /// recent budget fact without adding a dedicated event kind or marker.
-const BUDGET_NOTE_PREFIX: &str = "budget ";
+pub(super) const BUDGET_NOTE_PREFIX: &str = "budget ";
 
 fn validate_case_budget(budget: &CaseBudget) -> OpenBitFunResult<()> {
     if budget.max_turns == 0 {

@@ -5,9 +5,10 @@ use crate::infrastructure::storage::{PersistenceService, StorageOptions};
 use crate::infrastructure::PathManager;
 use crate::util::errors::{OpenBitFunError, OpenBitFunResult};
 use openbitfun_product_domains::the_host::{
-    parse_events_file_content, parse_standing_orders_file_content, StandingOrder, TheHostCasesFile,
-    TheHostEventsFile, TheHostStandingOrdersFile, WorkCase, WorkCaseEvent, THE_HOST_CASES_VERSION,
-    THE_HOST_EVENTS_VERSION, THE_HOST_STANDING_ORDERS_VERSION,
+    parse_events_file_content, parse_knowledge_file_content, parse_standing_orders_file_content,
+    KnowledgeClaim, StandingOrder, TheHostCasesFile, TheHostEventsFile, TheHostKnowledgeFile,
+    TheHostStandingOrdersFile, WorkCase, WorkCaseEvent, THE_HOST_CASES_VERSION,
+    THE_HOST_EVENTS_VERSION, THE_HOST_KNOWLEDGE_VERSION, THE_HOST_STANDING_ORDERS_VERSION,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -43,6 +44,10 @@ impl TheHostCaseStore {
 
     fn standing_orders_file_path(&self) -> PathBuf {
         self.path_manager.the_host_standing_orders_file()
+    }
+
+    fn knowledge_file_path(&self) -> PathBuf {
+        self.path_manager.the_host_knowledge_file()
     }
 
     pub(super) async fn load(&self) -> OpenBitFunResult<TheHostCasesFile> {
@@ -138,6 +143,34 @@ impl TheHostCaseStore {
             .save_json("standing_orders", &data, StorageOptions::default())
             .await
     }
+
+    /// Loads the distilled knowledge claims; a missing file reads as empty.
+    pub(super) async fn load_knowledge(&self) -> OpenBitFunResult<Vec<KnowledgeClaim>> {
+        let knowledge_file_path = self.knowledge_file_path();
+        if !knowledge_file_path.exists() {
+            return Ok(Vec::new());
+        }
+
+        let content = fs::read_to_string(&knowledge_file_path)
+            .await
+            .map_err(|error| OpenBitFunError::service(format!("Failed to read file: {}", error)))?;
+
+        parse_knowledge_file_content(&content)
+            .map(|file| file.claims)
+            .map_err(|error| unsupported_knowledge_file(&knowledge_file_path, error))
+    }
+
+    /// Persists the whole claim registry in claim order.
+    pub(super) async fn save_knowledge(&self, claims: &[KnowledgeClaim]) -> OpenBitFunResult<()> {
+        let data = TheHostKnowledgeFile {
+            version: THE_HOST_KNOWLEDGE_VERSION,
+            claims: claims.to_vec(),
+        };
+
+        self.persistence
+            .save_json("knowledge", &data, StorageOptions::default())
+            .await
+    }
 }
 
 fn unsupported_cases_file(cases_file_path: &Path, detail: impl AsRef<str>) -> OpenBitFunError {
@@ -163,6 +196,17 @@ fn unsupported_standing_orders_file(
     OpenBitFunError::config(format!(
         "Unsupported the-host standing orders persistence format in {}: {}. The file was left unchanged; explicit data migration is required",
         standing_orders_file_path.display(),
+        detail.as_ref()
+    ))
+}
+
+fn unsupported_knowledge_file(
+    knowledge_file_path: &Path,
+    detail: impl AsRef<str>,
+) -> OpenBitFunError {
+    OpenBitFunError::config(format!(
+        "Unsupported the-host knowledge persistence format in {}: {}. The file was left unchanged; explicit data migration is required",
+        knowledge_file_path.display(),
         detail.as_ref()
     ))
 }
@@ -214,6 +258,17 @@ pub(super) fn generate_standing_order_id(orders: &HashMap<String, StandingOrder>
         let uuid = uuid::Uuid::new_v4().simple().to_string();
         let id = format!("so_{}", &uuid[..8]);
         if !orders.contains_key(&id) {
+            return id;
+        }
+    }
+}
+
+/// Ensures a knowledge-claim id is unique across the claim registry.
+pub(super) fn generate_claim_id(claims: &[KnowledgeClaim]) -> String {
+    loop {
+        let uuid = uuid::Uuid::new_v4().simple().to_string();
+        let id = format!("claim_{}", &uuid[..8]);
+        if !claims.iter().any(|claim| claim.id == id) {
             return id;
         }
     }
