@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 mod blacklist;
+mod capability;
 mod ci;
 mod closure;
 mod knowledge;
@@ -17,6 +18,7 @@ pub use blacklist::{
     blacklist_deny_rules, default_blacklist_entries, enforced_blacklist_rules,
     matching_blacklist_entry, BLACKLIST_SHELL_ACTION,
 };
+pub use capability::{SkillEnvelope, SkillEval, SkillKind, SkillSlot, SkillTrust};
 pub use ci::{
     classify_main_ci, MainCiCheck, MainCiCheckSummary, MainCiSignal, MainCiState,
     MAIN_CI_DEFAULT_BRANCH, MAIN_CI_MAX_FAILING_CHECKS,
