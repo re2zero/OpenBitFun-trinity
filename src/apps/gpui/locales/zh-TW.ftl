@@ -1666,6 +1666,7 @@ gpui-shell-the-host-audit-desc = 事件即審計：案子域每個動作都落�
 gpui-shell-the-host-audit-cat-blacklist = 黑名單
 gpui-shell-the-host-audit-cat-report = 報備
 gpui-shell-the-host-audit-cat-host = 宿主
+gpui-shell-the-host-audit-cat-permission = 權限
 gpui-shell-the-host-audit-export = 匯出…
 gpui-shell-the-host-audit-exported = 已匯出到
 gpui-shell-the-host-audit-fixture-gate = 範例資料：匯出只對真實帳本生效。

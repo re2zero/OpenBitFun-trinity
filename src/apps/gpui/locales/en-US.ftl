@@ -1683,6 +1683,7 @@ gpui-shell-the-host-audit-desc = Events are the audit: every case-domain action 
 gpui-shell-the-host-audit-cat-blacklist = Blacklist
 gpui-shell-the-host-audit-cat-report = Report
 gpui-shell-the-host-audit-cat-host = Host
+gpui-shell-the-host-audit-cat-permission = Permission
 gpui-shell-the-host-audit-export = Export…
 gpui-shell-the-host-audit-exported = Exported to
 gpui-shell-the-host-audit-fixture-gate = Demo data: export applies to the real ledger.

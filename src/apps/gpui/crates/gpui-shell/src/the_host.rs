@@ -181,6 +181,15 @@ const FIXTURE_SNAPSHOT: &str = r#"{
   ],
   "recentEvents": [
     {
+      "id": "e-16",
+      "caseId": "CASE-0007",
+      "kind": "note",
+      "atMs": 1764417600000,
+      "runId": "run-31",
+      "detail": "permission denied: bash (user-rule)",
+      "identity": { "version": 1, "focusHash": "unhashed" }
+    },
+    {
       "id": "e-15",
       "caseId": "CASE-0007",
       "kind": "note",
@@ -4257,6 +4266,8 @@ const AUDIT_STREAM_LIMIT: usize = 20;
 pub(crate) enum AuditCategory {
     /// A blacklist hit: the hard stop and its audit number.
     Blacklist,
+    /// A permission decision that denied or cancelled a tool call (R5).
+    Permission,
     /// An owner decision ("(by owner)" / "opened by owner"): done, reported.
     Report,
     /// A host-side action (loop transitions, verifier stamps, budget facts).
@@ -4267,6 +4278,7 @@ impl AuditCategory {
     fn label(self, text: &ShellText) -> &str {
         match self {
             AuditCategory::Blacklist => &text.the_host_audit_cat_blacklist,
+            AuditCategory::Permission => &text.the_host_audit_cat_permission,
             AuditCategory::Report => &text.the_host_audit_cat_report,
             AuditCategory::Host => &text.the_host_audit_cat_host,
         }
@@ -4275,6 +4287,7 @@ impl AuditCategory {
     fn tone(self) -> CaseStateTone {
         match self {
             AuditCategory::Blacklist => CaseStateTone::Danger,
+            AuditCategory::Permission => CaseStateTone::Warning,
             AuditCategory::Report => CaseStateTone::Info,
             AuditCategory::Host => CaseStateTone::Muted,
         }
@@ -4283,6 +4296,7 @@ impl AuditCategory {
     fn selector(self) -> &'static str {
         match self {
             AuditCategory::Blacklist => "the-host-audit-cat-blacklist",
+            AuditCategory::Permission => "the-host-audit-cat-permission",
             AuditCategory::Report => "the-host-audit-cat-report",
             AuditCategory::Host => "the-host-audit-cat-host",
         }
@@ -4298,7 +4312,9 @@ fn audit_category(event: &WorkCaseEvent) -> AuditCategory {
         return AuditCategory::Blacklist;
     }
     let detail = event.detail.as_deref().unwrap_or("");
-    if detail.contains("(by owner)") || detail.contains("opened by owner") {
+    if detail.starts_with("permission denied: ") || detail.starts_with("permission cancelled: ") {
+        AuditCategory::Permission
+    } else if detail.contains("(by owner)") || detail.contains("opened by owner") {
         AuditCategory::Report
     } else {
         AuditCategory::Host
@@ -4349,6 +4365,7 @@ fn render_audit_stream(
         .child(export_button);
     for category in [
         AuditCategory::Blacklist,
+        AuditCategory::Permission,
         AuditCategory::Report,
         AuditCategory::Host,
     ] {
@@ -5090,8 +5107,8 @@ mod tests {
         }));
         // The fixture exercises every one of the eight contract event kinds, so
         // the detail timeline has a badge for each without inventing rows
-        // (e-15 seeds the E-batch audit-note lane).
-        assert_eq!(state.snapshot.recent_events.len(), 15);
+        // (e-15 seeds the E-batch audit-note lane, e-16 the R5 permission lane).
+        assert_eq!(state.snapshot.recent_events.len(), 16);
         let kinds: std::collections::BTreeSet<&str> = state
             .snapshot
             .recent_events
@@ -5261,6 +5278,20 @@ mod tests {
             AuditCategory::Blacklist,
             "a blacklist hit is the hard-stop lane even with owner words"
         );
+        for detail in [
+            "permission denied: bash (user-rule)",
+            "permission denied: Write (model)",
+            "permission denied: bash (system)",
+            "permission denied: bash (interactive)",
+            "permission denied: bash (hook)",
+            "permission cancelled: bash",
+        ] {
+            assert_eq!(
+                audit_category(&event(WorkCaseEventKind::Note, Some(detail))),
+                AuditCategory::Permission,
+                "permission facts keep their own lane: {detail}"
+            );
+        }
         for (kind, detail) in [
             (
                 WorkCaseEventKind::Note,
@@ -5295,6 +5326,7 @@ mod tests {
             );
         }
         assert_eq!(AuditCategory::Blacklist.tone(), CaseStateTone::Danger);
+        assert_eq!(AuditCategory::Permission.tone(), CaseStateTone::Warning);
         assert_eq!(AuditCategory::Report.tone(), CaseStateTone::Info);
         assert_eq!(AuditCategory::Host.tone(), CaseStateTone::Muted);
     }
