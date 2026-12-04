@@ -34,7 +34,7 @@ pub use attribution::{
     parse_cron_turn_id, CronTurnAttribution, CronTurnAttributionReport, CronTurnTrigger,
     GreenClosure, TheHostAttributionSubscriber, CRON_TURN_ID_PREFIX,
 };
-pub use audit::audit_blacklist_hit;
+pub use audit::{audit_blacklist_hit, audit_permission_cancelled, audit_permission_denied};
 pub use blacklist::enforced_deny_rules;
 pub use capability::builtin_skill_slots;
 #[cfg(feature = "review-platform")]

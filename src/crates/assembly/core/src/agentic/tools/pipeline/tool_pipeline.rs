@@ -91,6 +91,58 @@ fn persisted_effective_tool_name(
     (wire_tool_name != effective_tool_name).then(|| effective_tool_name.to_string())
 }
 
+/// Stable source tokens of a denied permission decision, carried in the
+/// TheHost audit note detail (`permission denied: <tool> (<source>)`). The
+/// tokens are the persisted audit vocabulary; the ledger pairs them with the
+/// note prefix so the eight event kinds stay unchanged.
+const PERMISSION_SOURCE_USER_RULE: &str = "user-rule";
+const PERMISSION_SOURCE_MODEL: &str = "model";
+const PERMISSION_SOURCE_SYSTEM: &str = "system";
+const PERMISSION_SOURCE_INTERACTIVE: &str = "interactive";
+const PERMISSION_SOURCE_HOOK: &str = "hook";
+
+/// TheHost permission-deny audit bridge. The pipeline compiles without the
+/// ledger feature, so the no-op twin keeps every call site identical.
+#[cfg(feature = "the-host")]
+async fn audit_permission_denied(session_id: &str, tool_name: &str, source: &str) {
+    crate::service::the_host::audit_permission_denied(session_id, tool_name, source).await;
+}
+
+#[cfg(not(feature = "the-host"))]
+async fn audit_permission_denied(_session_id: &str, _tool_name: &str, _source: &str) {}
+
+/// TheHost permission-cancelled audit bridge (no-op without the ledger).
+#[cfg(feature = "the-host")]
+async fn audit_permission_cancelled(session_id: &str, tool_name: &str) {
+    crate::service::the_host::audit_permission_cancelled(session_id, tool_name).await;
+}
+
+#[cfg(not(feature = "the-host"))]
+async fn audit_permission_cancelled(_session_id: &str, _tool_name: &str) {}
+
+/// TheHost blacklist audit bridge; returns whether the enforced blacklist
+/// covered the deny so the caller can skip the permission note.
+#[cfg(feature = "the-host")]
+async fn audit_blacklist_hit(
+    session_id: &str,
+    action: &str,
+    resources: &[String],
+    case_sensitivity: PermissionResourceCaseSensitivity,
+) -> bool {
+    crate::service::the_host::audit_blacklist_hit(session_id, action, resources, case_sensitivity)
+        .await
+}
+
+#[cfg(not(feature = "the-host"))]
+async fn audit_blacklist_hit(
+    _session_id: &str,
+    _action: &str,
+    _resources: &[String],
+    _case_sensitivity: PermissionResourceCaseSensitivity,
+) -> bool {
+    false
+}
+
 #[cfg(feature = "opencode-plugin-host")]
 struct PluginAfterPresentation {
     title: String,
@@ -621,8 +673,17 @@ fn user_rejection_audit_reason(tool_name: &str, feedback: Option<&str>) -> Strin
 #[derive(Debug)]
 enum PermissionExecutionPlan {
     Allowed,
-    Rejected { reason: String },
-    Awaiting(Vec<PendingPermissionReceiver>),
+    Rejected {
+        reason: String,
+    },
+    Awaiting {
+        receivers: Vec<PendingPermissionReceiver>,
+        /// Audit context captured when the plan is created: an interactive
+        /// reply that rejects or cancels lands its TheHost fact from the
+        /// waiting site, after the drafting site's locals are gone.
+        session_id: String,
+        tool_name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1016,17 +1077,24 @@ impl ToolPipeline {
                     None => return Ok(PermissionPlanDraft::Allowed),
                 },
                 PermissionIntentPlan::Denied(intent) => {
-                    // TheHost blacklist audit: when the enforced blacklist
-                    // covers this deny, land a best-effort audit fact. The
-                    // audit observes and never blocks the deny itself.
-                    #[cfg(feature = "the-host")]
-                    crate::service::the_host::audit_blacklist_hit(
+                    // TheHost audit: a blacklist-covered deny lands one
+                    // BlacklistHit event; every other policy deny lands a
+                    // permission note instead. Both observe, never block.
+                    let blacklist_covered = audit_blacklist_hit(
                         &session_id,
                         &intent.action,
                         &intent.resources,
                         case_sensitivity,
                     )
                     .await;
+                    if !blacklist_covered {
+                        audit_permission_denied(
+                            &session_id,
+                            &tool_name,
+                            PERMISSION_SOURCE_USER_RULE,
+                        )
+                        .await;
+                    }
                     return Ok(PermissionPlanDraft::Rejected {
                         reason: format!(
                             "Permission policy denied '{}' for {}",
@@ -1062,6 +1130,8 @@ impl ToolPipeline {
                 let reason = hook_decision.message.unwrap_or_else(|| {
                     format!("A PermissionRequest hook denied the '{tool_name}' tool call.")
                 });
+                // TheHost audit: the PermissionRequest hook denied the call.
+                audit_permission_denied(&session_id, &tool_name, PERMISSION_SOURCE_HOOK).await;
                 return Ok(PermissionPlanDraft::Rejected { reason });
             }
         }
@@ -1330,40 +1400,64 @@ impl ToolPipeline {
         let mut receivers = Vec::with_capacity(requests.len());
         for (index, request) in requests.into_iter().enumerate() {
             let decision = decisions[index].as_ref();
-            let (mut interactive, mut reply, mut source) = match (strategy, decision) {
-                (PermissionApprovalStrategy::ImmediateAllow, _) => {
-                    (false, PermissionReply::Once, PermissionReplySource::ImmediateAllow)
-                }
+            // `deny_source` marks the decisions that deny this request, so
+            // the TheHost audit lands exactly one permission note per deny.
+            let (mut interactive, mut reply, mut source, mut deny_source) =
+                match (strategy, decision) {
+                (PermissionApprovalStrategy::ImmediateAllow, _) => (
+                    false,
+                    PermissionReply::Once,
+                    PermissionReplySource::ImmediateAllow,
+                    None,
+                ),
                 (PermissionApprovalStrategy::Model, Some(decision)) => match decision.outcome {
-                    PermissionDecisionOutcome::Allow => {
-                        (false, PermissionReply::Once, PermissionReplySource::Model)
-                    }
-                    PermissionDecisionOutcome::Deny => (
+                    PermissionDecisionOutcome::Allow => (
                         false,
-                        PermissionReply::Reject {
-                            feedback: Some(if decision.reason_code
-                                == Some(PermissionReasonCode::ProviderError)
-                            {
-                                "Approval provider failed; policy is configured to reject on error"
-                            } else {
-                                "Approval model denied this request"
-                            }
-                            .into()),
-                        },
-                        if decision.reason_code == Some(PermissionReasonCode::ProviderError) {
-                            PermissionReplySource::Model
-                        } else {
-                            PermissionReplySource::ModelDeny
-                        },
+                        PermissionReply::Once,
+                        PermissionReplySource::Model,
+                        None,
                     ),
+                    PermissionDecisionOutcome::Deny => {
+                        let provider_error =
+                            decision.reason_code == Some(PermissionReasonCode::ProviderError);
+                        (
+                            false,
+                            PermissionReply::Reject {
+                                feedback: Some(
+                                    if provider_error {
+                                        "Approval provider failed; policy is configured to reject on error"
+                                    } else {
+                                        "Approval model denied this request"
+                                    }
+                                    .into(),
+                                ),
+                            },
+                            if provider_error {
+                                PermissionReplySource::Model
+                            } else {
+                                PermissionReplySource::ModelDeny
+                            },
+                            Some(if provider_error {
+                                PERMISSION_SOURCE_SYSTEM
+                            } else {
+                                PERMISSION_SOURCE_MODEL
+                            }),
+                        )
+                    }
                     PermissionDecisionOutcome::Ask => match options.permission_approval_on_ask {
-                        PermissionApprovalOnAsk::User => (true, PermissionReply::Once, PermissionReplySource::User),
+                        PermissionApprovalOnAsk::User => (
+                            true,
+                            PermissionReply::Once,
+                            PermissionReplySource::User,
+                            None,
+                        ),
                         PermissionApprovalOnAsk::Reject => (
                             false,
                             PermissionReply::Reject {
                                 feedback: Some("Approval model requested user confirmation; policy is configured to reject it".into()),
                             },
                             PermissionReplySource::ModelAsk,
+                            Some(PERMISSION_SOURCE_MODEL),
                         ),
                     },
                 },
@@ -1373,8 +1467,14 @@ impl ToolPipeline {
                         feedback: Some("Approval provider did not return a decision".into()),
                     },
                     PermissionReplySource::Model,
+                    Some(PERMISSION_SOURCE_SYSTEM),
                 ),
-                _ => (true, PermissionReply::Once, PermissionReplySource::User),
+                _ => (
+                    true,
+                    PermissionReply::Once,
+                    PermissionReplySource::User,
+                    None,
+                ),
             };
             if interactive && !options.permission_user_input_available {
                 interactive = false;
@@ -1388,11 +1488,16 @@ impl ToolPipeline {
                     PermissionApprovalStrategy::Model => PermissionReplySource::ModelAsk,
                     _ => PermissionReplySource::System,
                 };
+                deny_source = Some(PERMISSION_SOURCE_SYSTEM);
                 warn!(
                     "Permission approval requires user confirmation but no mailbox is available: request_id={}, strategy={:?}",
                     request.request_id,
                     strategy
                 );
+            }
+            if let Some(deny_source) = deny_source {
+                audit_permission_denied(&request.session_id, &request.source.identity, deny_source)
+                    .await;
             }
             debug!(
                 "Resolved permission approval: request_id={}, strategy={:?}, outcome={:?}, risk_class={:?}, reason_code={:?}, interactive={}, source={:?}",
@@ -1930,9 +2035,18 @@ impl ToolPipeline {
                             "Permission plan lost its pending receivers for tool task '{task_id}'"
                         ))
                     })?;
+                    let task = self.state_manager.get_task(task_id).ok_or_else(|| {
+                        OpenBitFunError::service(format!(
+                            "Permission plan lost its tool task '{task_id}'"
+                        ))
+                    })?;
                     self.permission_plans.lock().await.insert(
                         task_id.clone(),
-                        PermissionExecutionPlan::Awaiting(receivers),
+                        PermissionExecutionPlan::Awaiting {
+                            receivers,
+                            session_id: task.context.session_id.clone(),
+                            tool_name: task.effective_tool_name().to_string(),
+                        },
                     );
                 }
             }
@@ -1977,12 +2091,16 @@ impl ToolPipeline {
         plan: PermissionExecutionPlan,
         cancellation_token: &CancellationToken,
     ) -> OpenBitFunResult<PermissionAuthorization> {
-        let receivers = match plan {
+        let (receivers, session_id, tool_name) = match plan {
             PermissionExecutionPlan::Allowed => return Ok(PermissionAuthorization::Allowed),
             PermissionExecutionPlan::Rejected { reason } => {
                 return Ok(PermissionAuthorization::PolicyDenied { reason });
             }
-            PermissionExecutionPlan::Awaiting(receivers) => receivers,
+            PermissionExecutionPlan::Awaiting {
+                receivers,
+                session_id,
+                tool_name,
+            } => (receivers, session_id, tool_name),
         };
 
         let mut updated_input = serde_json::Map::new();
@@ -2029,6 +2147,9 @@ impl ToolPipeline {
                     let feedback = feedback
                         .map(|feedback| feedback.trim().to_string())
                         .filter(|feedback| !feedback.is_empty());
+                    // TheHost audit: the user rejected the interactive prompt.
+                    audit_permission_denied(&session_id, &tool_name, PERMISSION_SOURCE_INTERACTIVE)
+                        .await;
                     return Ok(PermissionAuthorization::UserRejected { feedback });
                 }
                 PermissionWaitOutcome::Cancelled { reason } => {
@@ -2039,6 +2160,8 @@ impl ToolPipeline {
                         "Another permission request for this tool was cancelled".to_string(),
                     )
                     .await;
+                    // TheHost audit: the interactive request was cancelled.
+                    audit_permission_cancelled(&session_id, &tool_name).await;
                     return Err(OpenBitFunError::Cancelled(reason));
                 }
             }
@@ -2121,7 +2244,7 @@ impl ToolPipeline {
             let Some(plan) = self.permission_plans.lock().await.remove(task_id) else {
                 continue;
             };
-            if let PermissionExecutionPlan::Awaiting(receivers) = plan {
+            if let PermissionExecutionPlan::Awaiting { receivers, .. } = plan {
                 self.cancel_permission_request_ids(
                     receivers
                         .into_iter()
@@ -2175,16 +2298,19 @@ impl ToolPipeline {
                             PermissionApprovalStrategy::Interactive;
                     }
                 }
-                PermissionExecutionPlan::Awaiting(
-                    self.register_permission_requests(
-                        requests,
-                        std::slice::from_ref(task),
-                        &task.context.dialog_turn_id,
-                        &approval_options,
-                        cancellation_token,
-                    )
-                    .await?,
-                )
+                PermissionExecutionPlan::Awaiting {
+                    receivers: self
+                        .register_permission_requests(
+                            requests,
+                            std::slice::from_ref(task),
+                            &task.context.dialog_turn_id,
+                            &approval_options,
+                            cancellation_token,
+                        )
+                        .await?,
+                    session_id: task.context.session_id.clone(),
+                    tool_name: task.effective_tool_name().to_string(),
+                }
             }
         };
 
@@ -6078,6 +6204,53 @@ mod tests {
                 "The user rejected this tool call with the following instruction: \"Use a read-only path\". Do not retry it unless the user explicitly asks you to. If you cannot complete the task without running this tool call, stop and ask the user how to proceed."
             )
         );
+    }
+
+    /// The waiting plan carries the run and tool of its request, so a reject
+    /// or cancel that arrives after drafting can still land a TheHost note.
+    #[tokio::test]
+    async fn the_host_interactive_permission_plan_captures_run_and_tool_for_late_audit() {
+        let store = Arc::new(MemoryPermissionStore::default());
+        let manager = permission_test_manager(Arc::clone(&store));
+        let pipeline = test_tool_pipeline().with_permission_request_manager(Arc::clone(&manager));
+        let calls = Arc::new(AtomicUsize::new(0));
+        register_v2_file_test_tool(
+            &pipeline,
+            vec![PermissionIntent::new(
+                "edit",
+                vec!["src/main.rs".to_string()],
+            )],
+            Arc::clone(&calls),
+        )
+        .await;
+        let task = ToolTask::new(
+            test_tool_call("capture-audit-context", "Write"),
+            permission_test_context(),
+            ToolExecutionOptions::default(),
+        );
+        let task_id = pipeline.state_manager.create_task(task).await;
+
+        pipeline
+            .prepare_permission_plans(std::slice::from_ref(&task_id))
+            .await
+            .expect("prepare permission plan");
+
+        let plans = pipeline.permission_plans.lock().await;
+        match plans.get(&task_id) {
+            Some(PermissionExecutionPlan::Awaiting {
+                session_id,
+                tool_name,
+                receivers,
+            }) => {
+                assert_eq!(session_id, "session_1");
+                assert_eq!(tool_name, "Write");
+                assert!(
+                    !receivers.is_empty(),
+                    "the awaiting plan owns the pending receivers"
+                );
+            }
+            other => panic!("expected an awaiting permission plan, got {other:?}"),
+        }
     }
 
     #[tokio::test]

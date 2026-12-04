@@ -1128,6 +1128,11 @@ pub(super) const STANDING_ORDER_CREATED_NOTE_PREFIX: &str = "standing order crea
 pub(super) const STANDING_ORDER_REMOVED_NOTE_PREFIX: &str = "standing order removed: job ";
 pub(super) const NEXT_ACTION_SET_NOTE_PREFIX: &str = "next action set: ";
 pub(super) const WORK_ITEM_ADDED_NOTE_PREFIX: &str = "work item added: ";
+/// Permission decisions that denied a tool call (R5). The source of the deny
+/// is encoded in the detail; blacklist-covered denies keep their dedicated
+/// `blacklist_hit` event and never land this note.
+pub(super) const PERMISSION_DENIED_NOTE_PREFIX: &str = "permission denied: ";
+pub(super) const PERMISSION_CANCELLED_NOTE_PREFIX: &str = "permission cancelled: ";
 
 /// Whether a ledger note detail is an audit/advisory fact rather than
 /// distillable knowledge. Producers and the distillation rule share this
@@ -1138,6 +1143,8 @@ pub(super) fn is_audit_note_detail(detail: &str) -> bool {
         || detail.starts_with(STANDING_ORDER_REMOVED_NOTE_PREFIX)
         || detail.starts_with(NEXT_ACTION_SET_NOTE_PREFIX)
         || detail.starts_with(WORK_ITEM_ADDED_NOTE_PREFIX)
+        || detail.starts_with(PERMISSION_DENIED_NOTE_PREFIX)
+        || detail.starts_with(PERMISSION_CANCELLED_NOTE_PREFIX)
 }
 
 /// Budget fact notes whose latest instance is the dedupe anchor for
