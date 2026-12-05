@@ -592,7 +592,7 @@ pub(super) fn question_footer(
         .justify_end()
         .gap_2()
         .child(
-            Button::new("question-cancel")
+            ShellButton::new("question-cancel")
                 .label(text.question_cancel.clone())
                 .with_variant(ButtonVariant::Ghost)
                 .on_click({
@@ -603,7 +603,7 @@ pub(super) fn question_footer(
                 }),
         )
         .child(
-            Button::new("question-submit")
+            ShellButton::new("question-submit")
                 .label(text.question_submit.clone())
                 .with_variant(ButtonVariant::Primary)
                 .disabled(!item.is_answered())
@@ -733,7 +733,7 @@ pub(super) fn permission_footer(
         .justify_end()
         .gap_2()
         .child(
-            Button::new("permission-deny")
+            ShellButton::new("permission-deny")
                 .label(text.permission_deny.clone())
                 .with_variant(ButtonVariant::Danger)
                 .on_click({
@@ -744,7 +744,7 @@ pub(super) fn permission_footer(
                 }),
         )
         .child(
-            Button::new("permission-always")
+            ShellButton::new("permission-always")
                 .label(text.permission_allow_always.clone())
                 .on_click({
                     let on_reply = on_reply.clone();
@@ -754,7 +754,7 @@ pub(super) fn permission_footer(
                 }),
         )
         .child(
-            Button::new("permission-once")
+            ShellButton::new("permission-once")
                 .label(text.permission_allow_once.clone())
                 .with_variant(ButtonVariant::Primary)
                 .on_click(move |_, _, _| {

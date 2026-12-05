@@ -402,7 +402,7 @@ pub(super) fn render_tool_row(
             let view = fork.view.clone();
             let path = title.clone();
             header = header.child(
-                Button::new(SharedString::from(format!("{}-open", card.key)))
+                ShellButton::new(SharedString::from(format!("{}-open", card.key)))
                     .debug_selector(|| "tool-row-open".to_string())
                     .icon(IconName::ArrowUpRight)
                     .xsmall()
@@ -425,7 +425,7 @@ pub(super) fn render_tool_row(
         let copied = markdown::tool_row_copied(card.key.as_ref(), cx);
         let copy_key = card.key.clone();
         header = header.child(
-            Button::new(SharedString::from(format!("{}-copy", card.key)))
+            ShellButton::new(SharedString::from(format!("{}-copy", card.key)))
                 .debug_selector(|| "tool-row-copy".to_string())
                 .icon(if copied {
                     IconName::Check
@@ -463,7 +463,7 @@ pub(super) fn render_tool_row(
         let label = text.subagent_open.clone();
         row = row.child(
             div().flex().justify_end().child(
-                Button::new(SharedString::from(format!("{}-view-run", card.key)))
+                ShellButton::new(SharedString::from(format!("{}-view-run", card.key)))
                     .label(label)
                     .small()
                     .with_variant(ButtonVariant::Ghost)
@@ -753,7 +753,7 @@ pub(super) fn render_agent_card(
         let label = text.subagent_open.clone();
         row = row.child(
             div().flex().justify_end().child(
-                Button::new(SharedString::from(format!("{}-view-run", card.key)))
+                ShellButton::new(SharedString::from(format!("{}-view-run", card.key)))
                     .label(label)
                     .small()
                     .with_variant(ButtonVariant::Ghost)
@@ -851,7 +851,7 @@ pub(super) fn render_agent_row(
         let label = text.subagent_open.clone();
         row = row.child(
             div().flex().justify_end().child(
-                Button::new(SharedString::from(format!("{}-view-run", card.key)))
+                ShellButton::new(SharedString::from(format!("{}-view-run", card.key)))
                     .label(label)
                     .small()
                     .with_variant(ButtonVariant::Ghost)

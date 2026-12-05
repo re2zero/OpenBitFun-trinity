@@ -566,7 +566,7 @@ impl SidebarItem for SidebarEntry {
                     // (this gpui has no parent-hover-gated children). Button
                     // presses stop propagation, so neither triggers the fold.
                     .child(
-                        Button::new(SharedString::from(format!(
+                        ShellButton::new(SharedString::from(format!(
                             "session-group-new-{}",
                             group.clone().unwrap_or_else(|| "current".to_string())
                         )))

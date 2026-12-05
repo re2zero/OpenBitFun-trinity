@@ -19,16 +19,16 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme, Icon, Sizable};
 use gpui_kit::InteractiveElement as _;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::text::TextView;
+use gpui_kit::component::{ActiveTheme, Icon};
 use gpui_kit::{
-    div, img, list, prelude::*, px, App, Context, Entity, FontStyle, FontWeight, HighlightStyle,
-    Hsla, Image, ImageFormat, IntoElement, ListAlignment, ListOffset, ListState, Render, Rgba,
-    SharedString, StyledText, TextStyle, Window,
+    App, Context, Entity, FontStyle, FontWeight, HighlightStyle, Hsla, Image, ImageFormat,
+    IntoElement, ListAlignment, ListOffset, ListState, Render, Rgba, SharedString, StyledText,
+    TextStyle, Window, div, img, list, prelude::*, px,
 };
 use openbitfun_core::service::filesystem::{FileSystemService, FileTreeNode};
 use syntect::easy::HighlightLines;
@@ -37,6 +37,8 @@ use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
 use gpui_foundation::i18n::{self, ShellText};
+
+use crate::dtk_controls::{ShellButton, line_edit};
 
 /// Upper bound for text viewed in the shell (1 MiB). Larger files are read
 /// only up to this many bytes and flagged truncated; the service itself has
@@ -813,7 +815,7 @@ impl FilesPage {
         } else {
             self.root_name.clone()
         };
-        let reload = Button::new("files-reload")
+        let reload = ShellButton::new("files-reload")
             .icon(IconName::RefreshCw)
             .small()
             .with_variant(ButtonVariant::Ghost)
@@ -847,7 +849,7 @@ impl FilesPage {
                     .gap_1()
                     .px_3()
                     .pb_3()
-                    .child(Input::new(filter))
+                    .child(line_edit(filter, cx))
                     .child(self.render_tree(this, text, cx)),
             )
     }
@@ -1410,6 +1412,9 @@ mod tests {
     fn page_renders_tree_and_code_viewer(cx: &mut gpui_kit::TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
+            // The filter box and reload action render DTK controls; bootstrap
+            // the DTK globals like the shell boot order does.
+            gpui_foundation::dtk_support::init(cx);
             cx.set_global(gpui_foundation::i18n::fallback_text(
                 openbitfun_core::service::i18n::LocaleId::EnUS,
             ));
@@ -1473,6 +1478,9 @@ mod tests {
     fn page_renders_viewer_empty_state(cx: &mut gpui_kit::TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
+            // The filter box and reload action render DTK controls; bootstrap
+            // the DTK globals like the shell boot order does.
+            gpui_foundation::dtk_support::init(cx);
             cx.set_global(gpui_foundation::i18n::fallback_text(
                 openbitfun_core::service::i18n::LocaleId::EnUS,
             ));

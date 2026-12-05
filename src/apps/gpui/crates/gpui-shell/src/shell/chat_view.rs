@@ -358,11 +358,14 @@ pub(super) fn render_chat_item(
                             let session_id = fork.session_id.clone();
                             let body = body.clone();
                             this.child(
-                                Button::new(SharedString::from(format!("failed-continue-{row}")))
-                                    .label(continue_label)
-                                    .small()
-                                    .with_variant(ButtonVariant::Secondary)
-                                    .on_click(move |_, _window, cx| {
+                                ShellButton::new(SharedString::from(format!(
+                                    "failed-continue-{row}"
+                                )))
+                                .label(continue_label)
+                                .small()
+                                .with_variant(ButtonVariant::Secondary)
+                                .on_click(
+                                    move |_, _window, cx| {
                                         let _ = view.update(cx, |shell, cx| {
                                             shell.prefill_composer(body.clone(), cx);
                                             if let Some(chat) = shell.chat_mut_for(&session_id) {
@@ -372,7 +375,8 @@ pub(super) fn render_chat_item(
                                             }
                                             cx.notify();
                                         });
-                                    }),
+                                    },
+                                ),
                             )
                         }),
                 );
@@ -634,7 +638,7 @@ pub(super) fn turn_footer(
     }
     let view = fork.view.clone();
     actions = actions.child(
-        Button::new(ElementId::Name(format!("turn-snapshot-{row}").into()))
+        ShellButton::new(ElementId::Name(format!("turn-snapshot-{row}").into()))
             .icon(IconName::Archive)
             .small()
             .with_variant(ButtonVariant::Ghost)

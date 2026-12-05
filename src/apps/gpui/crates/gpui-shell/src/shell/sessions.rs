@@ -115,7 +115,7 @@ pub(super) fn session_section_header_row(
                 // Grouping toggle (web WorkspaceSessionGroupingToggle):
                 // grouped tree ↔ one flat list of every workspace.
                 .child(
-                    Button::new(SharedString::from(format!("{}-view-toggle", id)))
+                    ShellButton::new(SharedString::from(format!("{}-view-toggle", id)))
                         .icon(if session_list.flat {
                             IconName::List
                         } else {
@@ -157,7 +157,7 @@ pub(super) fn session_section_header_row(
                         }),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("{}-new", id)))
+                    ShellButton::new(SharedString::from(format!("{}-new", id)))
                         .icon(IconName::Plus)
                         .small()
                         .with_variant(ButtonVariant::Ghost)
@@ -169,7 +169,7 @@ pub(super) fn session_section_header_row(
                         }),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("{}-archived", id)))
+                    ShellButton::new(SharedString::from(format!("{}-archived", id)))
                         .icon(IconName::Archive)
                         .small()
                         .with_variant(if archived_on {
@@ -188,7 +188,7 @@ pub(super) fn session_section_header_row(
                         }),
                 )
                 .child(
-                    Button::new(SharedString::from(format!("{}-reload", id)))
+                    ShellButton::new(SharedString::from(format!("{}-reload", id)))
                         .icon(IconName::RefreshCw)
                         .small()
                         .with_variant(ButtonVariant::Ghost)
@@ -1107,8 +1107,8 @@ impl ShellWindow {
         &self,
         text: &ShellText,
         cx: &mut Context<Self>,
-    ) -> Button {
-        Button::new("sidebar-settings")
+    ) -> ShellButton {
+        ShellButton::new("sidebar-settings")
             .icon(IconName::Settings)
             .small()
             .with_variant(active_variant_settings(&self.tabs))

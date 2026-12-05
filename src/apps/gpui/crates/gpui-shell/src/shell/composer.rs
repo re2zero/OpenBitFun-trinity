@@ -309,7 +309,7 @@ impl ShellWindow {
     ) -> gpui_kit::AnyElement {
         let view = cx.entity().downgrade();
         let id = item.id.clone();
-        let remove = Button::new(ElementId::Name(
+        let remove = ShellButton::new(ElementId::Name(
             format!("attachment-remove-{}", item.id).into(),
         ))
         .icon(IconName::X)
@@ -430,7 +430,7 @@ impl ShellWindow {
                     .build(window, cx)
                 })
                 .child(
-                    Button::new("chat-stop")
+                    ShellButton::new("chat-stop")
                         .icon(IconName::Square)
                         .with_variant(ButtonVariant::Danger)
                         .rounded(ButtonRounded::Size(px(999.)))
@@ -448,7 +448,7 @@ impl ShellWindow {
                 .into_any_element()
         } else {
             // Web send shape: a round primary button holding an up arrow.
-            Button::new("chat-send")
+            ShellButton::new("chat-send")
                 .icon(IconName::ArrowUp)
                 .with_variant(ButtonVariant::Primary)
                 .rounded(ButtonRounded::Size(px(999.)))
@@ -544,7 +544,7 @@ impl ShellWindow {
                     .when_some(strip, |this, strip| this.child(strip))
                     .child(
                         div().flex().flex_row().child(
-                            Textarea::new(&self.draft)
+                            text_edit(&self.draft, cx)
                                 .appearance(false)
                                 .flex_1()
                                 .h(px(COMPOSER_HEIGHT))

@@ -6,6 +6,7 @@
 // The subtree therefore opts out of unused-import noise here.
 #![allow(unused_imports)]
 
+use crate::dtk_controls::{ShellButton, line_edit, text_edit};
 use crate::{markdown, runtime, settings};
 use gpui_foundation::{dtk_support, i18n, theme};
 
@@ -2585,7 +2586,7 @@ impl Render for ShellWindow {
             Some(TabKind::Scene(SceneId::Extensions)) => {
                 let open_acp = {
                     let shell = cx.entity().downgrade();
-                    Button::new("extensions-open-acp")
+                    ShellButton::new("extensions-open-acp")
                         .debug_selector(|| "extensions-open-acp".to_string())
                         .label(text.extensions_open_acp.clone())
                         .small()
@@ -2798,7 +2799,7 @@ impl Render for ShellWindow {
                         .items_center()
                         .px(px(7.))
                         .child(
-                            Button::new("sidebar-expand")
+                            ShellButton::new("sidebar-expand")
                                 .icon(IconName::PanelLeft)
                                 .small()
                                 .with_variant(ButtonVariant::Ghost)

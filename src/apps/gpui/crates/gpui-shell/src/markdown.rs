@@ -19,14 +19,13 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::text::CodeBlock;
-use gpui_kit::component::button::ButtonVariants as _;
-use gpui_kit::component::{ActiveTheme, Sizable as _};
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
-    div, prelude::*, App, ClipboardItem, FontStyle, FontWeight, Global, HighlightStyle,
-    SharedString,
+    App, ClipboardItem, FontStyle, FontWeight, Global, HighlightStyle, SharedString, div,
+    prelude::*,
 };
 
-use gpui_foundation::highlight::{code_block_highlighter, HighlightFlavor};
+use gpui_foundation::highlight::{HighlightFlavor, code_block_highlighter};
 
 /// How long the copy action keeps its check mark (web `CopyButton` resets to
 /// the copy glyph after 2000ms).
@@ -294,7 +293,7 @@ pub(crate) fn code_block_toolbar(
                 .child(label),
         )
         .child(
-            gpui_kit::component::button::Button::new("copy")
+            crate::dtk_controls::ShellButton::new("copy")
                 .icon(if copied {
                     gpui_kit::assets::IconName::Check
                 } else {

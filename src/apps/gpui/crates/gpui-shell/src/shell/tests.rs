@@ -923,7 +923,12 @@ fn stress_entries(rounds: usize) -> Vec<ChatEntry> {
 
 #[gpui_kit::test]
 fn transcript_list_renders_visible_range_only(cx: &mut gpui_kit::TestAppContext) {
-    cx.update(|cx| gpui_kit::init(cx));
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        // The turn meta rows carry DTK hover tooltips and the footer buttons
+        // DTK controls; bootstrap the DTK globals like the shell boot order.
+        gpui_foundation::dtk_support::init(cx);
+    });
 
     const ROUNDS: usize = 500;
     let entries = Rc::new(stress_entries(ROUNDS));
@@ -1850,8 +1855,8 @@ fn stop_tooltip_releases_with_the_button_when_the_turn_settles(cx: &mut gpui_kit
         .expect("the running turn shows the stop button");
     assert_eq!(
         anchor.size,
-        size(px(32.), px(32.)),
-        "the tooltip anchor is exactly the icon button's box"
+        size(px(36.), px(36.)),
+        "the tooltip anchor is exactly the icon button's box (DTK icon button truth, G-2)"
     );
 
     // The pointer comes to rest on the stop button and the tooltip shows

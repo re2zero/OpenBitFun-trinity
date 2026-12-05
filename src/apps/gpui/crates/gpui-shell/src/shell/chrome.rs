@@ -4,6 +4,8 @@
 
 use super::*;
 
+use crate::dtk_controls::{ShellButton, text_edit};
+
 impl ShellWindow {
     /// The scene top bar (web `SceneTopBar`, the desktop's right 45px chrome
     /// row): the tab strip leads — horizontally scrollable, so a full strip
@@ -107,7 +109,7 @@ impl ShellWindow {
                             .child(SharedString::from(label)),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("top-tab-close-{index}")))
+                        ShellButton::new(SharedString::from(format!("top-tab-close-{index}")))
                             .icon(IconName::X)
                             .small()
                             .with_variant(ButtonVariant::Ghost)
@@ -175,7 +177,7 @@ impl ShellWindow {
                 } else {
                     ButtonVariant::Ghost
                 };
-                Button::new("top-bar-terminal")
+                ShellButton::new("top-bar-terminal")
                     .icon(IconName::SquareTerminal)
                     .small()
                     .with_variant(terminal_variant)
@@ -189,7 +191,7 @@ impl ShellWindow {
                 bar.child(self.render_usage_button(cx))
                     .child(self.render_quick_actions_menu(text, cx))
                     .child(
-                        Button::new("top-bar-resource-panel")
+                        ShellButton::new("top-bar-resource-panel")
                             .icon(panel_icon)
                             .small()
                             .with_variant(ButtonVariant::Ghost)
@@ -352,7 +354,7 @@ impl ShellWindow {
                 .flex_shrink_0()
                 .when(supported.minimize, |this| {
                     this.child(
-                        Button::new("window-minimize")
+                        ShellButton::new("window-minimize")
                             .icon(IconName::Minus)
                             .small()
                             .with_variant(ButtonVariant::Ghost)
@@ -361,7 +363,7 @@ impl ShellWindow {
                 })
                 .when(supported.maximize, |this| {
                     this.child(
-                        Button::new("window-zoom")
+                        ShellButton::new("window-zoom")
                             .icon(if maximized {
                                 IconName::Copy
                             } else {
@@ -373,7 +375,7 @@ impl ShellWindow {
                     )
                 })
                 .child(
-                    Button::new("window-close")
+                    ShellButton::new("window-close")
                         .icon(IconName::X)
                         .small()
                         .with_variant(ButtonVariant::Ghost)
@@ -411,7 +413,7 @@ impl ShellWindow {
             .px_2()
             .on_double_click(|_, window, _| window.zoom_window())
             .child(
-                Button::new("sidebar-toggle")
+                ShellButton::new("sidebar-toggle")
                     .icon(IconName::PanelLeftClose)
                     .small()
                     .with_variant(ButtonVariant::Ghost)
@@ -430,7 +432,7 @@ impl ShellWindow {
             // The desktop NavBar arrows: tab-activation history (scene and
             // session tabs alike, entries keyed by kind so closes survive).
             .child(
-                Button::new("nav-back")
+                ShellButton::new("nav-back")
                     .icon(IconName::ArrowLeft)
                     .small()
                     .with_variant(ButtonVariant::Ghost)
@@ -442,7 +444,7 @@ impl ShellWindow {
                     })),
             )
             .child(
-                Button::new("nav-forward")
+                ShellButton::new("nav-forward")
                     .icon(IconName::ArrowRight)
                     .small()
                     .with_variant(ButtonVariant::Ghost)
@@ -604,7 +606,7 @@ impl ShellWindow {
             // live cwd, so this is where the shell started the terminal).
             if let Some(directory) = tab.directory.clone() {
                 tab_entry = tab_entry.child(
-                    Button::new(SharedString::from(format!("terminal-tab-reveal-{index}")))
+                    ShellButton::new(SharedString::from(format!("terminal-tab-reveal-{index}")))
                         .debug_selector(move || format!("terminal-tab-reveal-{index}"))
                         .icon(IconName::FolderOpen)
                         .xsmall()
@@ -674,7 +676,7 @@ impl ShellWindow {
                         )
                     })
                     .child(
-                        Button::new("terminal-close")
+                        ShellButton::new("terminal-close")
                             .icon(IconName::X)
                             .small()
                             .with_variant(ButtonVariant::Ghost)
@@ -865,7 +867,7 @@ impl ShellWindow {
                     .items_center()
                     .gap_0p5()
                     .child(
-                        Button::new("resource-panel-maximize")
+                        ShellButton::new("resource-panel-maximize")
                             .icon(maximize_icon)
                             .small()
                             .with_variant(ButtonVariant::Ghost)
@@ -875,7 +877,7 @@ impl ShellWindow {
                             })),
                     )
                     .child(
-                        Button::new("resource-panel-swap")
+                        ShellButton::new("resource-panel-swap")
                             .icon(IconName::Replace)
                             .small()
                             .with_variant(ButtonVariant::Ghost)
@@ -887,7 +889,7 @@ impl ShellWindow {
                     // The case rail has no full-page form: no pop-out button.
                     .when(kind.scene().is_some(), |actions| {
                         actions.child(
-                            Button::new("resource-panel-pop-out")
+                            ShellButton::new("resource-panel-pop-out")
                                 .icon(IconName::ExternalLink)
                                 .small()
                                 .with_variant(ButtonVariant::Ghost)
@@ -898,7 +900,7 @@ impl ShellWindow {
                         )
                     })
                     .child(
-                        Button::new("resource-panel-close")
+                        ShellButton::new("resource-panel-close")
                             .icon(IconName::X)
                             .small()
                             .with_variant(ButtonVariant::Ghost)
@@ -949,7 +951,7 @@ impl ShellWindow {
         let tx = self.event_tx.clone();
         // The welcome card shares the session composer's round send button
         // (web WelcomeScene: one primary circle with an up arrow).
-        let send = Button::new("welcome-send")
+        let send = ShellButton::new("welcome-send")
             .icon(IconName::ArrowUp)
             .with_variant(ButtonVariant::Primary)
             .rounded(ButtonRounded::Size(px(999.)))
@@ -1009,7 +1011,7 @@ impl ShellWindow {
                     .shadow_sm()
                     .p_2()
                     .child(
-                        Textarea::new(&self.draft)
+                        text_edit(&self.draft, cx)
                             .appearance(false)
                             .flex_1()
                             .h(px(COMPOSER_HEIGHT)),
@@ -1071,7 +1073,7 @@ impl ShellWindow {
                             .child(label),
                     )
                     .child(
-                        Button::new("chat-child-back")
+                        ShellButton::new("chat-child-back")
                             .label(back_label)
                             .small()
                             .with_variant(ButtonVariant::Ghost)
@@ -1199,7 +1201,7 @@ impl ShellWindow {
 
         let open_case_id = case.id.clone();
         title_row = title_row.child(
-            Button::new("the-host-run-open-case")
+            ShellButton::new("the-host-run-open-case")
                 .debug_selector(|| "the-host-run-open-case".to_string())
                 .label(text.the_host_run_open_case.clone())
                 .small()
@@ -1216,7 +1218,7 @@ impl ShellWindow {
         // right resource panel (the shell's established right rail).
         let rail_open = self.resource_panel == Some(ResourcePanelKind::Case);
         title_row = title_row.child(
-            Button::new("the-host-run-rail-toggle")
+            ShellButton::new("the-host-run-rail-toggle")
                 .debug_selector(|| "the-host-run-rail-toggle".to_string())
                 .icon(if rail_open {
                     IconName::PanelRightClose
@@ -1782,7 +1784,7 @@ impl ShellWindow {
         let session_id = chat.session_id.clone();
         let tx = self.event_tx.clone();
         let text = i18n::current(cx);
-        Button::new("session-usage")
+        ShellButton::new("session-usage")
             .icon(IconName::ChartPie)
             .small()
             .with_variant(ButtonVariant::Ghost)

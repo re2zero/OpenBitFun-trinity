@@ -16,15 +16,13 @@ use chrono::{
 };
 use chrono_tz::Tz;
 use cron::Schedule as CronExpr;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::input::{Input, Textarea};
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, StyledExt as _, WindowExt};
 use gpui_kit::InteractiveElement as _;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, StyledExt as _, WindowExt};
 use gpui_kit::{
-    div, prelude::*, px, Anchor, App, ClickEvent, FontWeight, IntoElement, SharedString,
-    WeakEntity, Window,
+    Anchor, App, ClickEvent, FontWeight, IntoElement, SharedString, WeakEntity, Window, div,
+    prelude::*, px,
 };
 use openbitfun_core::service::cron::{
     CreateCronJobRequest, CronJob, CronJobPayload, CronJobTarget, CronLaunchSpec, CronSchedule,
@@ -32,8 +30,9 @@ use openbitfun_core::service::cron::{
 };
 use tokio::sync::mpsc;
 
+use crate::dtk_controls::{ShellButton, ShellSwitch, line_edit, text_edit};
 use crate::runtime::{self, RuntimeEvent};
-use crate::shell::{scene_card, scene_card_head, scene_card_row, ShellWindow};
+use crate::shell::{ShellWindow, scene_card, scene_card_head, scene_card_row};
 use gpui_foundation::i18n::ShellText;
 
 /// State of the task board; lives on the shell window and is updated only
@@ -1069,7 +1068,7 @@ pub(crate) fn render_page(
                 .items_center()
                 .gap_2()
                 .child(
-                    Button::new("tasks-new")
+                    ShellButton::new("tasks-new")
                         .label(text.tasks_new.clone())
                         .small()
                         .with_variant(ButtonVariant::Primary)
@@ -1078,7 +1077,7 @@ pub(crate) fn render_page(
                         }),
                 )
                 .child(
-                    Button::new("tasks-reload")
+                    ShellButton::new("tasks-reload")
                         .icon(gpui_kit::assets::IconName::RefreshCw)
                         .small()
                         .with_variant(ButtonVariant::Ghost)
@@ -1124,7 +1123,7 @@ pub(crate) fn render_page(
     if state.jobs.is_empty() {
         let empty_view = view.clone();
         let empty_tx = tx.clone();
-        let action = Button::new("tasks-new-empty")
+        let action = ShellButton::new("tasks-new-empty")
             .label(text.tasks_new.clone())
             .small()
             .with_variant(ButtonVariant::Primary)
@@ -1255,7 +1254,7 @@ fn render_month_calendar(
         .items_center()
         .gap_2()
         .child(
-            Button::new("tasks-cal-prev")
+            ShellButton::new("tasks-cal-prev")
                 .icon(gpui_kit::assets::IconName::ChevronLeft)
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -1284,7 +1283,7 @@ fn render_month_calendar(
                 ),
         )
         .child(
-            Button::new("tasks-cal-next")
+            ShellButton::new("tasks-cal-next")
                 .icon(gpui_kit::assets::IconName::ChevronRight)
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -1299,7 +1298,7 @@ fn render_month_calendar(
                 }),
         )
         .child(
-            Button::new("tasks-cal-today")
+            ShellButton::new("tasks-cal-today")
                 .label(text.tasks_cal_today.clone())
                 .small()
                 .with_variant(ButtonVariant::Secondary)
@@ -1506,7 +1505,7 @@ fn render_day_detail(
 
     // The card head is the shared scene-card shape; the web panel's clear
     // action rides in the extra lane.
-    let clear = Button::new("tasks-day-clear")
+    let clear = ShellButton::new("tasks-day-clear")
         .label(text.tasks_day_clear.clone())
         .small()
         .with_variant(ButtonVariant::Ghost)
@@ -1779,7 +1778,7 @@ fn render_job_row(
         .items_center()
         .gap_1()
         .child(
-            Switch::new(SharedString::from(format!("task-toggle-{row_id}")))
+            ShellSwitch::new(SharedString::from(format!("task-toggle-{row_id}")))
                 .checked(job.enabled)
                 .on_click(move |checked: &bool, _window, cx| {
                     cx.stop_propagation();
@@ -1793,7 +1792,7 @@ fn render_job_row(
                 }),
         )
         .child(
-            Button::new(SharedString::from(format!("task-run-{row_id}")))
+            ShellButton::new(SharedString::from(format!("task-run-{row_id}")))
                 .icon(gpui_kit::assets::IconName::Play)
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -1806,7 +1805,7 @@ fn render_job_row(
                 }),
         )
         .child(
-            Button::new(SharedString::from(format!("task-edit-{row_id}")))
+            ShellButton::new(SharedString::from(format!("task-edit-{row_id}")))
                 .icon(gpui_kit::assets::IconName::Pencil)
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -1823,7 +1822,7 @@ fn render_job_row(
                 }),
         )
         .child(
-            Button::new(SharedString::from(format!("task-delete-{row_id}")))
+            ShellButton::new(SharedString::from(format!("task-delete-{row_id}")))
                 .icon(gpui_kit::assets::IconName::Trash)
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -1987,13 +1986,13 @@ fn open_delete_confirm(
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("task-delete-cancel")
+                    ShellButton::new("task-delete-cancel")
                         .label(text.session_action_cancel.clone())
                         .with_variant(ButtonVariant::Ghost)
                         .on_click(cancel.clone()),
                 )
                 .child(
-                    Button::new("task-delete-accept")
+                    ShellButton::new("task-delete-accept")
                         .label(text.session_delete.clone())
                         .with_variant(ButtonVariant::Danger)
                         .on_click(confirm.clone()),
@@ -2053,7 +2052,7 @@ fn task_choice_button(
     view: WeakEntity<ShellWindow>,
     select: impl Fn(&mut ShellWindow) + 'static,
 ) -> gpui_kit::AnyElement {
-    Button::new(id)
+    ShellButton::new(id)
         .label(label)
         .small()
         .with_variant(if active {
@@ -2347,12 +2346,12 @@ pub(crate) fn open_task_editor(
             .child(tasks_editor_field(
                 &text.tasks_editor_name,
                 label_color,
-                Input::new(&name_input),
+                line_edit(&name_input, cx),
             ))
             .child(tasks_editor_field(
                 &text.tasks_editor_prompt,
                 label_color,
-                Textarea::new(&prompt_input),
+                text_edit(&prompt_input, cx),
             ))
             .child(tasks_editor_field(
                 &text.tasks_editor_schedule,
@@ -2366,7 +2365,7 @@ pub(crate) fn open_task_editor(
                     .child(tasks_editor_field(
                         &text.tasks_editor_at,
                         label_color,
-                        Input::new(&at_input),
+                        line_edit(&at_input, cx),
                     ))
                     .child(
                         div()
@@ -2416,13 +2415,13 @@ pub(crate) fn open_task_editor(
                             .items_center()
                             .gap_2()
                             .w_full()
-                            .child(div().flex_1().child(Input::new(&every_input)))
+                            .child(div().flex_1().child(line_edit(&every_input, cx)))
                             .child(unit_button),
                     ))
                     .child(tasks_editor_field(
                         &text.tasks_editor_anchor,
                         label_color,
-                        Input::new(&anchor_input),
+                        line_edit(&anchor_input, cx),
                     ))
                     .child(
                         div()
@@ -2436,12 +2435,12 @@ pub(crate) fn open_task_editor(
                     .child(tasks_editor_field(
                         &text.tasks_editor_cron_expr,
                         label_color,
-                        Input::new(&cron_input),
+                        line_edit(&cron_input, cx),
                     ))
                     .child(tasks_editor_field(
                         &text.tasks_editor_cron_tz,
                         label_color,
-                        Input::new(&tz_input),
+                        line_edit(&tz_input, cx),
                     ))
                     .child(
                         div()
@@ -2548,7 +2547,7 @@ pub(crate) fn open_task_editor(
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(Switch::new("task-enabled").checked(enabled).on_click(
+                .child(ShellSwitch::new("task-enabled").checked(enabled).on_click(
                     move |checked: &bool, _window, cx| {
                         if let Some(shell) = enabled_view.upgrade() {
                             let next = *checked;
@@ -2582,13 +2581,13 @@ pub(crate) fn open_task_editor(
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("task-editor-cancel")
+                    ShellButton::new("task-editor-cancel")
                         .label(text.session_action_cancel.clone())
                         .with_variant(ButtonVariant::Ghost)
                         .on_click(cancel.clone()),
                 )
                 .child(
-                    Button::new("task-editor-confirm")
+                    ShellButton::new("task-editor-confirm")
                         .label(if editing {
                             text.tasks_editor_btn_save.clone()
                         } else {

@@ -41,7 +41,7 @@ use dtk_gpui::widgets::{
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::button::{ButtonRounded, ButtonVariant};
 use gpui_kit::{
     AnyElement, App, ClickEvent, Element, ElementId, Hitbox, InteractiveElement, IntoElement,
     RenderOnce, SharedString, StyleRefinement, Styled, Window, div, prelude::*, px,
@@ -170,6 +170,13 @@ impl ShellButton {
     /// DTK `DPushButton` has no outline branch (mapping doc G-1); the call
     /// site keeps reading unchanged and renders the plain push button.
     pub(crate) fn outline(self) -> Self {
+        self
+    }
+
+    /// DTK buttons have one fixed corner radius (mapping doc G-1); the pill
+    /// send/stop buttons therefore render as DTK rounded rectangles. Kept so
+    /// the call site reads unchanged.
+    pub(crate) fn rounded(self, _radius: ButtonRounded) -> Self {
         self
     }
 
