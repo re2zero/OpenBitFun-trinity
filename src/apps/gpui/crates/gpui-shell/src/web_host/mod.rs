@@ -25,6 +25,7 @@ pub mod bootstrap;
 pub mod commands;
 pub mod event_pump;
 pub mod ipc;
+pub mod seams;
 pub mod window_bridge;
 pub mod window_events;
 

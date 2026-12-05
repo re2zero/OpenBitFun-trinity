@@ -1,52 +1,37 @@
 /**
  * Drop-in for `@tauri-apps/plugin-log` on the gpui-webview host.
  *
- * The web UI installs a console forwarder of its own; this module only mirrors
- * the same records to the host log so native-side diagnostics stay complete.
+ * Records go to the host log (the same stream the page console forwarder
+ * reaches). They must NOT be echoed back into `console.*`: the web UI patches
+ * the console to forward warn/error into this module, so echoing would recurse
+ * (console.error → plugin-log → console.error → …) and flood the IPC channel.
  */
 import { invokeHost } from './runtime';
 
 export type LogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error';
 
-function hostLog(level: LogLevel, message: string): Promise<void> {
-  return invokeHost('plugin:log|log', { level, message }).then(
-    () => undefined,
-    () => undefined,
-  );
-}
-
-function mirror(level: LogLevel, message: string): void {
-  const sink = console[level] ?? console.log;
-  try {
-    sink.call(console, message);
-  } catch {
-    // console may be patched; host logging still proceeds.
-  }
-  void hostLog(level, message);
-}
-
 export function trace(message: string): Promise<void> {
-  mirror('trace', message);
+  void invokeHost('plugin:log|log', { level: 'trace', message }).catch(() => undefined);
   return Promise.resolve();
 }
 
 export function debug(message: string): Promise<void> {
-  mirror('debug', message);
+  void invokeHost('plugin:log|log', { level: 'debug', message }).catch(() => undefined);
   return Promise.resolve();
 }
 
 export function info(message: string): Promise<void> {
-  mirror('info', message);
+  void invokeHost('plugin:log|log', { level: 'info', message }).catch(() => undefined);
   return Promise.resolve();
 }
 
 export function warn(message: string): Promise<void> {
-  mirror('warn', message);
+  void invokeHost('plugin:log|log', { level: 'warn', message }).catch(() => undefined);
   return Promise.resolve();
 }
 
 export function error(message: string): Promise<void> {
-  mirror('error', message);
+  void invokeHost('plugin:log|log', { level: 'error', message }).catch(() => undefined);
   return Promise.resolve();
 }
 

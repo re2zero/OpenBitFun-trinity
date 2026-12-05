@@ -286,6 +286,13 @@ fn handle_request(request: &IpcRequest, cx: &mut App) -> Option<Value> {
         }
         "path.dir" => Some(path_dir(request.params.get("kind").and_then(Value::as_str))),
         other => {
+            // r7 T11: the plugin shims call their host methods directly
+            // (`plugin:fs|…`, `plugin:dialog|…`) rather than wrapping them in
+            // an `invoke`; the seam table answers them here, with the request
+            // params as the argument object.
+            if let Some(value) = super::seams::dispatch(other, &request.params, cx) {
+                return Some(value);
+            }
             // Every method outside the wired surface: answer null without
             // side effects and keep it visible in the logs.
             tracing::debug!(target: "web_host", "method {other} -> null");
@@ -383,10 +390,11 @@ fn startup_window_control(args: &Value, cx: &mut App) -> Option<Value> {
 
 /// `invoke` dispatch: the r7 T9 core command domains first (startup snapshot,
 /// config, workspace, session main loop, permission mailbox — projected through
-/// `openbitfun-product-commands`), then the M0/T7 host table for the remaining
-/// surface. Unknown commands return `None` — the bridge answers
-/// `unhandled by host hook` and the frontend rejects the promise visibly while
-/// the host log records the name.
+/// `openbitfun-product-commands`), then the r7 T11 plugin seams
+/// ([`super::seams`]) and the M0/T7 host table for the remaining surface.
+/// Unknown commands return `None` — the bridge answers `unhandled by host
+/// hook` and the frontend rejects the promise visibly while the host log
+/// records the name.
 fn handle_invoke(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
     if let Some(outcome) = super::commands::dispatch(cmd, args) {
         return match outcome {
@@ -396,6 +404,11 @@ fn handle_invoke(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
                 None
             }
         };
+    }
+    if cmd.starts_with("plugin:") || cmd == "send_system_notification" {
+        if let Some(value) = super::seams::dispatch(cmd, args, cx) {
+            return Some(value);
+        }
     }
     match cmd {
         "startup_window_control" => startup_window_control(args, cx),
@@ -441,36 +454,6 @@ fn handle_invoke(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
         })),
         "account_github_info" => Some(Value::Null),
         "get_version" | "app.getVersion" => Some(json!(env!("CARGO_PKG_VERSION"))),
-        "plugin:log|log" => {
-            let level = args.get("level").and_then(Value::as_str).unwrap_or("info");
-            let message = args.get("message").and_then(Value::as_str).unwrap_or("");
-            match level {
-                "error" => tracing::error!(target: "web_ui", "{message}"),
-                "warn" => tracing::warn!(target: "web_ui", "{message}"),
-                _ => tracing::info!(target: "web_ui", "{message}"),
-            }
-            Some(Value::Null)
-        }
-        // D6: the bridge's prompt_for_paths dialog must not be reached from
-        // this host (ashpd/zbus main-thread hazard); the web_host dialog
-        // implementations arrive with the M2 seam batch (T11).
-        "plugin:dialog|open" | "plugin:dialog|save" => Some(Value::Null),
-        "plugin:dialog|ask" | "plugin:dialog|confirm" => Some(json!(false)),
-        "plugin:dialog|message" => Some(Value::Null),
-        "plugin:opener|openUrl" | "plugin:opener|openPath" | "plugin:opener|revealItemInDir" => {
-            tracing::debug!(target: "web_host", "opener {args}");
-            Some(Value::Null)
-        }
-        "plugin:clipboard|readText" => Some(json!("")),
-        "plugin:clipboard|writeText" => Some(Value::Null),
-        "plugin:fs|readTextFile" => {
-            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
-            Some(json!(std::fs::read_to_string(path).unwrap_or_default()))
-        }
-        "plugin:fs|writeTextFile" | "plugin:fs|writeFile" => {
-            tracing::debug!(target: "web_host", "fs write not implemented (M0 stub): {args}");
-            Some(Value::Null)
-        }
         "show_main_window" | "toggle_main_window_fullscreen" => Some(Value::Null),
         "update_app_status" => Some(Value::Null),
         other => {

@@ -11,6 +11,10 @@ import { LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize } from './
 
 export { LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize };
 
+/** Tauri's size/position unions (logical or physical) accepted by the setters. */
+export type Size = LogicalSize | PhysicalSize;
+export type Position = LogicalPosition | PhysicalPosition;
+
 export interface Monitor {
   name: string | null;
   size: PhysicalSize;

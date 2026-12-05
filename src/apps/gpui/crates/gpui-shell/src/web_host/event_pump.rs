@@ -84,6 +84,16 @@ pub(crate) fn install_journal(journal: Arc<SessionEventJournal>) -> bool {
     JOURNAL.set(journal).is_ok()
 }
 
+/// Push one host event through the same hop the projected runtime events use
+/// (r7 T11: async seam replies such as `host:dialog-result`). The face's
+/// dispatch loop applies the page's `event.listen` subscription filter.
+pub(crate) fn push_frontend_event(name: &str, payload: Value) -> bool {
+    HOP_TX
+        .get()
+        .map(|tx| tx.send((name.to_string(), payload)).is_ok())
+        .unwrap_or(false)
+}
+
 /// Take the receiver half of the hop channel. One taker: the face drains it.
 pub(crate) fn take_hop_receiver() -> Option<mpsc::UnboundedReceiver<FrontendDelivery>> {
     HOP_RX
@@ -320,5 +330,15 @@ mod tests {
         assert_eq!(name, PERMISSION_EVENT_NAME);
         assert_eq!(payload["event"], "cancelled");
         assert_eq!(payload["requestId"], "req-9");
+
+        // r7 T11: host events (async seam replies) ride the same hop; the
+        // face's dispatch loop applies the page's subscription filter.
+        assert!(push_frontend_event(
+            crate::web_host::seams::DIALOG_RESULT_EVENT,
+            serde_json::json!({ "token": "t1", "result": "/picked.txt" })
+        ));
+        let (name, payload) = rx.try_recv().expect("host event delivered");
+        assert_eq!(name, crate::web_host::seams::DIALOG_RESULT_EVENT);
+        assert_eq!(payload["token"], "t1");
     }
 }

@@ -14,13 +14,13 @@ export interface DragDropEvent {
   position?: { x: number; y: number };
 }
 
-export interface Webview {
+export interface CurrentWebview {
   label: string;
   setFocus(): Promise<void>;
   onDragDropEvent(handler: (event: { payload: DragDropEvent }) => void): Promise<UnlistenFn>;
 }
 
-const current: Webview = {
+const current: CurrentWebview = {
   label: 'main',
   setFocus: () => invokeHost('webview.setFocus'),
   onDragDropEvent: async handler => {
@@ -29,11 +29,11 @@ const current: Webview = {
   },
 };
 
-export function getCurrentWebview(): Webview {
+export function getCurrentWebview(): CurrentWebview {
   return current;
 }
 
-export function getAllWebviews(): Webview[] {
+export function getAllWebviews(): CurrentWebview[] {
   return [current];
 }
 

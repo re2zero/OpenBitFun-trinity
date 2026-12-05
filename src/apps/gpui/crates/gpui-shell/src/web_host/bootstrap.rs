@@ -12,6 +12,15 @@
 //! assembles the config service, r7 T9), and
 //! `__OPENBITFUN_BOOTSTRAP_WORKSPACE_STARTUP_STATE__`.
 //!
+//! `window.__TAURI__` (r7 T11): the desktop ships with
+//! `withGlobalTauri: true`, and the web-ui gates desktop-only flows on a plain
+//! `'__TAURI__' in window` check (native clipboard, file exports, remote file
+//! downloads). The host provides that surface through the `@tauri-apps/*`
+//! aliases, so the marker keeps those flows on the desktop path instead of
+//! the browser fallbacks (WebKitGTK has no download handler — the blob-anchor
+//! fallback would silently produce nothing). It is a capability marker, not a
+//! Tauri runtime: every API call still goes through the gpui-webview adapter.
+//!
 //! Appearance truth: the generated startup manifest is embedded from the
 //! desktop's generated directory (the generator writes one repo-wide copy;
 //! the settings/appearance domain migration, r7 T14, moves the owner). The
@@ -160,6 +169,7 @@ pub(crate) fn startup_bootstrap_script(cx: &App) -> String {
     format!(
         r#"
         (function() {{
+            window.__TAURI__ = window.__TAURI__ || {{}};
             window.__OPENBITFUN_STARTUP_TRACE_ID__ = {trace_id_json};
             window.__OPENBITFUN_PERF_TRACE_ENABLED__ = {perf_trace_enabled};
             window.__OPENBITFUN_BOOTSTRAP_LOG_LEVEL__ = {log_level_json};
@@ -265,5 +275,26 @@ mod tests {
         // The helper reads the process env; exercise the fallback shape.
         let level = bootstrap_log_level();
         assert!(["trace", "debug", "info", "warn", "error", "off"].contains(&level.as_str()));
+    }
+
+    #[gpui_kit::test]
+    fn script_marks_the_tauri_desktop_surface(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            // `i18n::init` drives the process-global i18n service, which wakes
+            // other tests' schedulers when the suite runs in parallel; the
+            // script only needs a `ShellText` global.
+            cx.set_global(gpui_foundation::i18n::fallback_text(
+                openbitfun_core::service::i18n::LocaleId::ZhCN,
+            ));
+            let script = startup_bootstrap_script(cx);
+            assert!(
+                script.contains("window.__TAURI__ = window.__TAURI__ || {};"),
+                "desktop-only web-ui flows gate on a plain __TAURI__ check"
+            );
+            let trimmed = script.trim();
+            assert!(trimmed.starts_with("(function()"), "{trimmed}");
+            assert!(trimmed.ends_with("})();"), "{trimmed}");
+        });
     }
 }
