@@ -97,6 +97,8 @@ auto-launch = { workspace = true }
 # the feature set (default syntaxes/themes, regex-onig) the CLI already ships.
 syntect = { workspace = true }
 serde = { workspace = true }
+# r7-webview T7: system dark/light pick for the bootstrap appearance.
+dark-light = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "rt-multi-thread", "sync"] }
 tracing = { workspace = true }

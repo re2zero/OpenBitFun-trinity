@@ -21,7 +21,9 @@
 //! history (dd5c71378 / 0ca149348 / b18f673fe) and `.relay/findings.md`.
 
 pub mod assets;
+pub mod bootstrap;
 pub mod ipc;
+pub mod window_bridge;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{div, prelude::*, px, App, Context, Entity, IntoElement, Render, Styled, Window};
@@ -52,21 +54,34 @@ impl WebFace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let outcome =
-            match assets::resolve() {
-                Some(assets::WebUiSource::DevUrl(url)) => Some(
-                    dtk_gpui::webview::bridge::build_with(ipc::bridge_options(), url, window, cx),
-                ),
-                Some(assets::WebUiSource::Dist(dir)) => {
-                    Some(dtk_gpui::webview::bridge::build_asset_dir(
-                        ipc::bridge_options(),
-                        dtk_gpui::webview::bridge::assets::AssetServer::new(dir, "index.html"),
-                        window,
-                        cx,
-                    ))
-                }
-                None => None,
-            };
+        // r7-webview T7: the window bridge resolves `window.*` requests
+        // against this handle; store it before the webview can deliver any.
+        window_bridge::store_window_handle(window);
+        // Mirror the native close-button semantics (quit through the setting,
+        // otherwise minimize). The web face owns no terminal PTYs yet, so the
+        // quit path is direct (see `window_bridge::close_requested`).
+        window.on_window_should_close(cx, move |window, cx| {
+            window_bridge::close_requested(window, cx);
+            false
+        });
+        let bootstrap_script = bootstrap::startup_bootstrap_script(cx);
+        let outcome = match assets::resolve() {
+            Some(assets::WebUiSource::DevUrl(url)) => Some(dtk_gpui::webview::bridge::build_with(
+                ipc::bridge_options(vec![bootstrap_script]),
+                url,
+                window,
+                cx,
+            )),
+            Some(assets::WebUiSource::Dist(dir)) => {
+                Some(dtk_gpui::webview::bridge::build_asset_dir(
+                    ipc::bridge_options(vec![bootstrap_script]),
+                    dtk_gpui::webview::bridge::assets::AssetServer::new(dir, "index.html"),
+                    window,
+                    cx,
+                ))
+            }
+            None => None,
+        };
         let (web, failure) = match outcome {
             Some(Ok(web)) => (Some(web), None),
             Some(Err(error)) => (None, Some(format!("{error:#}"))),

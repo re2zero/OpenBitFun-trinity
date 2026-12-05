@@ -1,18 +1,23 @@
-//! r7-webview T3: the M0 host bridge — IPC router skeleton over the
-//! dtk-gpui `ipc_hook` passthrough.
+//! r7-webview T3+T7: the host bridge — IPC router over the dtk-gpui
+//! `ipc_hook` passthrough.
 //!
 //! Method surface (wire contract fixed by the web-ui adapter
 //! `src/web-ui/src/platform/gpui-host/runtime.ts`):
 //! - `invoke` `{cmd, args}` — Tauri-shaped command dispatch. The M0 table is
-//!   exactly the command set the dtk-gpui T9 run validated end-to-end; every
-//!   command outside it answers the bridge error path (`None` →
-//!   `unhandled by host hook`) and is logged with its name — visible
-//!   degradation, never a null fake success (r7 design D-decision).
+//!   the command set the dtk-gpui T9 run validated end-to-end, extended with
+//!   the T7 wiring (`startup_window_control`, `app.*`); every command outside
+//!   it answers the bridge error path (`None` → `unhandled by host hook`) and
+//!   is logged with its name — visible degradation, never a null fake success
+//!   (r7 design D-decision).
 //! - `host.log` — page console/panic forwarding to tracing.
 //! - `event.listen` / `event.emit` — intent registration; T8 turns the
 //!   registry into the dispatch_event pump.
-//! - `window.*` / `path.dir` — the stub probe answers the T9 run used, to be
-//!   replaced by real window-handle wiring in T7.
+//! - `window.*` / `path.dir` — real window-handle facts and controls (T7):
+//!   DPI/bounds/monitor/cursor cross as physical pixels, controls map onto
+//!   the GPUI window API, `close` follows the shell's close-button setting.
+//!   `webview:drag-drop` pushes need a dtk-gpui drag hook that does not exist
+//!   yet — the page's `event.listen` intent registers, nothing fires until
+//!   the upstream hook lands (r7 lane cross-repo item).
 //!
 //! Command operation ids stay identical to the Tauri desktop (r7 D9: the
 //! Product Operation Registry rows transfer unchanged).
@@ -20,11 +25,13 @@
 use std::sync::{Arc, RwLock};
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::{prelude::*, App};
+use gpui_kit::{App, WindowBounds};
 use serde_json::{json, Value};
 
 use dtk_gpui::webview::bridge::capability::IpcRequest;
 use dtk_gpui::webview::bridge::{BridgeOptions, IpcHook};
+
+use super::window_bridge::{self, physical_point, physical_size, resize_edge, with_window};
 
 /// Page-side debug forwarder: console warn/error, uncaught errors and
 /// unhandled rejections go to `host.log`; `dtk:event` echoes keep the
@@ -88,12 +95,14 @@ pub fn subscribed_events() -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn bridge_options() -> BridgeOptions {
+pub(crate) fn bridge_options(initialization_scripts: Vec<String>) -> BridgeOptions {
     let hook: IpcHook = Arc::new(|request, cx| handle_request(request, cx));
+    let mut scripts = vec![CONSOLE_FORWARD_SCRIPT.to_string()];
+    scripts.extend(initialization_scripts);
     BridgeOptions {
         ipc_hook: Some(hook),
         notification_hook: None,
-        initialization_scripts: vec![CONSOLE_FORWARD_SCRIPT.to_string()],
+        initialization_scripts: scripts,
     }
 }
 
@@ -147,30 +156,126 @@ fn handle_request(request: &IpcRequest, cx: &mut App) -> Option<Value> {
             tracing::debug!(target: "web_host", "event.emit {}", request.params);
             Some(Value::Null)
         }
-        "window.scaleFactor" => Some(json!(1.0)),
+        // r7-webview T7: real window facts and controls through the stored
+        // main-window handle (window_bridge). DPI/bounds cross as physical
+        // pixels; controls map onto the GPUI window API.
+        "window.scaleFactor" => with_window(cx, |window, _| json!(window.scale_factor() as f64)),
+        "window.innerSize" | "window.outerSize" => with_window(cx, |window, _| {
+            physical_size(window.viewport_size(), window.scale_factor())
+        }),
+        "window.outerPosition" | "window.innerPosition" => with_window(cx, |window, _| {
+            let scale_factor = window.scale_factor();
+            match window.window_bounds() {
+                WindowBounds::Windowed(bounds)
+                | WindowBounds::Maximized(bounds)
+                | WindowBounds::Fullscreen(bounds) => physical_point(bounds.origin, scale_factor),
+            }
+        }),
+        "window.isMaximized" => with_window(cx, |window, _| json!(window.is_maximized())),
+        "window.isFullscreen" => with_window(cx, |window, _| json!(window.is_fullscreen())),
+        "window.isVisible" => Some(json!(true)),
+        "window.currentMonitor" => with_window(cx, |window, cx| {
+            let scale_factor = window.scale_factor();
+            match window.display(cx) {
+                Some(display) => {
+                    let bounds = display.bounds();
+                    json!({
+                        "name": Value::Null,
+                        "width": bounds.size.width.to_f64(),
+                        "height": bounds.size.height.to_f64(),
+                        "x": bounds.origin.x.to_f64(),
+                        "y": bounds.origin.y.to_f64(),
+                        "scaleFactor": scale_factor as f64,
+                    })
+                }
+                None => Value::Null,
+            }
+        }),
+        "window.cursorPosition" => with_window(cx, |window, _| {
+            physical_point(window.mouse_position(), window.scale_factor())
+        }),
         "window.theme" => Some(json!(if cx.theme().mode.is_dark() {
             "dark"
         } else {
             "light"
         })),
-        "window.isMaximized" | "window.isFullscreen" => Some(json!(false)),
-        "window.isVisible" => Some(json!(true)),
-        "window.outerSize" | "window.innerSize" => Some(json!({ "width": 1600, "height": 1000 })),
-        "window.outerPosition" | "window.innerPosition" => Some(json!({ "x": 0, "y": 0 })),
-        "window.currentMonitor" => Some(json!({
-            "name": Value::Null,
-            "width": 1920,
-            "height": 1080,
-            "x": 0,
-            "y": 0,
-            "scaleFactor": 1.0
-        })),
-        "window.cursorPosition" => Some(json!({ "x": 0, "y": 0 })),
+        "window.hide" => {
+            // No per-window hide in gpui (M22); answer the no-op success the
+            // frontend adapter expects.
+            tracing::debug!(target: "web_host", "window.hide -> no-op (no per-window hide in gpui)");
+            Some(Value::Null)
+        }
+        "window.show" | "window.setFocus" => with_window(cx, |window, _| {
+            window.activate_window();
+            Value::Null
+        }),
+        "window.close" => with_window(cx, |window, cx| {
+            window_bridge::close_requested(window, cx);
+            Value::Null
+        }),
+        "window.minimize" => with_window(cx, |window, _| {
+            window.minimize_window();
+            Value::Null
+        }),
+        "window.maximize" | "window.unmaximize" => with_window(cx, |window, _| {
+            let maximized = window.is_maximized();
+            let should_maximize = request.method == "window.maximize";
+            if maximized != should_maximize {
+                window.zoom_window();
+            }
+            Value::Null
+        }),
+        "window.setFullscreen" => with_window(cx, |window, _| {
+            let fullscreen = request
+                .params
+                .get("fullscreen")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if window.is_fullscreen() != fullscreen {
+                window.toggle_fullscreen();
+            }
+            Value::Null
+        }),
+        "window.startDragging" => with_window(cx, |window, _| {
+            window.start_window_move();
+            Value::Null
+        }),
+        "window.startResizeDragging" => with_window(cx, |window, _| {
+            let direction = request.params.get("direction").and_then(Value::as_str);
+            window.start_window_resize(resize_edge(direction));
+            Value::Null
+        }),
+        "window.setTitle" => {
+            let title = request
+                .params
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("OpenBitFun")
+                .to_string();
+            with_window(cx, move |window, _| {
+                window.set_window_title(&title);
+                Value::Null
+            })
+        }
+        "window.setSize"
+        | "window.setPosition"
+        | "window.setAlwaysOnTop"
+        | "window.setDecorations"
+        | "window.setResizable"
+        | "window.setSkipTaskbar"
+        | "window.setVisibleOnAllWorkspaces"
+        | "window.setTitleBarStyle"
+        | "window.setShadow" => {
+            // No gpui equivalent post-creation (decorations are owned by the
+            // WM/frame); answer the no-op success the adapter documents,
+            // visibly logged.
+            tracing::debug!(target: "web_host", "{} -> no-op (no gpui equivalent)", request.method);
+            Some(Value::Null)
+        }
         "path.dir" => Some(path_dir(request.params.get("kind").and_then(Value::as_str))),
         other => {
-            // window.hide/show/setTitle/… and every method outside the M0
-            // surface: answer null without side effects and keep it visible
-            // in the logs (T7 wires the window handle for real).
+            // Every method outside the wired surface: answer null without
+            // side effects and keep it visible in the logs.
             tracing::debug!(target: "web_host", "method {other} -> null");
             Some(Value::Null)
         }
@@ -181,9 +286,29 @@ fn home_dir() -> String {
     std::env::var("HOME").unwrap_or_else(|_| "/root".to_string())
 }
 
+/// App-owned directories come from the shared path manager (the same roots
+/// the assembled backend writes into); user directories stay XDG-standard.
+/// Without an initialized manager (early startup), fall back to the
+/// home-based layout.
+fn app_dir_from_path_manager(kind: &str) -> Option<String> {
+    let path_manager = openbitfun_core::infrastructure::try_get_path_manager_arc().ok()?;
+    let path = match kind {
+        "appData" => path_manager.user_data_dir(),
+        "appConfig" => path_manager.user_config_dir(),
+        "appCache" => path_manager.cache_root(),
+        "log" => path_manager.logs_dir(),
+        _ => return None,
+    };
+    Some(path.to_string_lossy().into_owned())
+}
+
 fn path_dir(kind: Option<&str>) -> Value {
     let home = home_dir();
-    let value = match kind.unwrap_or("home") {
+    let kind = kind.unwrap_or("home");
+    if let Some(app_dir) = app_dir_from_path_manager(kind) {
+        return json!(app_dir);
+    }
+    let value = match kind {
         "home" => home.clone(),
         "download" => format!("{home}/Downloads"),
         "desktop" => format!("{home}/Desktop"),
@@ -200,23 +325,63 @@ fn path_dir(kind: Option<&str>) -> Value {
     json!(value)
 }
 
+/// The clean no-workspace startup snapshot — the honest state while the web
+/// host backend is not assembled (r7 T9 replaces it with the real restore).
+/// Shared by the invoke answer and the bootstrap global injection.
+pub(crate) fn startup_workspace_snapshot() -> Value {
+    json!({
+        "cleanupRemovedCount": 0,
+        "currentWorkspace": Value::Null,
+        "recentWorkspaces": [],
+        "openedWorkspaces": [],
+        "assistantWorkspaces": [],
+        "primaryAssistantWorkspaceId": Value::Null,
+        "legacyRemoteWorkspace": Value::Null
+    })
+}
+
+/// The startup splash's minimal window controls (desktop command parity).
+/// `close` follows the same close-button setting as the native close button.
+fn startup_window_control(args: &Value, cx: &mut App) -> Option<Value> {
+    let action = args
+        .get("request")
+        .and_then(|request| request.get("action"))
+        .and_then(Value::as_str)
+        .unwrap_or("get_state");
+    match action {
+        "minimize" => with_window(cx, |window, _| {
+            window.minimize_window();
+            json!({ "isMaximized": window.is_maximized() })
+        }),
+        "toggle_maximize" => with_window(cx, |window, _| {
+            window.zoom_window();
+            json!({ "isMaximized": window.is_maximized() })
+        }),
+        "close" => with_window(cx, |window, cx| {
+            window_bridge::close_requested(window, cx);
+            json!({ "isMaximized": false })
+        }),
+        // "get_state" and unknown actions: report the live state.
+        _ => with_window(
+            cx,
+            |window, _| json!({ "isMaximized": window.is_maximized() }),
+        ),
+    }
+}
+
 /// `invoke` dispatch: the M0 stub table (the exact command set the dtk-gpui
-/// T9 end-to-end run validated). Unknown commands return `None` — the bridge
-/// answers `unhandled by host hook` and the frontend rejects the promise
-/// visibly while the host log records the name.
+/// T9 end-to-end run validated), extended with the r7 T7 wiring
+/// (`startup_window_control`, `app.*`). Unknown commands return `None` — the
+/// bridge answers `unhandled by host hook` and the frontend rejects the
+/// promise visibly while the host log records the name.
 fn handle_invoke(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
     match cmd {
         // Startup snapshot: the clean no-workspace state (the frontend renders
         // its empty workbench from it).
-        "initialize_workspace_startup_state" => Some(json!({
-            "cleanupRemovedCount": 0,
-            "currentWorkspace": Value::Null,
-            "recentWorkspaces": [],
-            "openedWorkspaces": [],
-            "assistantWorkspaces": [],
-            "primaryAssistantWorkspaceId": Value::Null,
-            "legacyRemoteWorkspace": Value::Null
-        })),
+        "initialize_workspace_startup_state" => Some(startup_workspace_snapshot()),
+        "startup_window_control" => startup_window_control(args, cx),
+        "app.getName" => Some(json!("OpenBitFun")),
+        "app.hide" | "app.show" => Some(Value::Null),
         "get_app_state" => Some(json!({
             "status": { "isInitialized": true, "hasError": false },
             "version": env!("CARGO_PKG_VERSION"),

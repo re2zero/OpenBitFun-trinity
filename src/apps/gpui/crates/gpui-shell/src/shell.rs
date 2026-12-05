@@ -2953,6 +2953,12 @@ pub(crate) fn sync_close_quits(cx: &App) {
     CLOSE_QUITS.store(quits, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the close button currently quits (`true`) or minimizes (`false`);
+/// the r7 web face mirrors the same setting from its IPC surface (T7).
+pub(crate) fn close_button_quits() -> bool {
+    CLOSE_QUITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Shared main-window options for both roots (native shell and r7 web face).
 fn main_window_options() -> WindowOptions {
     WindowOptions {

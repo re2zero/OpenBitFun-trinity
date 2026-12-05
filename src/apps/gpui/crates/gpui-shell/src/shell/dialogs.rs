@@ -4,7 +4,7 @@
 
 use super::*;
 
-use crate::dtk_controls::{ShellButton, line_edit};
+use crate::dtk_controls::{line_edit, ShellButton};
 
 /// Opens the rename dialog for one session. The input entity lives on the
 /// shell (a dialog builder runs every frame and must not create state), and the

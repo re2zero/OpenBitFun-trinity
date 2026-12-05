@@ -4,7 +4,7 @@
 
 use super::*;
 
-use crate::dtk_controls::{ShellButton, text_edit};
+use crate::dtk_controls::{text_edit, ShellButton};
 
 impl ShellWindow {
     /// The scene top bar (web `SceneTopBar`, the desktop's right 45px chrome

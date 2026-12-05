@@ -5269,6 +5269,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "cron",
+ "dark-light",
  "dirs 6.0.0",
  "dtk-gpui",
  "futures-util",

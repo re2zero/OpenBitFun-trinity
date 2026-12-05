@@ -1,8 +1,8 @@
 use super::*;
 use crate::runtime::ToolStatus;
 use crate::tabs;
-use gpui_kit::Modifiers;
 use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::Modifiers;
 use openbitfun_core::service::i18n::LocaleId;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -5454,12 +5454,10 @@ fn resources_dock_into_the_session_panel_and_pop_out(cx: &mut gpui_kit::TestAppC
             // Session tab active: Files docks, no scene tab appears.
             shell.toggle_files_view(window, cx);
             assert_eq!(shell.resource_panel, Some(ResourcePanelKind::Files));
-            assert!(
-                shell
-                    .tabs
-                    .index_of(&TabKind::Scene(tabs::SceneId::Files))
-                    .is_none()
-            );
+            assert!(shell
+                .tabs
+                .index_of(&TabKind::Scene(tabs::SceneId::Files))
+                .is_none());
             // The other kind swaps the docked panel in place.
             shell.toggle_git_view(window, cx);
             assert_eq!(shell.resource_panel, Some(ResourcePanelKind::Git));
@@ -5477,12 +5475,10 @@ fn resources_dock_into_the_session_panel_and_pop_out(cx: &mut gpui_kit::TestAppC
             // The two forms are exclusive: docking evicts the main tab
             // while keeping the page entity alive across the move.
             shell.dock_resource_panel(ResourcePanelKind::Git, cx);
-            assert!(
-                shell
-                    .tabs
-                    .index_of(&TabKind::Scene(tabs::SceneId::Git))
-                    .is_none()
-            );
+            assert!(shell
+                .tabs
+                .index_of(&TabKind::Scene(tabs::SceneId::Git))
+                .is_none());
             assert!(shell.git.is_some(), "the mount move keeps the entity");
         });
     });
@@ -6592,12 +6588,10 @@ fn terminal_profiles_upsert_and_delete_flow_through_the_mirror(cx: &mut gpui_kit
         assert_eq!(profiles[0].name, "dev2");
 
         settings::delete_terminal_profile(&id, cx);
-        assert!(
-            settings::ShellConfig::current(cx)
-                .terminal
-                .profiles
-                .is_empty()
-        );
+        assert!(settings::ShellConfig::current(cx)
+            .terminal
+            .profiles
+            .is_empty());
     });
 }
 
@@ -7308,8 +7302,8 @@ fn the_host_runtime_snapshot_carries_subject_identity_to_the_page(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     use openbitfun_product_domains::the_host::{
-        SUBJECT_CONTRACT_VERSION, SUBJECT_FOCUS_HASH_UNHASHED, SubjectIdentity, WorkCaseEvent,
-        WorkCaseEventKind, WorkboardSnapshot,
+        SubjectIdentity, WorkCaseEvent, WorkCaseEventKind, WorkboardSnapshot,
+        SUBJECT_CONTRACT_VERSION, SUBJECT_FOCUS_HASH_UNHASHED,
     };
 
     let (shell, mut window) = the_host_review_shell!(cx);
