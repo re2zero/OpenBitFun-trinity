@@ -12,13 +12,14 @@ use std::time::Instant;
 use async_trait::async_trait;
 use openbitfun_agent_runtime::sdk::{
     AgentLocalCommandTurnRecordRequest, AgentRuntime, AgentSessionArchiveStateRequest,
-    AgentSessionDeleteRequest, AgentSessionForkAtTurnRequest, AgentSessionForkRequest,
-    AgentSessionLineageRequest, AgentSessionLineageSnapshot, AgentSessionRenameRequest,
-    AgentSessionUsageRequest, PortErrorKind, RuntimeError, SessionEventBackfill,
-    SessionEventJournal, SessionEventProjectionSnapshot, SessionInteractionSnapshot,
+    AgentSessionCreateResult, AgentSessionDeleteRequest, AgentSessionForkAtTurnRequest,
+    AgentSessionForkRequest, AgentSessionLineageRequest, AgentSessionLineageSnapshot,
+    AgentSessionRenameRequest, AgentSessionUsageRequest, PortErrorKind, RuntimeError,
+    SessionEventBackfill, SessionEventJournal, SessionEventProjectionSnapshot,
+    SessionInteractionSnapshot,
 };
 use openbitfun_core::agentic::coordination::{ConversationCoordinator, DialogScheduler};
-use openbitfun_core::agentic::core::{ProcessingPhase, Session, SessionState};
+use openbitfun_core::agentic::core::{ProcessingPhase, Session, SessionConfig, SessionState};
 use openbitfun_core::agentic::persistence::{SessionBranchResult, SessionMetadataPage};
 use openbitfun_core::agentic::session::SessionViewRestoreTiming;
 use openbitfun_core::product_runtime::{CoreAgentRuntimeCompatibility, CoreProductAgentRuntime};
@@ -57,6 +58,43 @@ pub struct DesktopSessionScopeRequest {
     pub workspace_path: String,
     pub remote_connection_id: Option<String>,
     pub remote_ssh_host: Option<String>,
+}
+
+/// Session-creation config subset the product frontends send. Unknown fields
+/// from newer clients are ignored; the runtime's full `SessionConfig` keeps
+/// its own defaults for everything else.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSessionCreateConfig {
+    pub max_context_tokens: Option<usize>,
+    pub auto_compact: Option<bool>,
+    pub enable_tools: Option<bool>,
+    pub safe_mode: Option<bool>,
+    pub max_turns: Option<usize>,
+    pub enable_context_compression: Option<bool>,
+    pub model_name: Option<String>,
+    #[serde(default)]
+    pub reasoning_preset: Option<String>,
+}
+
+/// One product session-creation request (`create_session`). The workspace ID
+/// is the identity authority; `workspace_path` is the upgrade-only projection.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopSessionCreateRequest {
+    pub session_id: Option<String>,
+    pub session_name: String,
+    pub agent_type: String,
+    #[serde(default)]
+    pub workspace_path: String,
+    pub project_workspace_path: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub remote_connection_id: Option<String>,
+    #[serde(default)]
+    pub remote_ssh_host: Option<String>,
+    pub config: Option<DesktopSessionCreateConfig>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -292,6 +330,74 @@ impl DesktopSessionApplication {
 
     pub fn compatibility(&self) -> &CoreAgentRuntimeCompatibility {
         &self.compatibility
+    }
+
+    /// Create one durable session bound to the resolved workspace.
+    ///
+    /// The desktop host additionally supports managed worktrees, remote SSH
+    /// roots, and Review/subagent metadata; those inputs stay at the desktop
+    /// boundary. This projection rejects remote creation loudly instead of
+    /// silently creating a local session.
+    pub async fn create_session(
+        &self,
+        request: DesktopSessionCreateRequest,
+    ) -> DesktopSessionApplicationResult<AgentSessionCreateResult> {
+        let scope = self
+            .resolved_scope(DesktopSessionScopeRequest {
+                workspace_id: request.workspace_id.clone(),
+                workspace_path: request.workspace_path.clone(),
+                remote_connection_id: request.remote_connection_id.clone(),
+                remote_ssh_host: request.remote_ssh_host.clone(),
+            })
+            .await?;
+        if scope.remote_connection_id.is_some() || scope.remote_binding_verified {
+            return Err(DesktopSessionApplicationError::Validation(
+                "Remote session creation is not supported by this host yet".to_string(),
+            ));
+        }
+
+        let mut config = SessionConfig {
+            workspace_path: Some(scope.workspace_path.clone()),
+            project_workspace_path: Some(
+                request
+                    .project_workspace_path
+                    .clone()
+                    .unwrap_or_else(|| scope.workspace_path.clone()),
+            ),
+            execution_target: Some(openbitfun_core_types::SessionExecutionTarget::local(
+                scope.workspace_path.clone(),
+            )),
+            workspace_id: Some(scope.workspace_id.clone()),
+            ..Default::default()
+        };
+        if let Some(requested) = request.config {
+            config.max_context_tokens = requested
+                .max_context_tokens
+                .unwrap_or(config.max_context_tokens);
+            config.auto_compact = requested.auto_compact.unwrap_or(config.auto_compact);
+            config.enable_tools = requested.enable_tools.unwrap_or(config.enable_tools);
+            config.safe_mode = requested.safe_mode.unwrap_or(config.safe_mode);
+            config.max_turns = requested.max_turns.unwrap_or(config.max_turns);
+            config.enable_context_compression = requested
+                .enable_context_compression
+                .unwrap_or(config.enable_context_compression);
+            config.model_id = requested.model_name;
+            config.reasoning_preset = requested.reasoning_preset;
+        }
+
+        let session = self
+            .coordinator
+            .create_session_with_workspace_and_creator(
+                request.session_id,
+                request.session_name,
+                request.agent_type,
+                config,
+                scope.workspace_path,
+                None,
+            )
+            .await
+            .map_err(desktop_core_session_error)?;
+        Ok(session.into())
     }
 
     pub async fn reload_session_context(

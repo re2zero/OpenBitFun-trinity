@@ -9534,6 +9534,7 @@ name = "openbitfun-product-commands"
 version = "1.0.12"
 dependencies = [
  "async-trait",
+ "chrono",
  "dirs 6.0.0",
  "log",
  "openbitfun-agent-runtime",

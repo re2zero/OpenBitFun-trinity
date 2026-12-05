@@ -3001,6 +3001,15 @@ pub fn launch_main_window(tokio_handle: tokio::runtime::Handle) {
     // The view keeps its own sender for the session reload action.
     let view_event_tx = event_tx.clone();
 
+    // r7-webview T9: prepare the real workspace startup snapshot before the web
+    // face injects its bootstrap globals (the desktop prepares the same
+    // snapshot before its window exists). Failure falls back to the clean
+    // state and the page's `initialize_workspace_startup_state` command.
+    #[cfg(feature = "webview")]
+    if let Some(state) = tokio_handle.block_on(runtime::prepare_web_startup_workspace_state()) {
+        crate::web_host::bootstrap::install_startup_workspace_state(state);
+    }
+
     // r7-webview T1: upstream hard rule 4 — the webview face only runs on
     // X11/XWayland, so the lane feature locks the Linux backend to X11 and
     // Wayland sessions ride XWayland. Default builds keep the adaptive

@@ -101,6 +101,70 @@ pub(crate) fn publish(event: RuntimeEvent) {
     }
 }
 
+/// The shell pump's event sender once bootstrap parked it; workspace
+/// activation from the web command domain routes through the same channel.
+pub(crate) fn shell_event_sender() -> Option<mpsc::UnboundedSender<RuntimeEvent>> {
+    SHELL_EVENT_TX.get().cloned()
+}
+
+/// r7-webview T9: prepare the real workspace startup snapshot before the web
+/// face injects its bootstrap globals (the desktop's
+/// `prepare_workspace_startup_bootstrap_snapshot` shape).
+///
+/// Runs the profile/config/workspace-service initialization the async
+/// bootstrap needs anyway (all of it idempotent) and returns `None` on any
+/// failure, so the page falls back to the
+/// `initialize_workspace_startup_state` command instead of painting a guess.
+#[cfg(feature = "webview")]
+pub(crate) async fn prepare_web_startup_workspace_state() -> Option<serde_json::Value> {
+    if let Err(error) = select_agentic_system_profile(DeliveryProfile::Cli) {
+        tracing::warn!("Web startup snapshot: profile selection failed: {error}");
+        return None;
+    }
+    if let Err(error) = initialize_global_config().await {
+        tracing::warn!("Web startup snapshot: config initialization failed: {error}");
+        return None;
+    }
+    let root = match std::env::current_dir() {
+        Ok(root) => root,
+        Err(error) => {
+            tracing::warn!("Web startup snapshot: current directory unavailable: {error}");
+            return None;
+        }
+    };
+    let service = match get_global_workspace_service() {
+        Some(service) => service,
+        None => match WorkspaceService::new().await {
+            Ok(service) => {
+                let service = Arc::new(service);
+                set_global_workspace_service(service.clone());
+                service
+            }
+            Err(error) => {
+                tracing::warn!("Web startup snapshot: workspace service failed: {error}");
+                return None;
+            }
+        },
+    };
+    let workspace = match service.register_local_workspace_record(root).await {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            tracing::warn!("Web startup snapshot: workspace registration failed: {error}");
+            return None;
+        }
+    };
+    let snapshot =
+        openbitfun_product_commands::commands::workspace::startup_state(&service, Some(&workspace))
+            .await;
+    match serde_json::to_value(snapshot) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!("Web startup snapshot: serialization failed: {error}");
+            None
+        }
+    }
+}
+
 /// Returns the embedded runtime handle once the bootstrap has finished.
 pub(crate) fn runtime_handle() -> Option<&'static RuntimeHandle> {
     RUNTIME_HANDLE.get()
@@ -6003,6 +6067,60 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
     // runtime ports surface no archive flag on session summaries.
     let compatibility =
         CoreAgentRuntimeCompatibility::build(agentic_system.coordinator.clone(), scheduler.clone());
+
+    // r7-webview T9: the web face's neutral product command projection. It
+    // shares this coordinator/scheduler/token-usage stack and the process-wide
+    // permission manager with the shell runtime, and its journal is the very
+    // journal the web event pump records into (so the backfill command and the
+    // live pump prove contiguity against one truth).
+    #[cfg(feature = "webview")]
+    {
+        let session_event_journal = Arc::new(match try_get_path_manager_arc() {
+            Ok(path_manager) => openbitfun_agent_runtime::sdk::SessionEventJournal::new()
+                .with_store(Arc::new(
+                openbitfun_core::service::session_projection_store::FileSessionProjectionStore::new(
+                    openbitfun_core::service::session_projection_store::runtime_event_log_dir(
+                        &path_manager,
+                    ),
+                ),
+            )),
+            Err(error) => {
+                tracing::warn!("Web-face runtime event log disabled: {error}");
+                openbitfun_agent_runtime::sdk::SessionEventJournal::new()
+            }
+        });
+        let workspace_service = get_global_workspace_service()
+            .ok_or_else(|| anyhow::anyhow!("Workspace service unavailable for the web commands"))?;
+        let config_service = get_global_config_service().await.map_err(|error| {
+            anyhow::anyhow!("Config service unavailable for the web commands: {error}")
+        })?;
+        let desktop_runtime = openbitfun_product_commands::runtime::DesktopRuntimeContext::build(
+            agentic_system.coordinator.clone(),
+            scheduler.clone(),
+            agentic_system.token_usage_service.clone(),
+            workspace_service.clone(),
+            Arc::new(tokio::sync::RwLock::new(
+                None::<openbitfun_core::service::remote_ssh::SSHConnectionManager>,
+            )),
+            crate::web_host::commands::new_session_host_effects(),
+            session_event_journal.clone(),
+        )
+        .map_err(|error| anyhow::anyhow!("Failed to build the web command runtime: {error}"))?;
+        if !crate::web_host::commands::install(crate::web_host::commands::WebCommandContext {
+            runtime: Arc::new(desktop_runtime),
+            config_service,
+            workspace_service,
+            initial_workspace: workspace.clone(),
+            tokio: tokio::runtime::Handle::current(),
+        }) {
+            tracing::warn!("Web command context installed twice; keeping the first");
+        }
+        if !crate::web_host::event_pump::install_journal(session_event_journal) {
+            tracing::warn!("Web-face event journal installed twice; keeping the first");
+        }
+        tracing::info!("Web-face product command context attached");
+    }
+
     let (_, services) = build_local_runtime_services(&workspace.root_path, RUNTIME_EVENT_BUFFER)
         .context("Failed to build local runtime services")?;
     // M8: keep the workspace git port for the changes view before the runtime

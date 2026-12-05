@@ -381,16 +381,23 @@ fn startup_window_control(args: &Value, cx: &mut App) -> Option<Value> {
     }
 }
 
-/// `invoke` dispatch: the M0 stub table (the exact command set the dtk-gpui
-/// T9 end-to-end run validated), extended with the r7 T7 wiring
-/// (`startup_window_control`, `app.*`). Unknown commands return `None` — the
-/// bridge answers `unhandled by host hook` and the frontend rejects the
-/// promise visibly while the host log records the name.
+/// `invoke` dispatch: the r7 T9 core command domains first (startup snapshot,
+/// config, workspace, session main loop, permission mailbox — projected through
+/// `openbitfun-product-commands`), then the M0/T7 host table for the remaining
+/// surface. Unknown commands return `None` — the bridge answers
+/// `unhandled by host hook` and the frontend rejects the promise visibly while
+/// the host log records the name.
 fn handle_invoke(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
+    if let Some(outcome) = super::commands::dispatch(cmd, args) {
+        return match outcome {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
+                None
+            }
+        };
+    }
     match cmd {
-        // Startup snapshot: the clean no-workspace state (the frontend renders
-        // its empty workbench from it).
-        "initialize_workspace_startup_state" => Some(startup_workspace_snapshot()),
         "startup_window_control" => startup_window_control(args, cx),
         "app.getName" => Some(json!("OpenBitFun")),
         "app.hide" | "app.show" => Some(Value::Null),
@@ -399,50 +406,12 @@ fn handle_invoke(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
             "version": env!("CARGO_PKG_VERSION"),
             "uptime": 1
         })),
-        "get_config" => {
-            let path = args
-                .get("request")
-                .and_then(|request| request.get("path"))
-                .and_then(Value::as_str);
-            match path {
-                // No appearance selection configured → the frontend falls
-                // back to the system appearance.
-                Some("appearance.selection") => Some(Value::Null),
-                Some(path) => {
-                    tracing::debug!(target: "web_host", "get_config({path}) not implemented; null degrades");
-                    Some(Value::Null)
-                }
-                None => Some(json!({})),
-            }
-        }
-        "get_configs" => {
-            let paths = args
-                .get("request")
-                .and_then(|request| request.get("paths"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let map: serde_json::Map<String, Value> = paths
-                .iter()
-                .filter_map(|p| p.as_str().map(|p| (p.to_string(), Value::Null)))
-                .collect();
-            Some(Value::Object(map))
-        }
-        "set_config" | "reset_config" => Some(Value::Null),
-        "list_persisted_sessions_page" => Some(json!({
-            "sessions": [],
-            "next_cursor": Value::Null,
-            "total": 0
-        })),
         // Observer/mailbox-style commands answer with the container shape the
         // frontend expects.
         "list_miniapps" | "miniapp_worker_list_running" | "miniapp_market_installed_origins" => {
             Some(json!([]))
         }
         "miniapp_presentation" => Some(json!({ "ok": false, "reason": "gpui-webview host" })),
-        "list_pending_permission_requests" => {
-            Some(json!(super::event_pump::pending_permission_requests()))
-        }
         "dispatch_list_jobs" => Some(json!([])),
         // r7-webview T8: start the permission event forwarding (the desktop
         // `subscribe_permission_requests` contract); the pump answers through
@@ -537,13 +506,20 @@ mod tests {
     fn startup_snapshot_keeps_the_t9_shape(cx: &mut gpui_kit::TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            let value =
-                handle_invoke("initialize_workspace_startup_state", &Value::Null, cx).unwrap();
+            // The clean fallback the bootstrap injects before the runtime is
+            // assembled keeps the frontend contract shape.
+            let value = startup_workspace_snapshot();
             assert!(value.get("currentWorkspace").is_some());
             assert!(value
                 .get("openedWorkspaces")
                 .and_then(Value::as_array)
                 .is_some());
+            // Without an assembled product context the T9 command answers the
+            // inspected error path instead of inventing a snapshot.
+            assert_eq!(
+                handle_invoke("initialize_workspace_startup_state", &Value::Null, cx),
+                None
+            );
         });
     }
 
@@ -558,6 +534,14 @@ mod tests {
     #[gpui_kit::test]
     fn unknown_command_takes_the_error_path(cx: &mut gpui_kit::TestAppContext) {
         cx.update(|cx| {
+            // A command no domain owns (and no stub covers) is the visible
+            // bridge error path.
+            assert_eq!(
+                handle_invoke("git_status", &json!({ "request": {} }), cx),
+                None
+            );
+            // A T9 command without the assembled context is handled but fails
+            // loudly (None), never a fake success.
             assert_eq!(
                 handle_invoke("start_dialog_turn", &json!({ "request": {} }), cx),
                 None
@@ -601,11 +585,11 @@ mod tests {
                 handle_invoke("subscribe_permission_requests", &Value::Null, cx),
                 Some(Value::Null)
             );
-            // The pending snapshot without a runtime is the empty list the
-            // frontend renders (the same shape the M0 stub served).
+            // The pending snapshot is a product-context command now (r7 T9):
+            // without the assembled context it is the inspected error path.
             assert_eq!(
                 handle_invoke("list_pending_permission_requests", &Value::Null, cx),
-                Some(json!([]))
+                None
             );
         });
     }

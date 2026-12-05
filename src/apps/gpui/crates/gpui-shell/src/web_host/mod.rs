@@ -22,6 +22,7 @@
 
 pub mod assets;
 pub mod bootstrap;
+pub mod commands;
 pub mod event_pump;
 pub mod ipc;
 pub mod window_bridge;

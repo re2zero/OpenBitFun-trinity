@@ -77,11 +77,11 @@ pub(crate) fn install_hop(
     HOP_RX.set(std::sync::Mutex::new(Some(rx))).is_ok()
 }
 
-/// The delivery journal, once the pump has started. Command domains read the
-/// recorded projection from here (r7 T9); unused until that wiring lands.
-#[allow(dead_code)]
-pub(crate) fn journal() -> Option<&'static Arc<SessionEventJournal>> {
-    JOURNAL.get()
+/// Install the bootstrap-owned journal before the pump starts (r7 T9): the
+/// session application serves `load_session_event_backfill` from the same
+/// journal the pump records into, so a reopened page can prove contiguity.
+pub(crate) fn install_journal(journal: Arc<SessionEventJournal>) -> bool {
+    JOURNAL.set(journal).is_ok()
 }
 
 /// Take the receiver half of the hop channel. One taker: the face drains it.
@@ -244,8 +244,13 @@ fn deliver_permission_event(
 
 /// The durable store lives under this shell's isolation root, the same shape
 /// the desktop and the CLI peer host use: a Turn that outlives this process
-/// is replayable instead of frozen at the last checkpoint.
+/// is replayable instead of frozen at the last checkpoint. The bootstrap
+/// installs the shared journal (r7 T9) before the pump starts; this fallback
+/// keeps a pump started without it honest.
 fn build_journal() -> Arc<SessionEventJournal> {
+    if let Some(journal) = JOURNAL.get() {
+        return journal.clone();
+    }
     match openbitfun_core::infrastructure::try_get_path_manager_arc() {
         Ok(path_manager) => Arc::new(SessionEventJournal::new().with_store(Arc::new(
             FileSessionProjectionStore::new(runtime_event_log_dir(&path_manager)),
@@ -271,27 +276,6 @@ impl AgenticEventFeed for BroadcastFeed {
                 FeedItem::Lagged { skipped }
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => FeedItem::Closed,
-        }
-    }
-}
-
-/// The pending permission snapshot the desktop serves through
-/// `list_pending_permission_requests`, read from the embedded runtime.
-pub(crate) fn pending_permission_requests() -> Vec<Value> {
-    let Some(handle) = runtime::runtime_handle() else {
-        return Vec::new();
-    };
-    match handle.agent_runtime().pending_permission_requests() {
-        Ok(requests) => requests
-            .iter()
-            .filter_map(|request| serde_json::to_value(request).ok())
-            .collect(),
-        Err(error) => {
-            tracing::warn!(
-                "Failed to list pending permission requests: {}",
-                error.into_message()
-            );
-            Vec::new()
         }
     }
 }

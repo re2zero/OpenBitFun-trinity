@@ -24,8 +24,8 @@ use openbitfun_agent_runtime::sdk::{
     AgentSessionCreateResult, AgentSessionModeUpdateRequest, AgentSessionModelSelection,
     AgentSessionModelSelectionUpdateRequest, AgentSessionModelUpdateRequest, AgentSubmissionSource,
     AgentTurnCancellationRequest, AgentTurnInterruptionRequest, DialogSteerOutcome,
-    PermissionAuditRecord, PermissionGrant, PermissionGrantKey, PermissionReply, PermissionRequest,
-    RuntimeError, SessionEventBackfill, SessionEventProjectionSnapshot, SessionInteractionSnapshot,
+    PermissionAuditRecord, PermissionGrant, PermissionGrantKey, PermissionRequest, RuntimeError,
+    SessionEventBackfill, SessionEventProjectionSnapshot, SessionInteractionSnapshot,
 };
 use openbitfun_core::agentic::agents::AgentSource;
 use openbitfun_core::agentic::coordination::{
@@ -1138,16 +1138,6 @@ pub struct ListSessionsRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PermissionResponseRequest {
-    pub request_id: String,
-    pub reply: PermissionReplyKind,
-    pub feedback: Option<String>,
-    #[serde(default)]
-    pub updated_input: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PermissionProjectRequest {
     pub workspace_id: String,
 }
@@ -1506,29 +1496,12 @@ pub async fn list_project_permission_audit(
     })
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionReplyKind {
-    Once,
-    Always,
-    Reject,
-}
-
-fn permission_reply(request: PermissionResponseRequest) -> Result<PermissionReply, String> {
-    if let Some(updated_input) = request.updated_input {
-        if !matches!(request.reply, PermissionReplyKind::Once) || !updated_input.is_object() {
-            return Err("Edited input requires a one-time approval and an object".to_string());
-        }
-        return Ok(PermissionReply::OnceWithInput { updated_input });
-    }
-    Ok(match request.reply {
-        PermissionReplyKind::Once => PermissionReply::Once,
-        PermissionReplyKind::Always => PermissionReply::Always,
-        PermissionReplyKind::Reject => PermissionReply::Reject {
-            feedback: request.feedback,
-        },
-    })
-}
+// r7 T9: the permission reply projection moved to
+// `openbitfun-product-commands`; the GPUI web host answers the same mailbox
+// through the same neutral functions.
+pub use openbitfun_product_commands::commands::permissions::{
+    permission_reply, PermissionReplyKind, PermissionResponseRequest,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1550,10 +1523,9 @@ pub fn get_session_interaction_mailbox(
 pub fn list_pending_permission_requests(
     runtime: State<'_, DesktopRuntimeContext>,
 ) -> Result<Vec<PermissionRequest>, String> {
-    runtime
-        .agent_runtime()
-        .pending_permission_requests()
-        .map_err(|error| error.into_message())
+    openbitfun_product_commands::commands::permissions::list_pending_permission_requests(
+        runtime.agent_runtime(),
+    )
 }
 
 #[tauri::command]
@@ -1572,13 +1544,11 @@ pub async fn respond_permission(
     runtime: State<'_, DesktopRuntimeContext>,
     request: PermissionResponseRequest,
 ) -> Result<(), String> {
-    let request_id = request.request_id.clone();
-    let reply = permission_reply(request)?;
-    runtime
-        .agent_runtime()
-        .respond_permission(&request_id, reply)
-        .await
-        .map_err(|error| error.into_message())
+    openbitfun_product_commands::commands::permissions::respond_permission(
+        runtime.agent_runtime(),
+        request,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1586,13 +1556,11 @@ pub async fn respond_permission_batch(
     runtime: State<'_, DesktopRuntimeContext>,
     request: PermissionResponseRequest,
 ) -> Result<Vec<String>, String> {
-    let request_id = request.request_id.clone();
-    let reply = permission_reply(request)?;
-    runtime
-        .agent_runtime()
-        .respond_permission_batch(&request_id, reply)
-        .await
-        .map_err(|error| error.into_message())
+    openbitfun_product_commands::commands::permissions::respond_permission_batch(
+        runtime.agent_runtime(),
+        request,
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -4491,6 +4459,7 @@ fn system_time_to_unix_secs(time: std::time::SystemTime) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openbitfun_agent_runtime::sdk::PermissionReply;
     use openbitfun_core::service::session::{
         ModelRoundData, ToolCallData, ToolItemData, ToolResultData, TurnStatus, UserMessageData,
     };

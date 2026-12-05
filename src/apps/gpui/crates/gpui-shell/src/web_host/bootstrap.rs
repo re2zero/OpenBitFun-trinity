@@ -105,14 +105,26 @@ fn bootstrap_log_level() -> String {
         .unwrap_or_else(|| "info".to_string())
 }
 
-/// The clean no-workspace startup snapshot injected for the first paint.
+/// The workspace startup snapshot injected for the first paint (r7 T9).
 ///
-/// Honest state, identical to the M0 `initialize_workspace_startup_state`
-/// invoke answer (single source: [`ipc::startup_workspace_snapshot`]): the web
-/// host backend is not assembled yet, so there is nothing to restore. r7 T9
-/// replaces both with the assembled snapshot.
+/// `launch_main_window` prepares the real snapshot before the window exists
+/// (the desktop's `prepare_workspace_startup_bootstrap_snapshot` shape) and
+/// installs it here; the frontend consumes the global once and never calls the
+/// command on that path. A failed preparation falls back to the clean
+/// no-workspace state and the page asks `initialize_workspace_startup_state`
+/// instead.
+static STARTUP_WORKSPACE_STATE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+
+/// Install the prepared startup snapshot before the face builds its script.
+pub(crate) fn install_startup_workspace_state(state: Value) -> bool {
+    STARTUP_WORKSPACE_STATE.set(state).is_ok()
+}
+
 fn workspace_startup_state() -> Value {
-    ipc::startup_workspace_snapshot()
+    STARTUP_WORKSPACE_STATE
+        .get()
+        .cloned()
+        .unwrap_or_else(ipc::startup_workspace_snapshot)
 }
 
 /// Builds the bootstrap initialization script (runs before the bundle).

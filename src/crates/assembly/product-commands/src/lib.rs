@@ -12,6 +12,8 @@
 //! - interface-layer crates (for example `openbitfun-acp`) are projected
 //!   through host-owned adapter state, not imported here.
 
+pub mod commands;
+pub mod dto;
 pub mod event_coalescer;
 pub mod event_delivery;
 pub mod runtime;
