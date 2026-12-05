@@ -29,3 +29,7 @@ pub mod tasks;
 pub mod the_host;
 pub mod transcript;
 pub mod tray;
+// r7-webview T3: the web hosting face (feature-gated like dtk-gpui's own
+// webview crate; default builds never touch the webkit stack).
+#[cfg(feature = "webview")]
+pub mod web_host;

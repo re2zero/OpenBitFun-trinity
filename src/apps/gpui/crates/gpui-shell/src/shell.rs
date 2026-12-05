@@ -2953,6 +2953,41 @@ pub(crate) fn sync_close_quits(cx: &App) {
     CLOSE_QUITS.store(quits, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Shared main-window options for both roots (native shell and r7 web face).
+fn main_window_options() -> WindowOptions {
+    WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some(SharedString::from("OpenBitFun")),
+            ..TitleBar::title_bar_options()
+        }),
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(80.), px(80.)),
+            size: size(px(1180.), px(760.)),
+        })),
+        window_min_size: Some(size(px(960.), px(640.))),
+        // Window surface: the DTK palettes paint the shell chrome
+        // opaque (window/base roles), so the compositor blur has
+        // nothing to show through. Only Wayland has a per-window
+        // blur protocol (KDE's blur manager) and the shell still
+        // opts into it there. On X11 `Blurred` switches the wgpu
+        // surface to the transparent pipeline with no blur behind
+        // it and visibly shifts the whole window's color rendition
+        // (measured on the pre-DTK palette: #0e0e10 rendered as
+        // rgb(18,19,41), reproduced on Xvfb, absent with Opaque),
+        // so X11 stays opaque. Override with
+        // OPENBITFUN_GPUI_FORCE_BLUR for X11 blur experiments.
+        window_background: if std::env::var("WAYLAND_DISPLAY").is_ok()
+            || std::env::var("WAYLAND_SOCKET").is_ok()
+            || std::env::var("OPENBITFUN_GPUI_FORCE_BLUR").is_ok()
+        {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
+        ..TitleBar::window_options()
+    }
+}
+
 /// Bootstraps theme/i18n/runtime assembly and opens the main window. Called
 /// from the binary entry after the process-lifetime tokio runtime exists.
 pub fn launch_main_window(tokio_handle: tokio::runtime::Handle) {
@@ -3010,41 +3045,33 @@ pub fn launch_main_window(tokio_handle: tokio::runtime::Handle) {
 
         runtime::spawn_bootstrap(tokio_handle, event_tx);
 
-        let open_result = gpui_kit::open_window(
-            WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("OpenBitFun")),
-                    ..TitleBar::title_bar_options()
-                }),
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: point(px(80.), px(80.)),
-                    size: size(px(1180.), px(760.)),
-                })),
-                window_min_size: Some(size(px(960.), px(640.))),
-                // Window surface: the DTK palettes paint the shell chrome
-                // opaque (window/base roles), so the compositor blur has
-                // nothing to show through. Only Wayland has a per-window
-                // blur protocol (KDE's blur manager) and the shell still
-                // opts into it there. On X11 `Blurred` switches the wgpu
-                // surface to the transparent pipeline with no blur behind
-                // it and visibly shifts the whole window's color rendition
-                // (measured on the pre-DTK palette: #0e0e10 rendered as
-                // rgb(18,19,41), reproduced on Xvfb, absent with Opaque),
-                // so X11 stays opaque. Override with
-                // OPENBITFUN_GPUI_FORCE_BLUR for X11 blur experiments.
-                window_background: if std::env::var("WAYLAND_DISPLAY").is_ok()
-                    || std::env::var("WAYLAND_SOCKET").is_ok()
-                    || std::env::var("OPENBITFUN_GPUI_FORCE_BLUR").is_ok()
-                {
-                    WindowBackgroundAppearance::Blurred
-                } else {
-                    WindowBackgroundAppearance::Opaque
-                },
-                ..TitleBar::window_options()
-            },
-            cx,
-            |window, cx| cx.new(|cx| ShellWindow::new(view_event_tx, event_rx, window, cx)),
-        );
+        // r7-webview T3: when a web-ui source resolves, the window mounts the
+        // full-window `DtkWebView` root instead of the native page shell (a
+        // launch-time branch, not a tab; M4 retires the native pages). The
+        // init sequence above still ran — the DTK palette and fonts feed the
+        // webview CSS variables — and the bootstrap runtime stays the same
+        // embedded assembly the native face uses.
+        #[cfg(all(feature = "webview", target_os = "linux"))]
+        if crate::web_host::assets::resolve().is_some() {
+            use crate::web_host::WebFace;
+            let open_result = gpui_kit::open_window(main_window_options(), cx, |window, cx| {
+                cx.new(|cx| WebFace::new(view_event_tx, event_rx, window, cx))
+            });
+            match open_result {
+                Ok(_) => {
+                    tracing::info!("Main window opened (web face)");
+                    cx.activate(true);
+                }
+                Err(err) => {
+                    tracing::error!("Failed to open the web face window: {}", err);
+                }
+            }
+            return;
+        }
+
+        let open_result = gpui_kit::open_window(main_window_options(), cx, |window, cx| {
+            cx.new(|cx| ShellWindow::new(view_event_tx, event_rx, window, cx))
+        });
 
         match open_result {
             Ok(_) => {

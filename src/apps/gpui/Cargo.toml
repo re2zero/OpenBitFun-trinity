@@ -26,6 +26,12 @@ gpui-terminal = { path = "crates/gpui-terminal" }
 tokio = { workspace = true, features = ["fs", "io-util", "rt-multi-thread", "sync"] }
 tracing = { workspace = true }
 
+[features]
+# r7-webview T3: passthrough to the shell's web hosting face. Building the
+# binary with `--features webview` mounts the full-window DtkWebView root and
+# locks the Linux backend to X11/XWayland.
+webview = ["gpui-shell/webview"]
+
 [dev-dependencies]
 # examples/ seeders import the runtime closure types directly.
 openbitfun-core = { path = "../../../src/crates/assembly/core", features = ["test-support"] }
