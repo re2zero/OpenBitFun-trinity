@@ -6136,6 +6136,34 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
         let config_service = get_global_config_service().await.map_err(|error| {
             anyhow::anyhow!("Config service unavailable for the web commands: {error}")
         })?;
+        // r7-webview T19: the MiniApp owner (catalog, drafts, JS workers) over
+        // this host's user root. The in-product tab presentation registry
+        // lives in the web host module; the independent Shell executable and
+        // system launcher installs stay outside this build (explicit
+        // unsupported, never a fake surface).
+        let miniapp_manager =
+            openbitfun_product_commands::commands::miniapp::initialize_process_miniapp_manager(
+                path_manager.clone(),
+            )
+            .await;
+        // The dev tree keeps the worker host beside the desktop resources; a
+        // packaged layout resolves through the shared candidate list.
+        let dev_worker_host = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../desktop/resources/worker_host.js");
+        let js_worker_pool = openbitfun_product_commands::commands::miniapp::build_worker_pool(
+            path_manager.clone(),
+            Some(dev_worker_host.as_path()),
+        );
+        let miniapp_services =
+            openbitfun_product_commands::commands::miniapp::MiniAppCommandServices::new(
+                miniapp_manager,
+                js_worker_pool,
+            );
+        if !crate::web_host::miniapp_commands::install(miniapp_services, config_service.clone()) {
+            tracing::warn!("MiniApp host state installed twice; keeping the first");
+        }
+        // The Agent-facing surface host (desktop `miniapp_web_host` parity).
+        crate::web_host::miniapp_surface::install();
         let ssh_slot = Arc::new(tokio::sync::RwLock::new(
             None::<openbitfun_core::service::remote_ssh::SSHConnectionManager>,
         ));

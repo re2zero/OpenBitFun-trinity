@@ -40,6 +40,9 @@ openbitfun-core = { path = "../../../../../src/crates/assembly/core", features =
     # repair-PR publisher.
     "the-host",
     "review-platform",
+    # r7-webview T19: the MiniApp manager/worker own the same app catalog,
+    # drafts and host primitives the desktop host serves.
+    "tools-miniapp",
 ] }
 # E3 batch 5: the ACP agents page reads and writes the external-agent config
 # through the core ACP client service (the same service the desktop host
@@ -53,11 +56,18 @@ openbitfun-core-types = { path = "../../../../../src/crates/contracts/core-types
 openbitfun-events = { path = "../../../../../src/crates/contracts/events" }
 openbitfun-product-domains = { path = "../../../../../src/crates/contracts/product-domains", features = [
     "external-sources",
+    # r7-webview T19: the host-owned MiniApp presentation registry.
+    "miniapp",
 ] }
 # r7-webview T8: the web-face event pump drives the same neutral delivery
 # pipeline (coalescer + scheduling) as the desktop host. Command domains
 # follow through this crate with T9.
 openbitfun-product-commands = { path = "../../../../../src/crates/assembly/product-commands" }
+# r7-webview T19: the presentation registry (instances/views/leases) is a
+# portable services owner; the web face keeps it in-process for tabs.
+openbitfun-services-integrations = { path = "../../../../../src/crates/services/services-integrations", features = [
+    "miniapp-runtime",
+] }
 openbitfun-runtime-ports = { path = "../../../../../src/crates/contracts/runtime-ports", features = [
     "agent-api",
     "git-port",

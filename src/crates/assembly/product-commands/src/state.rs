@@ -10,9 +10,7 @@ use crate::workspace_activation::{
 use openbitfun_core::agentic::side_question::SideQuestionRuntime;
 use openbitfun_core::agentic::{agents, tools};
 use openbitfun_core::infrastructure::ai::{AIClient, AIClientFactory};
-use openbitfun_core::miniapp::{
-    initialize_global_miniapp_manager, seed_builtin_miniapps, JsWorkerPool, MiniAppManager,
-};
+use openbitfun_core::miniapp::{JsWorkerPool, MiniAppManager};
 use openbitfun_core::service::remote_ssh::{
     global_port_forward_manager, init_remote_workspace_manager, PortForwardManager,
     RemoteFileService, RemoteTerminalManager, SSHConnectionManager,
@@ -173,50 +171,19 @@ impl AppState {
         };
         let path_manager = workspace_service.path_manager().clone();
 
-        let miniapp_manager = Arc::new(MiniAppManager::new(path_manager.clone()));
-        initialize_global_miniapp_manager(miniapp_manager.clone());
-        match miniapp_manager.mark_stale_drafts_for_cleanup().await {
-            Ok(cleanup_targets) if !cleanup_targets.is_empty() => {
-                let cleanup_manager = miniapp_manager.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = cleanup_manager.cleanup_marked_drafts(cleanup_targets).await {
-                        log::warn!("Failed to clean marked miniapp drafts: {}", e);
-                    }
-                });
-            }
-            Ok(_) => {}
-            Err(e) => {
-                log::warn!("Failed to mark stale miniapp drafts for cleanup: {}", e);
-            }
-        }
-        if let Err(e) = seed_builtin_miniapps(&miniapp_manager).await {
-            log::warn!("Failed to seed built-in miniapps: {}", e);
-        }
+        let miniapp_manager =
+            crate::commands::miniapp::initialize_process_miniapp_manager(path_manager.clone())
+                .await;
 
-        let worker_host_path = match resolve_worker_host_path(dev_worker_host_path.as_deref()) {
-            Some(p) => {
-                log::info!("Resolved worker_host.js at: {}", p.display());
-                p
-            }
-            None => {
-                log::warn!(
-                    "worker_host.js not found in any candidate location; \
-                     MiniApp Workers will not start"
-                );
-                std::path::PathBuf::from("worker_host.js")
-            }
-        };
         let speech_service = Arc::new(SpeechService::new(SpeechStoragePaths::new(
             path_manager.speech_models_dir(),
             path_manager.speech_model_downloads_dir(),
             path_manager.speech_input_temp_dir(),
         )));
-        let js_worker_pool = JsWorkerPool::new(path_manager, worker_host_path)
-            .ok()
-            .map(Arc::new);
-        if js_worker_pool.is_none() {
-            log::warn!("JsWorkerPool not initialized (missing worker_host.js or no Bun/Node)");
-        }
+        let js_worker_pool = crate::commands::miniapp::build_worker_pool(
+            path_manager,
+            dev_worker_host_path.as_deref(),
+        );
 
         let statistics = Arc::new(RwLock::new(AppStatistics {
             sessions_created: 0,
@@ -568,60 +535,4 @@ impl AppState {
     pub async fn is_remote_workspace(&self) -> bool {
         self.remote_workspace.read().await.is_some()
     }
-}
-
-/// Try every layout we know about for `worker_host.js`, dev or bundled:
-///   0. the host-provided dev override (e.g. the desktop manifest resources).
-///   1. `CARGO_MANIFEST_DIR/resources/worker_host.js` — `cargo run` from this crate.
-///   2. `<exe_dir>/resources/worker_host.js` — generic side-by-side bundle.
-///   3. `<exe_dir>/../Resources/resources/worker_host.js` — macOS `.app` (Tauri
-///      copies bundle.resources into `Contents/Resources/`).
-///   4. `<exe_dir>/../Resources/worker_host.js` — flat macOS layout fallback.
-///   5. `<exe_dir>/../lib/<bin>/resources/worker_host.js` — typical Linux deb/AppImage.
-///   6. `<exe_dir>/../share/<bin>/resources/worker_host.js` — alt Linux layout.
-fn resolve_worker_host_path(dev_override: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-
-    if let Some(dev_override) = dev_override {
-        candidates.push(dev_override.to_path_buf());
-    }
-
-    candidates.push(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("resources")
-            .join("worker_host.js"),
-    );
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join("resources").join("worker_host.js"));
-            if let Some(parent) = exe_dir.parent() {
-                candidates.push(
-                    parent
-                        .join("Resources")
-                        .join("resources")
-                        .join("worker_host.js"),
-                );
-                candidates.push(parent.join("Resources").join("worker_host.js"));
-                if let Some(bin_name) = exe.file_name().and_then(|s| s.to_str()) {
-                    candidates.push(
-                        parent
-                            .join("lib")
-                            .join(bin_name)
-                            .join("resources")
-                            .join("worker_host.js"),
-                    );
-                    candidates.push(
-                        parent
-                            .join("share")
-                            .join(bin_name)
-                            .join("resources")
-                            .join("worker_host.js"),
-                    );
-                }
-            }
-        }
-    }
-
-    candidates.into_iter().find(|p| p.exists())
 }

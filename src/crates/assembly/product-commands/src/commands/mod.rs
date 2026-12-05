@@ -16,6 +16,7 @@ pub mod git;
 pub mod i18n;
 pub mod insights;
 pub mod mcp;
+pub mod miniapp;
 pub mod permissions;
 pub mod session;
 pub mod settings;

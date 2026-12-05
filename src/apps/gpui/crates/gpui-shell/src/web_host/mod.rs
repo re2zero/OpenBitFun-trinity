@@ -28,6 +28,8 @@ pub mod commands;
 pub mod desktop_cards;
 pub mod event_pump;
 pub mod ipc;
+pub mod miniapp_commands;
+pub mod miniapp_surface;
 pub mod product_control;
 pub mod seams;
 pub mod session_commands;

@@ -526,6 +526,17 @@ fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
             }
         };
     }
+    // r7 T19: the MiniApp domain (catalog, drafts, JS workers, host
+    // primitives, AI bridge and the in-product tab presentation registry).
+    if let Some(outcome) = super::miniapp_commands::dispatch(cmd, args) {
+        return match outcome {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
+                None
+            }
+        };
+    }
     if let Some(outcome) = super::commands::dispatch_with_cx(cmd, args, cx) {
         return match outcome {
             Ok(value) => Some(value),
@@ -556,12 +567,7 @@ fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
         "startup_window_control" => startup_window_control(args, cx),
         "app.getName" => Some(json!("OpenBitFun")),
         "app.hide" | "app.show" => Some(Value::Null),
-        // Observer/mailbox-style commands answer with the container shape the
-        // frontend expects.
-        "list_miniapps" | "miniapp_worker_list_running" | "miniapp_market_installed_origins" => {
-            Some(json!([]))
-        }
-        "miniapp_presentation" => Some(json!({ "ok": false, "reason": "gpui-webview host" })),
+        // r7 T19: the MiniApp domain is served by `miniapp_commands` above.
         // r7-webview T8: start the permission event forwarding (the desktop
         // `subscribe_permission_requests` contract); the pump answers through
         // `permission://event` pushes.
