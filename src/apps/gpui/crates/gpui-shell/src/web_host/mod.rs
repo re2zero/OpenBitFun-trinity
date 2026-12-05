@@ -77,9 +77,11 @@ impl WebFace {
                 // outside clicks), so the WebKitGTK IM context never attaches
                 // to the input method and typing passes raw letters even when
                 // the desktop IME is switched to Chinese (公子 T4 finding).
-                let _ = web.read(cx).webview().read(cx).focus();
                 #[cfg(target_os = "linux")]
-                probe_native_view(web.read(cx).webview().read(cx).raw());
+                {
+                    grab_native_focus(web.read(cx).webview().read(cx).raw());
+                    probe_native_view(web.read(cx).webview().read(cx).raw());
+                }
                 let wry = web.read(cx).webview().read(cx).handle();
                 (Some(web), Some(wry), None)
             }
@@ -119,7 +121,8 @@ impl Render for WebFace {
                         let bounds = hook_bounds.clone();
                         window.on_mouse_event(move |event: &MouseDownEvent, _, _, _| {
                             if bounds.get().contains(&event.position) {
-                                let _ = wry.raw().focus();
+                                #[cfg(target_os = "linux")]
+                                grab_native_focus(wry.raw());
                             }
                         });
                     },
@@ -136,6 +139,29 @@ impl Render for WebFace {
             (None, _, Some(failure)) => failure_panel(cx, &failure).into_any_element(),
             _ => div().size_full().into_any_element(),
         }
+    }
+}
+
+/// T4 IME: give the foreign container window the focus a window manager
+/// would. The probed facts (ime2.log): the container GtkWindow is never
+/// active (`toplevel active=false`), the widget never gains the FOCUSED state
+/// flag, and `grab_focus` alone is a no-op on an inactive toplevel — so the
+/// WebKit input-method context exists but never receives focus-in, and fcitx
+/// never attaches. `gdk_window_focus` moves the X input focus onto the
+/// container and delivers the FocusIn GDK needs to mark the GtkWindow active;
+/// combined with `grab_focus` the IM chain then engages.
+#[cfg(target_os = "linux")]
+fn grab_native_focus(raw: &lb_wry::WebView) {
+    use gtk::prelude::*;
+    use lb_wry::WebViewExtUnix as _;
+
+    let _ = raw.focus();
+    if let Some(window) = raw
+        .webview()
+        .toplevel()
+        .and_then(|toplevel| toplevel.window())
+    {
+        window.focus(0); // 0 = GDK_CURRENT_TIME
     }
 }
 
@@ -171,10 +197,12 @@ fn probe_native_view(raw: &lb_wry::WebView) {
         widget.input_method_context().is_some()
     );
     eprintln!(
-        "web-host probe: WAYLAND_DISPLAY={:?} GTK_IM_MODULE={:?} XDG_SESSION_TYPE={:?}",
+        "web-host probe: WAYLAND_DISPLAY={:?} GTK_IM_MODULE={:?} XDG_SESSION_TYPE={:?} DMABUF_DISABLED={:?} COMPOSITING_DISABLED={:?}",
         std::env::var("WAYLAND_DISPLAY").ok(),
         std::env::var("GTK_IM_MODULE").ok(),
         std::env::var("XDG_SESSION_TYPE").ok(),
+        std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").ok(),
+        std::env::var("WEBKIT_DISABLE_COMPOSITING_MODE").ok(),
     );
     widget.connect_state_flags_changed(|_widget, flags| {
         eprintln!("web-host probe: state-flags changed -> {flags:?}");
