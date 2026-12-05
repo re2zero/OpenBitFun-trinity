@@ -1,8 +1,8 @@
 use super::*;
 use crate::runtime::ToolStatus;
 use crate::tabs;
-use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::Modifiers;
+use gpui_kit::test::TestWindowExt as _;
 use openbitfun_core::service::i18n::LocaleId;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -1042,6 +1042,7 @@ fn transcript_list_renders_visible_range_only(cx: &mut gpui_kit::TestAppContext)
 fn settings_page_renders_headlessly(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        gpui_foundation::dtk_support::init(cx);
         let presets = theme::load_presets();
         let active = presets
             .iter()
@@ -1092,6 +1093,7 @@ fn settings_page_renders_headlessly(cx: &mut gpui_kit::TestAppContext) {
 fn settings_new_field_pages_lay_out(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        gpui_foundation::dtk_support::init(cx);
         let presets = theme::load_presets();
         let active = presets
             .iter()
@@ -1369,6 +1371,7 @@ fn settings_new_field_pages_lay_out(cx: &mut gpui_kit::TestAppContext) {
 fn settings_scene_nav_selects_pages_and_searches(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        gpui_foundation::dtk_support::init(cx);
         let presets = theme::load_presets();
         let active = presets
             .iter()
@@ -1490,6 +1493,7 @@ fn set_settings_search_for_test(
 fn settings_models_page_renders_the_catalog(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        gpui_foundation::dtk_support::init(cx);
         let presets = theme::load_presets();
         let active = presets
             .iter()
@@ -1571,6 +1575,7 @@ impl Render for SettingsHarness {
 fn dock_split_keeps_the_body_sized(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        gpui_foundation::dtk_support::init(cx);
         let presets = theme::load_presets();
         let active = presets
             .iter()
@@ -1640,6 +1645,7 @@ fn dock_split_keeps_the_body_sized(cx: &mut gpui_kit::TestAppContext) {
 fn status_bar_lays_out_at_the_window_bottom(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        gpui_foundation::dtk_support::init(cx);
         let presets = theme::load_presets();
         let active = presets
             .iter()
@@ -5045,6 +5051,10 @@ fn visible_session_rows(
 fn install_shell_globals(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        // r6 T4: the migrated settings pages render DTK controls, whose theme
+        // and palette come from the DTK globals. Bootstrapping them here
+        // mirrors the shell boot order (gpui_kit::init -> dtk_support::init).
+        gpui_foundation::dtk_support::init(cx);
         let presets = theme::load_presets();
         let active = presets
             .iter()
@@ -5438,10 +5448,12 @@ fn resources_dock_into_the_session_panel_and_pop_out(cx: &mut gpui_kit::TestAppC
             // Session tab active: Files docks, no scene tab appears.
             shell.toggle_files_view(window, cx);
             assert_eq!(shell.resource_panel, Some(ResourcePanelKind::Files));
-            assert!(shell
-                .tabs
-                .index_of(&TabKind::Scene(tabs::SceneId::Files))
-                .is_none());
+            assert!(
+                shell
+                    .tabs
+                    .index_of(&TabKind::Scene(tabs::SceneId::Files))
+                    .is_none()
+            );
             // The other kind swaps the docked panel in place.
             shell.toggle_git_view(window, cx);
             assert_eq!(shell.resource_panel, Some(ResourcePanelKind::Git));
@@ -5459,10 +5471,12 @@ fn resources_dock_into_the_session_panel_and_pop_out(cx: &mut gpui_kit::TestAppC
             // The two forms are exclusive: docking evicts the main tab
             // while keeping the page entity alive across the move.
             shell.dock_resource_panel(ResourcePanelKind::Git, cx);
-            assert!(shell
-                .tabs
-                .index_of(&TabKind::Scene(tabs::SceneId::Git))
-                .is_none());
+            assert!(
+                shell
+                    .tabs
+                    .index_of(&TabKind::Scene(tabs::SceneId::Git))
+                    .is_none()
+            );
             assert!(shell.git.is_some(), "the mount move keeps the entity");
         });
     });
@@ -6572,10 +6586,12 @@ fn terminal_profiles_upsert_and_delete_flow_through_the_mirror(cx: &mut gpui_kit
         assert_eq!(profiles[0].name, "dev2");
 
         settings::delete_terminal_profile(&id, cx);
-        assert!(settings::ShellConfig::current(cx)
-            .terminal
-            .profiles
-            .is_empty());
+        assert!(
+            settings::ShellConfig::current(cx)
+                .terminal
+                .profiles
+                .is_empty()
+        );
     });
 }
 
@@ -7286,8 +7302,8 @@ fn the_host_runtime_snapshot_carries_subject_identity_to_the_page(
     cx: &mut gpui_kit::TestAppContext,
 ) {
     use openbitfun_product_domains::the_host::{
-        SubjectIdentity, WorkCaseEvent, WorkCaseEventKind, WorkboardSnapshot,
-        SUBJECT_CONTRACT_VERSION, SUBJECT_FOCUS_HASH_UNHASHED,
+        SUBJECT_CONTRACT_VERSION, SUBJECT_FOCUS_HASH_UNHASHED, SubjectIdentity, WorkCaseEvent,
+        WorkCaseEventKind, WorkboardSnapshot,
     };
 
     let (shell, mut window) = the_host_review_shell!(cx);

@@ -15,8 +15,8 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::sidebar::{Sidebar, SidebarFooter, SidebarItem};
 use gpui_kit::component::{ActiveTheme, Collapsible, Disableable, Sizable, StyledExt, WindowExt};
 use gpui_kit::{
-    div, prelude::*, px, Anchor, App, Entity, Global, IntoElement, SharedString, WeakEntity,
-    Window, WindowAppearance,
+    Anchor, App, Entity, Global, IntoElement, SharedString, WeakEntity, Window, WindowAppearance,
+    div, prelude::*, px,
 };
 use openbitfun_core::service::config::get_global_config_service;
 use openbitfun_core::service::config::types::GlobalConfig;
@@ -29,8 +29,8 @@ use gpui_host::update::UpdateUiState;
 // The terminal value domains live with the terminal crate so the panes and
 // this grid validate against the same constants.
 use gpui_terminal::config::{
-    valid_font_size, valid_scrollback, TerminalSettings, MAX_FONT_SIZE, MAX_SCROLLBACK,
-    MIN_FONT_SIZE, MIN_SCROLLBACK,
+    MAX_FONT_SIZE, MAX_SCROLLBACK, MIN_FONT_SIZE, MIN_SCROLLBACK, TerminalSettings,
+    valid_font_size, valid_scrollback,
 };
 
 /// Dot-paths of the shared-config entries this page owns. They are the same
@@ -1273,6 +1273,37 @@ pub(crate) fn category_entries(category: SettingsCategory) -> &'static [Settings
             SettingsEntry::Diagnostics,
         ],
     }
+}
+
+/// Parses an [`entry_slug`] back to its entry. Used by the one-shot
+/// `OPENBITFUN_GPUI_SETTINGS_AUTOOPEN` automation hook, which accepts a page
+/// slug so a screenshot run can land on a non-default page.
+pub(crate) fn entry_from_slug(slug: &str) -> Option<SettingsEntry> {
+    let slug = slug.trim();
+    if slug.is_empty() {
+        return Some(SettingsEntry::General);
+    }
+    let entries = [
+        SettingsEntry::General,
+        SettingsEntry::Appearance,
+        SettingsEntry::Terminal,
+        SettingsEntry::Models,
+        SettingsEntry::Memory,
+        SettingsEntry::Shortcuts,
+        SettingsEntry::SessionSearch,
+        SettingsEntry::WorktreesGit,
+        SettingsEntry::Permissions,
+        SettingsEntry::Automation,
+        SettingsEntry::WebSearch,
+        SettingsEntry::Skills,
+        SettingsEntry::Agents,
+        SettingsEntry::Mcp,
+        SettingsEntry::ExternalAgents,
+        SettingsEntry::Usage,
+        SettingsEntry::Archived,
+        SettingsEntry::Diagnostics,
+    ];
+    entries.into_iter().find(|entry| entry_slug(*entry) == slug)
 }
 
 /// Stable element-id slug for a tree entry (page keys, debug selectors).
@@ -7450,6 +7481,27 @@ mod tests {
             .sum();
         assert_eq!(total, 18, "17 real pages + 1 jump page");
         assert_eq!(HIDDEN_REGISTRY_PAGES.len(), 4);
+    }
+
+    /// The automation hook's page lookup: every tree slug resolves back to its
+    /// own entry, an empty value means the default page, and an unknown slug
+    /// is rejected (the caller falls back to General).
+    #[test]
+    fn entry_slug_round_trips_for_the_auto_open_hook() {
+        let entries = SETTINGS_CATEGORIES
+            .iter()
+            .flat_map(|&category| category_entries(category).iter().copied());
+        for entry in entries {
+            assert_eq!(
+                entry_from_slug(entry_slug(entry)),
+                Some(entry),
+                "slug {} must resolve back",
+                entry_slug(entry)
+            );
+        }
+        assert_eq!(entry_from_slug(""), Some(SettingsEntry::General));
+        assert_eq!(entry_from_slug("skills"), Some(SettingsEntry::Skills));
+        assert_eq!(entry_from_slug("no-such-page"), None);
     }
 
     /// The two shell-owned registry pages (parity §2.1). Only

@@ -66,6 +66,9 @@ gpui-foundation = { path = "../gpui-foundation" }
 gpui-host = { path = "../gpui-host" }
 gpui-terminal = { path = "../gpui-terminal" }
 gpui-kit = { workspace = true }
+# r6 T4: the DTK control line the adapted pages render through (path-sourced
+# per D3 until T10). Only the lane crates reference dtk-gpui.
+dtk-gpui = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }

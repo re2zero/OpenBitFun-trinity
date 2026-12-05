@@ -11,6 +11,7 @@
 #![recursion_limit = "256"]
 
 pub mod acp;
+pub(crate) mod dtk_controls;
 pub mod files;
 pub mod git;
 pub mod insights;

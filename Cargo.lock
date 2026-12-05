@@ -5221,6 +5221,7 @@ dependencies = [
  "chrono-tz",
  "cron",
  "dirs 6.0.0",
+ "dtk-gpui",
  "futures-util",
  "gpui-foundation",
  "gpui-host",

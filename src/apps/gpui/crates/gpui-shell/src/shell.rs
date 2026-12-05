@@ -9,12 +9,15 @@
 use crate::{markdown, runtime, settings};
 use gpui_foundation::{dtk_support, i18n, theme};
 
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use gpui_kit::InteractiveElement as _;
+use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
 use gpui_kit::component::InteractiveElementExt as _;
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{
+    ActiveTheme, Collapsible, Disableable, Icon, Sizable, StyledExt, TitleBar, WindowExt,
     bubble::{Bubble, BubbleContent, BubbleVariant},
     button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariant, ButtonVariants},
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
@@ -25,15 +28,12 @@ use gpui_kit::component::{
     shimmer::ShimmerText,
     sidebar::{Sidebar, SidebarFooter, SidebarItem},
     text::TextView,
-    ActiveTheme, Collapsible, Disableable, Icon, Sizable, StyledExt, TitleBar, WindowExt,
 };
-use gpui_kit::InteractiveElement as _;
-use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::{
-    div, img, point, prelude::*, px, size, Anchor, App, Bounds, ClipboardEntry, ClipboardItem,
-    Context, ElementId, Entity, ExternalPaths, FontWeight, Image, ImageFormat, Pixels,
-    SharedString, StyleRefinement, SystemNotification, TitlebarOptions, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions,
+    Anchor, App, Bounds, ClipboardEntry, ClipboardItem, Context, ElementId, Entity, ExternalPaths,
+    FontWeight, Image, ImageFormat, Pixels, SharedString, StyleRefinement, SystemNotification,
+    TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowOptions, div, img, point, prelude::*, px, size,
 };
 use openbitfun_agent_runtime::sdk::{PendingUserQuestion, PermissionReply, PermissionRequest};
 use openbitfun_runtime_ports::{AgentInputAttachment, AgentSessionLineageSnapshot};
@@ -50,7 +50,7 @@ use crate::transcript::{self, ToolKind};
 use gpui_foundation::assets::ShellAssets;
 use gpui_foundation::i18n::ShellText;
 use gpui_foundation::subagent_identity;
-use gpui_foundation::theme::{ShellState, DEFAULT_PRESET_ID};
+use gpui_foundation::theme::{DEFAULT_PRESET_ID, ShellState};
 use gpui_terminal::terminal::pane::TerminalPane;
 
 /// Which surface the main content area shows. The shell's main area is a tab
@@ -90,9 +90,9 @@ pub(crate) use chat_view::ChildContext;
 pub(crate) use chat_view::ChildKind;
 pub(crate) use chat_view::ReviewActivityKind;
 pub(crate) use chat_view::SubagentLink;
-pub(crate) use composer::resolve_quick_action_text;
 pub(crate) use composer::QUICK_ACTION_COMMIT_DEFAULTS;
 pub(crate) use composer::QUICK_ACTION_CREATE_PR_DEFAULTS;
+pub(crate) use composer::resolve_quick_action_text;
 pub(crate) use dialogs::open_the_host_case_dialog;
 pub(crate) use nav::brand_empty;
 pub(crate) use nav::brand_empty_card;
@@ -262,8 +262,11 @@ pub(crate) struct ShellWindow {
     /// a maximized panel with nothing in it would be an empty scene.
     resource_panel_maximized: bool,
     /// One-shot automation hooks for the settings page and the changes view,
-    /// mirroring `OPENBITFUN_GPUI_TERMINAL_AUTOOPEN`.
-    settings_auto_open: bool,
+    /// mirroring `OPENBITFUN_GPUI_TERMINAL_AUTOOPEN`. The settings hook takes
+    /// an optional page slug (`OPENBITFUN_GPUI_SETTINGS_AUTOOPEN=skills`) so a
+    /// frame run lands on a non-default page; empty/unset leaves it off and an
+    /// unknown slug falls back to General.
+    settings_auto_open: Option<settings::SettingsEntry>,
     /// The settings page the settings nav has selected (web
     /// `useSettingsStore.activePageId`). A window preference, like the tab
     /// strip: switching tabs keeps it, and the nav column shows it while the
@@ -667,7 +670,12 @@ impl ShellWindow {
             panel_width: px(DEFAULT_RESOURCE_PANEL_WIDTH),
             resource_panel_side: PanelSide::Right,
             resource_panel_maximized: false,
-            settings_auto_open: std::env::var_os("OPENBITFUN_GPUI_SETTINGS_AUTOOPEN").is_some(),
+            settings_auto_open: std::env::var_os("OPENBITFUN_GPUI_SETTINGS_AUTOOPEN").map(|_| {
+                std::env::var("OPENBITFUN_GPUI_SETTINGS_AUTOOPEN")
+                    .ok()
+                    .and_then(|value| settings::entry_from_slug(&value))
+                    .unwrap_or(settings::SettingsEntry::General)
+            }),
             settings_page: settings::SettingsEntry::General,
             settings_search_input,
             git_auto_open: std::env::var_os("OPENBITFUN_GPUI_GIT_AUTOOPEN").is_some(),
@@ -2410,8 +2418,8 @@ impl Render for ShellWindow {
                 self.terminal_auto_open = false;
                 self.open_terminal_panel(window, cx);
             }
-            if self.settings_auto_open {
-                self.settings_auto_open = false;
+            if let Some(entry) = self.settings_auto_open.take() {
+                self.settings_page = entry;
                 self.open_settings_view(cx);
             }
             if self.git_auto_open {
@@ -2692,23 +2700,25 @@ impl Render for ShellWindow {
                         // `ResizablePanelGroup::children` *replaces* the panel
                         // list, so mixing it with `child` silently drops every
                         // panel added before it (upstream 0.7.1).
-                        let mut panels = vec![resizable_panel().child(
-                            div()
-                                .size_full()
-                                .flex()
-                                .flex_row()
-                                .min_w_0()
-                                .min_h_0()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_h_0()
-                                        .min_w_0()
-                                        .flex()
-                                        .bg(cx.theme().background)
-                                        .child(main_area),
-                                ),
-                        )];
+                        let mut panels = vec![
+                            resizable_panel().child(
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_row()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .min_w_0()
+                                            .flex()
+                                            .bg(cx.theme().background)
+                                            .child(main_area),
+                                    ),
+                            ),
+                        ];
                         let dock = self.terminal_dock(cx);
                         if self.terminal_open {
                             let panel = match dock {
@@ -2846,28 +2856,30 @@ fn receive_runtime_events(
 /// equivalent of the web panel's `SCHEDULED_JOBS_CHANGED` subscription.
 fn spawn_tasks_tick(window: &Window, cx: &mut Context<ShellWindow>) {
     use std::time::Duration;
-    cx.spawn_in(window, async move |this, cx| loop {
-        cx.background_executor()
-            .timer(Duration::from_secs(30))
-            .await;
-        let alive = cx
-            .update(|_, cx| {
-                this.update(cx, |shell, cx| {
-                    let tasks_active =
-                        shell.tabs.active_kind() == Some(&TabKind::Scene(SceneId::Tasks));
-                    if tasks_active && shell.tasks.loaded {
-                        shell.tasks.now_ms = chrono::Utc::now().timestamp_millis();
-                        if let Some(handle) = runtime::runtime_handle() {
-                            handle.reload_cron_jobs(shell.event_tx.clone());
+    cx.spawn_in(window, async move |this, cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(30))
+                .await;
+            let alive = cx
+                .update(|_, cx| {
+                    this.update(cx, |shell, cx| {
+                        let tasks_active =
+                            shell.tabs.active_kind() == Some(&TabKind::Scene(SceneId::Tasks));
+                        if tasks_active && shell.tasks.loaded {
+                            shell.tasks.now_ms = chrono::Utc::now().timestamp_millis();
+                            if let Some(handle) = runtime::runtime_handle() {
+                                handle.reload_cron_jobs(shell.event_tx.clone());
+                            }
+                            cx.notify();
                         }
-                        cx.notify();
-                    }
+                    })
+                    .is_ok()
                 })
-                .is_ok()
-            })
-            .unwrap_or(false);
-        if !alive {
-            break;
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
         }
     })
     .detach();

@@ -16,14 +16,14 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Disableable, Sizable, StyledExt, WindowExt};
 use gpui_kit::{
-    canvas, div, point, prelude::*, px, size, Anchor, App, Background, BorderStyle, Bounds,
-    ClipboardItem, Context, Corners, Edges, FontWeight, Global, Hsla, PathBuilder, SharedString,
-    WeakEntity, Window,
+    Anchor, App, Background, BorderStyle, Bounds, ClipboardItem, Context, Corners, Edges,
+    FontWeight, Global, Hsla, PathBuilder, SharedString, WeakEntity, Window, canvas, div, point,
+    prelude::*, px, size,
 };
 
+use crate::dtk_controls::{ShellButton, ShellCheckbox, ShellSwitch, line_edit};
 use crate::settings_cards::{SettingsCard, SettingsCardRow};
 use crate::shell::ShellWindow;
 use gpui_foundation::i18n::{self, ShellText};
@@ -1518,8 +1518,8 @@ pub(crate) async fn persist_agent_draft(
     root: &Path,
 ) -> Result<(), String> {
     use openbitfun_agent_runtime::custom_agent::{
-        custom_agent_model_or_default, default_custom_agent_tools, CustomAgentKind,
-        CustomAgentLevel,
+        CustomAgentKind, CustomAgentLevel, custom_agent_model_or_default,
+        default_custom_agent_tools,
     };
     use openbitfun_agent_runtime::prompt::UserContextPolicy;
     use openbitfun_core::agentic::agents::{CustomMode, CustomSubagent};
@@ -1955,10 +1955,10 @@ fn skills_filter_row(
         .min_w_0()
         .pb_1();
     if let Some(input) = input {
-        row = row.child(div().w(px(220.)).child(Input::new(&input).small()));
+        row = row.child(div().w(px(220.)).child(line_edit(&input, cx)));
     }
     row = row.child(
-        Checkbox::new("skills-hide-duplicates")
+        ShellCheckbox::new("skills-hide-duplicates")
             .label(text.manage_skills_hide_shadowed.clone())
             .checked(hide_shadowed)
             .on_click(move |checked: &bool, _window, cx| {
@@ -1969,7 +1969,7 @@ fn skills_filter_row(
     );
     let add_view = view;
     row = row.child(div().flex_1()).child(
-        Button::new("skills-add")
+        ShellButton::new("skills-add")
             .label(text.manage_skill_add.clone())
             .small()
             .with_variant(ButtonVariant::Secondary)
@@ -2413,7 +2413,7 @@ fn skill_row_actions(
     let detail_view = view;
     let detail_key = row.key.clone();
     actions = actions.child(
-        Button::new(SharedString::from(format!("skill-detail-{}", row.key)))
+        ShellButton::new(SharedString::from(format!("skill-detail-{}", row.key)))
             .label(text.manage_skill_detail.clone())
             .small()
             .with_variant(ButtonVariant::Ghost)
@@ -2430,7 +2430,7 @@ fn skill_row_actions(
         let key = row.key.clone();
         let user_level = !row.project_level;
         actions = actions.child(
-            Switch::new(SharedString::from(format!("skill-toggle-{}", row.key)))
+            ShellSwitch::new(SharedString::from(format!("skill-toggle-{}", row.key)))
                 .checked(!row.disabled)
                 .on_click(move |checked: &bool, _window, _cx| {
                     set_skill_disabled(key.clone(), user_level, !*checked);
@@ -2550,9 +2550,9 @@ pub(crate) fn open_skill_dialog(
                             .items_center()
                             .gap_2()
                             .w_full()
-                            .child(div().flex_1().child(Input::new(&path_input)))
+                            .child(div().flex_1().child(line_edit(&path_input, cx)))
                             .child(
-                                Button::new("skill-validate")
+                                ShellButton::new("skill-validate")
                                     .label(text.manage_skill_validate.clone())
                                     .small()
                                     .with_variant(ButtonVariant::Secondary)
@@ -2601,7 +2601,7 @@ pub(crate) fn open_skill_dialog(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("skill-add-cancel")
+                        ShellButton::new("skill-add-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(move |_, window, cx| {
@@ -2610,7 +2610,7 @@ pub(crate) fn open_skill_dialog(
                             }),
                     )
                     .child(
-                        Button::new("skill-add-confirm")
+                        ShellButton::new("skill-add-confirm")
                             .label(text.manage_skill_add_action.clone())
                             .with_variant(ButtonVariant::Primary)
                             .disabled(!can_add)
@@ -2723,7 +2723,7 @@ pub(crate) fn open_skill_dialog(
                                     .child(row.path.clone()),
                             )
                             .child(
-                                Button::new("skill-path-copy")
+                                ShellButton::new("skill-path-copy")
                                     .label(text.sessions_copy_path.clone())
                                     .small()
                                     .with_variant(ButtonVariant::Ghost)
@@ -2734,7 +2734,7 @@ pub(crate) fn open_skill_dialog(
                                     }),
                             )
                             .child(
-                                Button::new("skill-path-open")
+                                ShellButton::new("skill-path-open")
                                     .label(text.sessions_reveal.clone())
                                     .small()
                                     .with_variant(ButtonVariant::Ghost)
@@ -2746,7 +2746,7 @@ pub(crate) fn open_skill_dialog(
                     if row.deletable {
                         let delete_key = row.key.clone();
                         footer = footer.child(
-                            Button::new("skill-detail-delete")
+                            ShellButton::new("skill-detail-delete")
                                 .label(text.manage_skill_delete_action.clone())
                                 .with_variant(ButtonVariant::Danger)
                                 .on_click(move |_, _window, cx| {
@@ -2767,7 +2767,7 @@ pub(crate) fn open_skill_dialog(
                     );
                 }
                 footer = footer.child(
-                    Button::new("skill-detail-close")
+                    ShellButton::new("skill-detail-close")
                         .label(text.manage_skill_close.clone())
                         .with_variant(ButtonVariant::Ghost)
                         .on_click(move |_, window, cx| {
@@ -2807,7 +2807,7 @@ pub(crate) fn open_skill_dialog(
                 }
                 let cancel_key = key.clone();
                 footer = footer.child(
-                    Button::new("skill-delete-cancel")
+                    ShellButton::new("skill-delete-cancel")
                         .label(text.session_action_cancel.clone())
                         .with_variant(ButtonVariant::Ghost)
                         .on_click(move |_, _window, cx| {
@@ -2821,7 +2821,7 @@ pub(crate) fn open_skill_dialog(
                 let delete_key = key.clone();
                 if row.is_some() {
                     footer = footer.child(
-                        Button::new("skill-delete-confirm")
+                        ShellButton::new("skill-delete-confirm")
                             .label(text.manage_skill_delete_action.clone())
                             .with_variant(ButtonVariant::Danger)
                             .disabled(state.busy)
@@ -2887,7 +2887,7 @@ fn skill_level_button(
     active: bool,
     project: bool,
 ) -> gpui_kit::AnyElement {
-    Button::new(id)
+    ShellButton::new(id)
         .label(label)
         .small()
         .with_variant(if active {
@@ -3004,7 +3004,7 @@ fn skill_groups_page(
                     ),
             )
             .child(
-                Button::new("skill-group-new")
+                ShellButton::new("skill-group-new")
                     .label(text.skill_group_new.clone())
                     .small()
                     .with_variant(ButtonVariant::Primary)
@@ -3154,7 +3154,7 @@ fn render_group_row(
         let edit_view = view.clone();
         let edit_group = original.clone();
         actions = actions.child(
-            Button::new(SharedString::from(format!("skill-group-edit-{}", model.id)))
+            ShellButton::new(SharedString::from(format!("skill-group-edit-{}", model.id)))
                 .label(i18n::shared_term("tools.edit", cx))
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -3173,7 +3173,7 @@ fn render_group_row(
         );
         let up_id = model.id.clone();
         actions = actions.child(
-            Button::new(SharedString::from(format!("skill-group-up-{}", model.id)))
+            ShellButton::new(SharedString::from(format!("skill-group-up-{}", model.id)))
                 .label(text.skill_group_up.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -3184,7 +3184,7 @@ fn render_group_row(
         );
         let down_id = model.id.clone();
         actions = actions.child(
-            Button::new(SharedString::from(format!("skill-group-down-{}", model.id)))
+            ShellButton::new(SharedString::from(format!("skill-group-down-{}", model.id)))
                 .label(text.skill_group_down.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -3196,7 +3196,7 @@ fn render_group_row(
         let delete_view = view.clone();
         let delete_group = original;
         actions = actions.child(
-            Button::new(SharedString::from(format!(
+            ShellButton::new(SharedString::from(format!(
                 "skill-group-delete-{}",
                 model.id
             )))
@@ -3219,7 +3219,7 @@ fn render_group_row(
     let copy_base = model.name.clone();
     let copy_keys = model.keys.clone();
     actions = actions.child(
-        Button::new(SharedString::from(format!("skill-group-copy-{}", model.id)))
+        ShellButton::new(SharedString::from(format!("skill-group-copy-{}", model.id)))
             .label(text.skill_group_copy.clone())
             .small()
             .with_variant(ButtonVariant::Ghost)
@@ -3382,7 +3382,7 @@ pub(crate) fn open_group_dialog(
                 content = content.child(dialog_field(
                     &text.skill_group_name_label,
                     muted,
-                    div().w_full().child(Input::new(&name_input)),
+                    div().w_full().child(line_edit(&name_input, cx)),
                 ));
                 content = content.child(
                     div()
@@ -3403,7 +3403,7 @@ pub(crate) fn open_group_dialog(
                     let key = row.key.clone();
                     let checked = state.selected.contains(&key);
                     list = list.child(
-                        Checkbox::new(SharedString::from(format!(
+                        ShellCheckbox::new(SharedString::from(format!(
                             "skill-group-member-{}",
                             row.key
                         )))
@@ -3429,7 +3429,7 @@ pub(crate) fn open_group_dialog(
                     content =
                         content.child(div().text_xs().text_color(danger).child(error.clone()));
                 }
-                let cancel = Button::new("skill-group-cancel")
+                let cancel = ShellButton::new("skill-group-cancel")
                     .label(text.session_action_cancel.clone())
                     .with_variant(ButtonVariant::Ghost)
                     .on_click(move |_, window, cx| {
@@ -3438,7 +3438,7 @@ pub(crate) fn open_group_dialog(
                     });
                 let save_input = name_input.clone();
                 let save_original = original.clone();
-                let save = Button::new("skill-group-save")
+                let save = ShellButton::new("skill-group-save")
                     .label(text.skill_group_save.clone())
                     .with_variant(ButtonVariant::Primary)
                     .disabled(state.busy)
@@ -3508,7 +3508,7 @@ pub(crate) fn open_group_dialog(
                     content =
                         content.child(div().text_xs().text_color(danger).child(error.clone()));
                 }
-                let cancel = Button::new("skill-group-delete-cancel")
+                let cancel = ShellButton::new("skill-group-delete-cancel")
                     .label(text.session_action_cancel.clone())
                     .with_variant(ButtonVariant::Ghost)
                     .on_click(move |_, window, cx| {
@@ -3516,7 +3516,7 @@ pub(crate) fn open_group_dialog(
                         window.close_dialog(cx);
                     });
                 let delete_target = target.clone();
-                let delete = Button::new("skill-group-delete-confirm")
+                let delete = ShellButton::new("skill-group-delete-confirm")
                     .label(text.skill_group_delete.clone())
                     .with_variant(ButtonVariant::Danger)
                     .disabled(state.busy)
@@ -3983,14 +3983,16 @@ pub(crate) fn agents_cards(
         )];
     }
     let Some(catalog) = AgentCatalog::try_current(cx) else {
-        return vec![SettingsCard::new("manage-agents").row(
-            SettingsCardRow::body("agents-loading").control(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(text.manage_agents_loading.clone()),
+        return vec![
+            SettingsCard::new("manage-agents").row(
+                SettingsCardRow::body("agents-loading").control(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.manage_agents_loading.clone()),
+                ),
             ),
-        )];
+        ];
     };
     // G-A5: the search and source filters narrow whichever list is showing;
     // the type filter drops the section it excludes.
@@ -3998,17 +4000,19 @@ pub(crate) fn agents_cards(
         .try_global::<AgentsFilterState>()
         .map(|state| (state.query.clone(), state.source, state.kind))
         .unwrap_or_default();
-    let mut cards = vec![SettingsCard::new("manage-agents-harness")
-        .title(text.manage_harness_title.clone())
-        .description(text.manage_harness_subtitle.clone())
-        .row(
-            SettingsCardRow::body("manage-agents-harness-body").control(
-                div()
-                    .debug_selector(|| "manage-harness-zone".to_string())
-                    .w_full()
-                    .child(harness_grid(&catalog.modes, text, view.clone(), cx)),
+    let mut cards = vec![
+        SettingsCard::new("manage-agents-harness")
+            .title(text.manage_harness_title.clone())
+            .description(text.manage_harness_subtitle.clone())
+            .row(
+                SettingsCardRow::body("manage-agents-harness-body").control(
+                    div()
+                        .debug_selector(|| "manage-harness-zone".to_string())
+                        .w_full()
+                        .child(harness_grid(&catalog.modes, text, view.clone(), cx)),
+                ),
             ),
-        )];
+    ];
     for list_kind in [AgentListKind::Modes, AgentListKind::Subagents] {
         if !state.2.matches(list_kind) {
             continue;
@@ -4924,18 +4928,23 @@ pub(crate) fn mcp_cards(
         .extra(mcp_card_actions(text, view.clone()));
 
     if let Some(message) = ManageNotice::current(cx) {
-        return vec![card
-            .row(SettingsCardRow::body("mcp-notice").control(notice_banner(text, &message, cx)))];
+        return vec![
+            card.row(
+                SettingsCardRow::body("mcp-notice").control(notice_banner(text, &message, cx)),
+            ),
+        ];
     }
     let Some(catalog) = McpCatalog::try_current(cx) else {
-        return vec![card.row(
-            SettingsCardRow::body("mcp-loading").control(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(text.manage_mcp_loading.clone()),
+        return vec![
+            card.row(
+                SettingsCardRow::body("mcp-loading").control(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text.manage_mcp_loading.clone()),
+                ),
             ),
-        )];
+        ];
     };
     if catalog.servers.is_empty() {
         return vec![card.row(SettingsCardRow::body("mcp-empty").control(
@@ -8033,6 +8042,8 @@ mod tests {
     ) {
         cx.update(|cx| {
             gpui_kit::init(cx);
+            // r6 T4: the skills page renders DTK controls now.
+            gpui_foundation::dtk_support::init(cx);
             let presets = gpui_foundation::theme::load_presets();
             presets
                 .iter()
@@ -8266,11 +8277,13 @@ mod tests {
             harness_route_spec("Ultimate").paths[1].first(),
             Some(HarnessRouteCmd::MoveTo(48., 22.))
         ));
-        assert!(harness_route_spec("Ultimate")
-            .paths
-            .iter()
-            .flat_map(|path| path.iter())
-            .any(|command| matches!(command, HarnessRouteCmd::CurveTo(..))));
+        assert!(
+            harness_route_spec("Ultimate")
+                .paths
+                .iter()
+                .flat_map(|path| path.iter())
+                .any(|command| matches!(command, HarnessRouteCmd::CurveTo(..)))
+        );
         assert_eq!(
             harness_route_spec("Nope").nodes,
             harness_route_spec("Minimal").nodes

@@ -16,11 +16,11 @@ use std::rc::Rc;
 
 use dtk_gpui::theme::palette::standard_palette;
 use dtk_gpui::theme::{
-    adjust_color, adjust_lightness, blend_color, theme_json, ColorGroup, ColorType, DtkColor, Role,
-    SizeMode,
+    ColorGroup, ColorType, DtkColor, Role, SizeMode, adjust_color, adjust_lightness, blend_color,
+    theme_json,
 };
-use gpui_kit::component::theme::{Theme, ThemeConfig};
 use gpui_kit::App;
+use gpui_kit::component::theme::{Theme, ThemeConfig};
 
 /// A parsed shell palette ready to be applied to the global gpui theme.
 #[derive(Debug, Clone)]
@@ -31,6 +31,21 @@ pub struct ThemePreset {
 
 impl ThemePreset {
     pub fn apply(&self, cx: &mut App) {
+        // Keep the DTK global palette on the same light/dark truth this preset
+        // installs. DTK widgets (buttons, selectors, line edits) paint from
+        // `cx.dtk_palette()`; a mode switch that only moved the gpui theme
+        // would leave them on the palette captured at bootstrap (light fill
+        // under a dark window). `set_color_type` also re-applies the dtk theme
+        // JSON; the shell config below lands after it, so the shell-only
+        // surfaces still win.
+        if cx.try_global::<dtk_gpui::theme::DtkTheme>().is_some() {
+            let color_type = if self.config.mode.is_dark() {
+                ColorType::Dark
+            } else {
+                ColorType::Light
+            };
+            dtk_gpui::theme::DtkTheme::set_color_type(cx, color_type);
+        }
         // `apply_config` is the one-step install: it registers the config for
         // its mode, loads colors/radius, and switches the mode. `Theme::update`
         // then syncs the Base layer and refreshes every window. Installing the
