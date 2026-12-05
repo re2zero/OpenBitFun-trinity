@@ -12,4 +12,5 @@ pub mod files;
 pub mod git;
 pub mod permissions;
 pub mod session;
+pub mod terminal;
 pub mod workspace;

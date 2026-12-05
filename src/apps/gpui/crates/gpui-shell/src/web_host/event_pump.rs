@@ -94,6 +94,40 @@ pub(crate) fn push_frontend_event(name: &str, payload: Value) -> bool {
         .unwrap_or(false)
 }
 
+/// The web face's terminal event sink (r7 T13): the desktop wire name and the
+/// `terminal-core` `{type, payload}` enum, delivered through the face hop.
+pub(crate) struct WebTerminalEventSink;
+
+impl openbitfun_product_commands::commands::terminal::TerminalEventSink for WebTerminalEventSink {
+    fn emit(&self, event: &openbitfun_core::service::terminal::TerminalEvent) -> bool {
+        match serde_json::to_value(event) {
+            Ok(payload) => push_frontend_event(
+                openbitfun_product_commands::commands::terminal::TERMINAL_EVENT_NAME,
+                payload,
+            ),
+            Err(error) => {
+                tracing::error!("Failed to serialize a terminal event: {error}");
+                false
+            }
+        }
+    }
+}
+
+/// Subscribe the shared terminal session manager and forward every PTY event
+/// to the face hop. The first command (or this call) initializes the API. Call
+/// from a tokio context (the runtime bootstrap).
+pub(crate) fn start_terminal_event_loop(
+    state: openbitfun_product_commands::commands::terminal::TerminalCommandState,
+) {
+    tokio::spawn(async move {
+        openbitfun_product_commands::commands::terminal::run_terminal_event_loop(
+            &state,
+            Arc::new(WebTerminalEventSink),
+        )
+        .await;
+    });
+}
+
 /// The `EventEmitter` the shared file watcher (and any future shared service)
 /// emits through on this host: every event rides the same hop the projected
 /// runtime events use, so the page's `event.listen` subscriptions receive it.

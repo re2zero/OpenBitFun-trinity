@@ -59,28 +59,44 @@ pub(crate) fn resize_edge(direction: Option<&str>) -> ResizeEdge {
 /// teardown its own turn keeps the quit path clean.
 pub(crate) fn close_requested(window: &Window, cx: &mut App) {
     if crate::shell::close_button_quits() {
-        // The web face owns no terminal PTYs yet (the native terminal dock is
-        // retired with the native pages and returns in r7 T13 through the
-        // migrated terminal domain), so the quit path is direct instead of
-        // going through the shell's pump.
-        if super::windows::close_aux_windows(cx) {
-            cx.spawn(async move |cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(120))
-                    .await;
-                cx.update(|cx| {
-                    gpui_host::diagnostics::mark_clean_shutdown("web_face_close");
-                    cx.quit();
-                });
-            })
-            .detach();
-            return;
-        }
-        gpui_host::diagnostics::mark_clean_shutdown("web_face_close");
-        cx.quit();
+        // r7 T13: the web face owns local PTYs now. Best-effort shutdown on the
+        // process runtime before the quit; the deferred foreground turn below
+        // also covers the aux-window teardown (r7 T17).
+        shutdown_host_terminals();
+        let _ = super::windows::close_aux_windows(cx);
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            cx.update(|cx| {
+                gpui_host::diagnostics::mark_clean_shutdown("web_face_close");
+                cx.quit();
+            });
+        })
+        .detach();
     } else {
         window.minimize_window();
     }
+}
+
+/// Stop every PTY this host owns before the process leaves. A missing command
+/// context or runtime means no terminal was ever initialized, so there is
+/// nothing to stop.
+fn shutdown_host_terminals() {
+    let Some(context) = super::commands::context() else {
+        return;
+    };
+    let Some(handle) = crate::runtime::runtime_handle() else {
+        return;
+    };
+    let terminal = context.terminal.clone();
+    handle.tokio_handle().spawn(async move {
+        if let Err(error) =
+            openbitfun_product_commands::commands::terminal::terminal_shutdown_all(&terminal).await
+        {
+            tracing::warn!("Failed to shut down terminal sessions on web-face quit: {error}");
+        }
+    });
 }
 
 #[cfg(test)]

@@ -6110,6 +6110,10 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
         let filesystem_service = Arc::new(
             openbitfun_core::service::filesystem::FileSystemServiceFactory::create_default(),
         );
+        // T13: local PTYs run on the shared terminal-core singleton; the event
+        // loop below forwards PTY events onto the same face hop.
+        let terminal_state =
+            openbitfun_product_commands::commands::terminal::TerminalCommandState::new();
         if !crate::web_host::commands::install(crate::web_host::commands::WebCommandContext {
             runtime: Arc::new(desktop_runtime),
             config_service,
@@ -6119,11 +6123,13 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
                 workspace_service.clone(),
                 filesystem_service.clone(),
             ),
+            terminal: terminal_state.clone(),
             initial_workspace: workspace.clone(),
             tokio: tokio::runtime::Handle::current(),
         }) {
             tracing::warn!("Web command context installed twice; keeping the first");
         }
+        crate::web_host::event_pump::start_terminal_event_loop(terminal_state);
         // T12: the shared file watcher serves the files domain here too; its
         // events ride the same hop the projected runtime events use, so the
         // page's `event.listen` subscriptions see file-system-changed.

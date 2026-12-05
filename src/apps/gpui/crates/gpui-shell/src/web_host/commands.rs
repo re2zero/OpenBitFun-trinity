@@ -13,8 +13,12 @@
 //! repositories run the core GitService; a remote target answers the missing
 //! SSH manager, since this host cannot open remote workspaces) and the files
 //! domain (path-target resolution, tree/children, CRUD, watch status, the
-//! reveal entry through the GPUI platform API). The command payloads stay
-//! identical to the Tauri desktop (r7 D9: operation ids transfer unchanged).
+//! reveal entry through the GPUI platform API). T13 adds the terminal domain:
+//! local PTYs run on the shared `terminal-core` singleton with the desktop
+//! DTOs, sessions are claimed by workspace, and a remote target answers the
+//! missing saved-connection manager instead of spawning a local shell. The
+//! command payloads stay identical to the Tauri desktop (r7 D9: operation ids
+//! transfer unchanged).
 
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
@@ -24,7 +28,9 @@ use gpui_kit::App;
 use openbitfun_core::service::config::ConfigService;
 use openbitfun_core::service::workspace::manager::WorkspaceInfo;
 use openbitfun_core::service::workspace::WorkspaceService;
-use openbitfun_product_commands::commands::{config, files, git, permissions, session, workspace};
+use openbitfun_product_commands::commands::{
+    config, files, git, permissions, session, terminal, workspace,
+};
 use openbitfun_product_commands::dto::WorkspaceKindDto;
 use openbitfun_product_commands::runtime::{DesktopRuntimeContext, DesktopSessionHostEffects};
 use serde::de::DeserializeOwned;
@@ -47,6 +53,10 @@ pub(crate) struct WebCommandContext {
     /// stay closed: the slot is empty and open_workspace rejects remote
     /// records already).
     pub(crate) files: files::FilesCommandServices,
+    /// Local PTY sessions over the process-wide `terminal-core` singleton
+    /// (T13). Remote creation stays closed: this host owns no saved-connection
+    /// manager, and the command answers that explicitly.
+    pub(crate) terminal: terminal::TerminalCommandState,
     /// Shell workspace record chosen at bootstrap; the fallback when the
     /// shared catalog has no current selection and the runtime handle is not
     /// installed yet.
@@ -333,6 +343,54 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         "get_watched_paths" => Some(files_get_watched_paths()),
         "get_file_watch_status" => Some(files_get_file_watch_status()),
         "retry_file_watch" => Some(files_retry_file_watch()),
+        // Terminal domain (T13): local PTYs over the shared terminal-core
+        // singleton. Remote creation answers the missing saved-connection
+        // manager (this host owns no SSH surface); remote sessions that the
+        // shared manager already tracks stay readable.
+        "terminal_get_shells" => Some(terminal_get_shells()),
+        "terminal_create" => Some(terminal_create(args)),
+        "terminal_get" => Some(terminal_get(args)),
+        "terminal_list" => Some(terminal_list()),
+        "terminal_close" => Some(terminal_command(
+            "terminal_close",
+            args,
+            |state, request| Box::pin(terminal::terminal_close(state, request)),
+        )),
+        "terminal_write" => Some(terminal_command(
+            "terminal_write",
+            args,
+            |state, request| Box::pin(terminal::terminal_write(state, request)),
+        )),
+        "terminal_resize" => Some(terminal_command(
+            "terminal_resize",
+            args,
+            |state, request| Box::pin(terminal::terminal_resize(state, request)),
+        )),
+        "terminal_signal" => Some(terminal_command(
+            "terminal_signal",
+            args,
+            |state, request| Box::pin(terminal::terminal_signal(state, request)),
+        )),
+        "terminal_ack" => Some(terminal_command("terminal_ack", args, |state, request| {
+            Box::pin(terminal::terminal_ack(state, request))
+        })),
+        "terminal_execute" => Some(terminal_command(
+            "terminal_execute",
+            args,
+            |state, request| Box::pin(terminal::terminal_execute(state, request)),
+        )),
+        "terminal_send_command" => Some(terminal_command(
+            "terminal_send_command",
+            args,
+            |state, request| Box::pin(terminal::terminal_send_command(state, request)),
+        )),
+        "terminal_has_shell_integration" => Some(terminal_has_shell_integration(args)),
+        "terminal_shutdown_all" => Some(terminal_shutdown_all()),
+        "terminal_get_history" => Some(terminal_command(
+            "terminal_get_history",
+            args,
+            |state, request| Box::pin(terminal::terminal_get_history(state, request)),
+        )),
         _ => None,
     }
 }
@@ -659,6 +717,89 @@ fn files_retry_file_watch() -> Result<Value, String> {
     let _ = require_context()?;
     block_on(files::retry_file_watch())?;
     Ok(Value::Null)
+}
+
+// ---------------------------------------------------------------------------
+// terminal domain plumbing (T13)
+// ---------------------------------------------------------------------------
+
+/// Run one terminal projection over the shared session state.
+fn terminal_command<T, R, F>(cmd: &'static str, args: &Value, call: F) -> Result<Value, String>
+where
+    T: DeserializeOwned,
+    R: Serialize,
+    F: for<'a> FnOnce(
+        &'a terminal::TerminalCommandState,
+        T,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<R, String>> + 'a>,
+    >,
+{
+    let context = require_context()?;
+    let request: T = parse(cmd, request(args))?;
+    let value = block_on(call(&context.terminal, request))??;
+    to_json(cmd, value)
+}
+
+fn terminal_session_id_arg(cmd: &str, args: &Value) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SessionIdArg {
+        session_id: String,
+    }
+    let parsed: SessionIdArg = parse(cmd, request(args))?;
+    Ok(parsed.session_id)
+}
+
+fn terminal_get_shells() -> Result<Value, String> {
+    let context = require_context()?;
+    let shells = block_on(terminal::terminal_get_shells(&context.terminal))??;
+    to_json("terminal_get_shells", shells)
+}
+
+fn terminal_list() -> Result<Value, String> {
+    let context = require_context()?;
+    let sessions = block_on(terminal::terminal_list(&context.terminal))??;
+    to_json("terminal_list", sessions)
+}
+
+fn terminal_get(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let session_id = terminal_session_id_arg("terminal_get", args)?;
+    let session = block_on(terminal::terminal_get(&context.terminal, &session_id))??;
+    to_json("terminal_get", session)
+}
+
+fn terminal_has_shell_integration(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let session_id = terminal_session_id_arg("terminal_has_shell_integration", args)?;
+    let integrated = block_on(terminal::terminal_has_shell_integration(
+        &context.terminal,
+        &session_id,
+    ))??;
+    to_json("terminal_has_shell_integration", integrated)
+}
+
+fn terminal_shutdown_all() -> Result<Value, String> {
+    let context = require_context()?;
+    block_on(terminal::terminal_shutdown_all(&context.terminal))??;
+    Ok(Value::Null)
+}
+
+/// Creation resolves the workspace target before opening a PTY. A remote
+/// connection needs the host's saved-connection manager (this host owns none),
+/// so it reports the unsupported path instead of spawning a local shell.
+fn terminal_create(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let mut request: terminal::CreateSessionRequest = parse("terminal_create", request(args))?;
+    let remote_connection = block_on(terminal::prepare_terminal_create_request(&mut request))??;
+    if let Some(connection_id) = remote_connection {
+        return Err(format!(
+            "Remote terminal sessions are unavailable on this host (connection {connection_id})"
+        ));
+    }
+    let session = block_on(terminal::create_local_session(&context.terminal, request))??;
+    to_json("terminal_create", session)
 }
 
 fn startup_state() -> Result<Value, String> {
@@ -1024,8 +1165,8 @@ mod tests {
 
     #[test]
     fn dispatch_keeps_out_of_other_domains() {
-        // A command owned by a later (T13+) domain stays unhandled here.
-        assert!(dispatch("terminal_create", &Value::Null).is_none());
+        // A command owned by a later (T14+) domain stays unhandled here.
+        assert!(dispatch("get_mcp_servers", &Value::Null).is_none());
         // A wired command without an assembled context answers the handled
         // error path instead of falling through (visible degradation, not a
         // fallback).
@@ -1033,6 +1174,33 @@ mod tests {
         assert!(matches!(outcome, Some(Err(_))));
         let git_outcome = dispatch("git_get_status", &Value::Null);
         assert!(matches!(git_outcome, Some(Err(_))));
+    }
+
+    #[test]
+    fn terminal_domain_stays_in_this_table() {
+        // The xterm face drives these from the apparatus; each must reach the
+        // context guard (Some(Err)) instead of the bridge's unhandled path.
+        for cmd in [
+            "terminal_get_shells",
+            "terminal_create",
+            "terminal_get",
+            "terminal_list",
+            "terminal_close",
+            "terminal_write",
+            "terminal_resize",
+            "terminal_signal",
+            "terminal_ack",
+            "terminal_execute",
+            "terminal_send_command",
+            "terminal_has_shell_integration",
+            "terminal_shutdown_all",
+            "terminal_get_history",
+        ] {
+            assert!(
+                matches!(dispatch(cmd, &Value::Null), Some(Err(_))),
+                "{cmd} should be owned by the web command domain"
+            );
+        }
     }
 
     #[test]
