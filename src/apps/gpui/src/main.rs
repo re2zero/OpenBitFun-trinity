@@ -1,21 +1,6 @@
 use openbitfun_gpui::cli::{self, ProcessCommand};
 
 fn main() {
-    // r7-webview T4: force WebKit's software path before any thread or GTK
-    // process exists. When EGL/GBM init fails on some setups the GPU path
-    // composites fully transparent frames — the real machine rendered the
-    // face see-through with `libEGL: failed to create dri2 screen` in the
-    // log, and stayed see-through with only the DMABUF knob disabled. The
-    // env vars are verified in the web-host probe output; opt back into the
-    // GPU path with OPENBITFUN_WEBKIT_GPU=1. (Single-threaded here, so
-    // setting the env is sound; this must stay ahead of the tokio runtime
-    // and GTK init.)
-    #[cfg(all(feature = "webview", target_os = "linux"))]
-    if std::env::var_os("OPENBITFUN_WEBKIT_GPU").is_none() {
-        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
-        unsafe { std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1") };
-    }
-
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = cli::parse_process_args(args.iter().map(String::as_str));
     if let Some(exit_code) = cli::answer_process_command(&command) {
