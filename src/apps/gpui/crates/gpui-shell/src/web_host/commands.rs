@@ -9,17 +9,22 @@
 //!
 //! Domains wired by T9: startup snapshot, config, workspace catalog/open,
 //! the session main loop (create/list/load/turn/cancel/backfill/interaction
-//! mailbox), and the permission mailbox. The command payloads stay identical
-//! to the Tauri desktop (r7 D9: operation ids transfer unchanged).
+//! mailbox), and the permission mailbox. T12 adds the git domain (local
+//! repositories run the core GitService; a remote target answers the missing
+//! SSH manager, since this host cannot open remote workspaces) and the files
+//! domain (path-target resolution, tree/children, CRUD, watch status, the
+//! reveal entry through the GPUI platform API). The command payloads stay
+//! identical to the Tauri desktop (r7 D9: operation ids transfer unchanged).
 
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use gpui_kit::App;
 use openbitfun_core::service::config::ConfigService;
 use openbitfun_core::service::workspace::manager::WorkspaceInfo;
 use openbitfun_core::service::workspace::WorkspaceService;
-use openbitfun_product_commands::commands::{config, permissions, session, workspace};
+use openbitfun_product_commands::commands::{config, files, git, permissions, session, workspace};
 use openbitfun_product_commands::dto::WorkspaceKindDto;
 use openbitfun_product_commands::runtime::{DesktopRuntimeContext, DesktopSessionHostEffects};
 use serde::de::DeserializeOwned;
@@ -35,6 +40,13 @@ pub(crate) struct WebCommandContext {
     pub(crate) runtime: Arc<DesktopRuntimeContext>,
     pub(crate) config_service: Arc<ConfigService>,
     pub(crate) workspace_service: Arc<WorkspaceService>,
+    /// The same SSH manager slot the runtime context holds (empty on this
+    /// host); the git domain's remote targets answer through it.
+    pub(crate) ssh: git::SshManagerSlot,
+    /// Local file services for the files command domain (remote scenarios
+    /// stay closed: the slot is empty and open_workspace rejects remote
+    /// records already).
+    pub(crate) files: files::FilesCommandServices,
     /// Shell workspace record chosen at bootstrap; the fallback when the
     /// shared catalog has no current selection and the runtime handle is not
     /// installed yet.
@@ -178,8 +190,475 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         "list_pending_permission_requests" => Some(list_pending_permission_requests()),
         "respond_permission" => Some(respond_permission(args)),
         "respond_permission_batch" => Some(respond_permission_batch(args)),
+        // Git domain (T12): local workspaces run the core GitService; a
+        // remote target answers the missing SSH manager on this host.
+        "git_get_repository_trust" => Some(git_command(
+            "git_get_repository_trust",
+            args,
+            |ws, ssh, req| Box::pin(git::git_get_repository_trust(ws, ssh, req)),
+        )),
+        "git_trust_repository" => {
+            Some(git_command("git_trust_repository", args, |ws, ssh, req| {
+                Box::pin(git::git_trust_repository(ws, ssh, req))
+            }))
+        }
+        "git_is_repository" => Some(git_command("git_is_repository", args, |ws, ssh, req| {
+            Box::pin(git::git_is_repository(ws, ssh, req))
+        })),
+        "git_get_repository" => Some(git_command("git_get_repository", args, |ws, ssh, req| {
+            Box::pin(git::git_get_repository(ws, ssh, req))
+        })),
+        "git_get_repository_basic" => Some(git_command(
+            "git_get_repository_basic",
+            args,
+            |ws, ssh, req| Box::pin(git::git_get_repository_basic(ws, ssh, req)),
+        )),
+        "git_resolve_revision" => {
+            Some(git_command("git_resolve_revision", args, |ws, ssh, req| {
+                Box::pin(git::git_resolve_revision(ws, ssh, req))
+            }))
+        }
+        "git_get_tracked_change_count" => Some(git_command(
+            "git_get_tracked_change_count",
+            args,
+            |ws, ssh, req| Box::pin(git::git_get_tracked_change_count(ws, ssh, req)),
+        )),
+        "git_get_status" => Some(git_command("git_get_status", args, |ws, ssh, req| {
+            Box::pin(git::git_get_status(ws, ssh, req))
+        })),
+        "git_get_branches" => Some(git_command("git_get_branches", args, |ws, ssh, req| {
+            Box::pin(git::git_get_branches(ws, ssh, req))
+        })),
+        "git_get_enhanced_branches" => Some(git_command(
+            "git_get_enhanced_branches",
+            args,
+            |ws, ssh, req| Box::pin(git::git_get_enhanced_branches(ws, ssh, req)),
+        )),
+        "git_get_commits" => Some(git_command("git_get_commits", args, |ws, ssh, req| {
+            Box::pin(git::git_get_commits(ws, ssh, req))
+        })),
+        "git_add_files" => Some(git_command("git_add_files", args, |ws, ssh, req| {
+            Box::pin(git::git_add_files(ws, ssh, req))
+        })),
+        "git_commit" => Some(git_command("git_commit", args, |ws, ssh, req| {
+            Box::pin(git::git_commit(ws, ssh, req))
+        })),
+        "git_push" => Some(git_command("git_push", args, |ws, ssh, req| {
+            Box::pin(git::git_push(ws, ssh, req))
+        })),
+        "git_pull" => Some(git_command("git_pull", args, |ws, ssh, req| {
+            Box::pin(git::git_pull(ws, ssh, req))
+        })),
+        "git_checkout_branch" => Some(git_command("git_checkout_branch", args, |ws, ssh, req| {
+            Box::pin(git::git_checkout_branch(ws, ssh, req))
+        })),
+        "git_create_branch" => Some(git_command("git_create_branch", args, |ws, ssh, req| {
+            Box::pin(git::git_create_branch(ws, ssh, req))
+        })),
+        "git_delete_branch" => Some(git_command("git_delete_branch", args, |ws, ssh, req| {
+            Box::pin(git::git_delete_branch(ws, ssh, req))
+        })),
+        "git_get_diff" => Some(git_command("git_get_diff", args, |ws, ssh, req| {
+            Box::pin(git::git_get_diff(ws, ssh, req))
+        })),
+        "git_get_changed_files" => Some(git_command(
+            "git_get_changed_files",
+            args,
+            |ws, ssh, req| Box::pin(git::git_get_changed_files(ws, ssh, req)),
+        )),
+        "git_reset_files" => Some(git_command("git_reset_files", args, |ws, ssh, req| {
+            Box::pin(git::git_reset_files(ws, ssh, req))
+        })),
+        "git_get_file_content" => {
+            Some(git_command("git_get_file_content", args, |ws, ssh, req| {
+                Box::pin(git::git_get_file_content(ws, ssh, req))
+            }))
+        }
+        "git_reset_to_commit" => Some(git_command("git_reset_to_commit", args, |ws, ssh, req| {
+            Box::pin(git::git_reset_to_commit(ws, ssh, req))
+        })),
+        "git_get_graph" => Some(git_get_graph(args)),
+        "git_cherry_pick" => Some(git_command("git_cherry_pick", args, |ws, ssh, req| {
+            Box::pin(git::git_cherry_pick(ws, ssh, req))
+        })),
+        "git_cherry_pick_abort" => Some(git_command(
+            "git_cherry_pick_abort",
+            args,
+            |ws, ssh, req| Box::pin(git::git_cherry_pick_abort(ws, ssh, req)),
+        )),
+        "git_cherry_pick_continue" => Some(git_command(
+            "git_cherry_pick_continue",
+            args,
+            |ws, ssh, req| Box::pin(git::git_cherry_pick_continue(ws, ssh, req)),
+        )),
+        "git_list_worktrees" => Some(git_command_no_ssh("git_list_worktrees", args, |ws, req| {
+            Box::pin(git::git_list_worktrees(ws, req))
+        })),
+        "git_add_worktree" => Some(git_command_no_ssh("git_add_worktree", args, |ws, req| {
+            Box::pin(git::git_add_worktree(ws, req))
+        })),
+        "git_remove_worktree" => Some(git_command_no_ssh(
+            "git_remove_worktree",
+            args,
+            |ws, req| Box::pin(git::git_remove_worktree(ws, req)),
+        )),
+        "save_git_repo_history" => Some(save_git_repo_history(args)),
+        "load_git_repo_history" => Some(load_git_repo_history()),
+        // Files domain (T12). `reveal_in_explorer` needs the GPUI platform
+        // API, so it dispatches through [`dispatch_with_cx`].
+        "get_file_tree" | "explorer_get_file_tree" => Some(files_get_file_tree(args)),
+        "get_directory_children" | "explorer_get_children" => {
+            Some(files_get_directory_children(args))
+        }
+        "get_directory_children_paginated" | "explorer_get_children_paginated" => {
+            Some(files_get_directory_children_paginated(args))
+        }
+        "read_file_content" => Some(files_read_file_content(args)),
+        "write_file_content" => Some(files_write_file_content(args)),
+        "check_path_exists" => Some(files_check_path_exists(args)),
+        "get_file_metadata" => Some(files_get_file_metadata(args)),
+        "get_file_editor_sync_hash" => Some(files_get_file_editor_sync_hash(args)),
+        "rename_file" => Some(files_rename_file(args)),
+        "create_file" => Some(files_create_file(args)),
+        "create_directory" => Some(files_create_directory(args)),
+        "delete_file" => Some(files_delete_file(args)),
+        "delete_directory" => Some(files_delete_directory(args)),
+        "list_directory_files" => Some(files_list_directory_files(args)),
+        "export_local_file_to_path" => Some(files_export_local_file_to_path(args)),
+        "scan_workspace_info" => Some(files_scan_workspace_info(args)),
+        "close_workspace" => Some(files_close_workspace(args)),
+        "cancel_search" => Some(files_cancel_search(args)),
+        "start_file_watch" => Some(files_start_file_watch(args)),
+        "stop_file_watch" => Some(files_stop_file_watch(args)),
+        "get_watched_paths" => Some(files_get_watched_paths()),
+        "get_file_watch_status" => Some(files_get_file_watch_status()),
+        "retry_file_watch" => Some(files_retry_file_watch()),
         _ => None,
     }
+}
+
+/// The cx-aware entry: commands that must reach the GPUI platform API resolve
+/// here first, everything else falls through to the plain dispatch table.
+pub(crate) fn dispatch_with_cx(
+    cmd: &str,
+    args: &Value,
+    cx: &mut App,
+) -> Option<Result<Value, String>> {
+    match cmd {
+        "reveal_in_explorer" => Some(reveal_in_explorer(args, cx)),
+        _ => dispatch(cmd, args),
+    }
+}
+
+fn reveal_in_explorer(args: &Value, cx: &mut App) -> Result<Value, String> {
+    let context = require_context()?;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RevealRequest {
+        #[serde(default, alias = "workspace_id")]
+        workspace_id: Option<String>,
+        path: String,
+    }
+    let request: RevealRequest = parse("reveal_in_explorer", request(args))?;
+    let target = block_on(files::resolve_path_target(
+        &context.files,
+        &request.path,
+        None,
+        request.workspace_id.as_deref(),
+    ))??;
+    let path = target
+        .as_local_path()
+        .ok_or_else(|| {
+            format!(
+                "Cannot reveal remote path in local file explorer: {}",
+                request.path
+            )
+        })?
+        .to_path_buf();
+    cx.reveal_path(&path);
+    Ok(Value::Null)
+}
+
+// ---------------------------------------------------------------------------
+// git domain plumbing
+// ---------------------------------------------------------------------------
+
+/// Run one git projection over the shared workspace catalog and the host's
+/// SSH manager slot. Without an assembled context this answers the handled
+/// error path (visible degradation), like the other domains.
+fn git_command<T, R, F>(cmd: &'static str, args: &Value, call: F) -> Result<Value, String>
+where
+    T: DeserializeOwned,
+    R: Serialize,
+    F: for<'a> FnOnce(
+        &'a WorkspaceService,
+        &'a git::SshManagerSlot,
+        T,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<R, String>> + 'a>,
+    >,
+{
+    let context = require_context()?;
+    let request: T = parse(cmd, request(args))?;
+    let value = block_on(call(&context.workspace_service, &context.ssh, request))??;
+    to_json(cmd, value)
+}
+
+/// The worktree trio takes no SSH slot (local-only by contract).
+fn git_command_no_ssh<T, R, F>(cmd: &'static str, args: &Value, call: F) -> Result<Value, String>
+where
+    T: DeserializeOwned,
+    R: Serialize,
+    F: for<'a> FnOnce(
+        &'a WorkspaceService,
+        T,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<R, String>> + 'a>,
+    >,
+{
+    let context = require_context()?;
+    let request: T = parse(cmd, request(args))?;
+    let value = block_on(call(&context.workspace_service, request))??;
+    to_json(cmd, value)
+}
+
+fn git_get_graph(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct GitGraphArgs {
+        #[serde(default, alias = "repository_path")]
+        repository_path: Option<String>,
+        #[serde(default, alias = "workspace_id")]
+        workspace_id: Option<String>,
+        max_count: Option<usize>,
+        branch_name: Option<String>,
+    }
+    let request: GitGraphArgs = parse("git_get_graph", request(args))?;
+    let graph = block_on(git::git_get_graph(
+        &context.workspace_service,
+        request.repository_path,
+        request.workspace_id,
+        request.max_count,
+        request.branch_name,
+    ))?;
+    to_json("git_get_graph", graph)
+}
+
+fn save_git_repo_history(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: git::SaveGitRepoHistoryRequest = parse("save_git_repo_history", request(args))?;
+    block_on(git::save_git_repo_history(
+        &context.workspace_service,
+        request,
+    ))??;
+    Ok(Value::Null)
+}
+
+fn load_git_repo_history() -> Result<Value, String> {
+    let context = require_context()?;
+    let history = block_on(git::load_git_repo_history(&context.workspace_service))?;
+    to_json("load_git_repo_history", history)
+}
+
+// ---------------------------------------------------------------------------
+// files domain plumbing
+// ---------------------------------------------------------------------------
+
+fn files_call<T, R, F>(cmd: &str, args: &Value, call: F) -> Result<Value, String>
+where
+    T: DeserializeOwned,
+    R: Serialize,
+    F: for<'a> FnOnce(
+        &'a files::FilesCommandServices,
+        T,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<R, String>> + 'a>,
+    >,
+{
+    let context = require_context()?;
+    let request: T = parse(cmd, request(args))?;
+    let value = block_on(call(&context.files, request))??;
+    to_json(cmd, value)
+}
+
+fn files_get_file_tree(args: &Value) -> Result<Value, String> {
+    files_call("get_file_tree", args, |svc, req| {
+        Box::pin(files::get_file_tree(svc, req))
+    })
+}
+
+fn files_get_directory_children(args: &Value) -> Result<Value, String> {
+    files_call("get_directory_children", args, |svc, req| {
+        Box::pin(files::get_directory_children(svc, req))
+    })
+}
+
+fn files_get_directory_children_paginated(args: &Value) -> Result<Value, String> {
+    files_call("get_directory_children_paginated", args, |svc, req| {
+        Box::pin(files::get_directory_children_paginated(svc, req))
+    })
+}
+
+fn files_read_file_content(args: &Value) -> Result<Value, String> {
+    files_call("read_file_content", args, |svc, req| {
+        Box::pin(files::read_file_content(svc, req))
+    })
+}
+
+fn files_write_file_content(args: &Value) -> Result<Value, String> {
+    files_call("write_file_content", args, |svc, req| {
+        Box::pin(files::write_file_content(svc, req))
+    })
+}
+
+fn files_check_path_exists(args: &Value) -> Result<Value, String> {
+    files_call("check_path_exists", args, |svc, req| {
+        Box::pin(files::check_path_exists(svc, req))
+    })
+}
+
+fn files_get_file_metadata(args: &Value) -> Result<Value, String> {
+    files_call("get_file_metadata", args, |svc, req| {
+        Box::pin(files::get_file_metadata(svc, req))
+    })
+}
+
+fn files_get_file_editor_sync_hash(args: &Value) -> Result<Value, String> {
+    files_call("get_file_editor_sync_hash", args, |svc, req| {
+        Box::pin(files::get_file_editor_sync_hash(svc, req))
+    })
+}
+
+fn files_rename_file(args: &Value) -> Result<Value, String> {
+    files_call("rename_file", args, |svc, req| {
+        Box::pin(files::rename_file(svc, req))
+    })
+}
+
+fn files_create_file(args: &Value) -> Result<Value, String> {
+    files_call("create_file", args, |svc, req| {
+        Box::pin(files::create_file(svc, req))
+    })
+}
+
+fn files_create_directory(args: &Value) -> Result<Value, String> {
+    files_call("create_directory", args, |svc, req| {
+        Box::pin(files::create_directory_command(svc, req))
+    })
+}
+
+fn files_delete_file(args: &Value) -> Result<Value, String> {
+    files_call("delete_file", args, |svc, req| {
+        Box::pin(files::delete_file_command(svc, req))
+    })
+}
+
+fn files_delete_directory(args: &Value) -> Result<Value, String> {
+    files_call("delete_directory", args, |svc, req| {
+        Box::pin(files::delete_directory_command(svc, req))
+    })
+}
+
+fn files_list_directory_files(args: &Value) -> Result<Value, String> {
+    files_call("list_directory_files", args, |svc, req| {
+        Box::pin(files::list_directory_files(svc, req))
+    })
+}
+
+fn files_export_local_file_to_path(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    // Stateless by contract (both endpoints are controller-local); the
+    // services bundle is only carried for signature symmetry.
+    let _ = &context.files;
+    let request: files::ExportLocalFileRequest = parse("export_local_file_to_path", request(args))?;
+    block_on(files::export_local_file_to_path(request))??;
+    Ok(Value::Null)
+}
+
+fn files_scan_workspace_info(args: &Value) -> Result<Value, String> {
+    files_call("scan_workspace_info", args, |svc, req| {
+        Box::pin(files::scan_workspace_info(svc, req))
+    })
+}
+
+fn files_close_workspace(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: files::CloseWorkspaceRequest = parse("close_workspace", request(args))?;
+    let closed = block_on(files::close_workspace(&context.files, request))??;
+    if let Some(closed) = closed {
+        tracing::info!(
+            target: "web_host",
+            "Workspace closed: id={}; the shell keeps its own binding until the page re-selects",
+            closed.id
+        );
+    }
+    Ok(Value::Null)
+}
+
+fn files_cancel_search(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: files::CancelSearchRequest = parse("cancel_search", request(args))?;
+    files::cancel_search(&context.files, request);
+    Ok(Value::Null)
+}
+
+/// The watch wire keeps the desktop's two shapes: the structured ID request
+/// (`{request: {workspaceId, path, recursive}}`) and the legacy flat
+/// `{path, recursive}` payload with no wrapper.
+fn files_watch_parts(
+    args: &Value,
+) -> Result<(Option<files::WorkspaceFileWatchRequest>, Option<String>), String> {
+    let watch_request = match args.get("request") {
+        Some(value) if !value.is_null() => Some(
+            serde_json::from_value::<files::WorkspaceFileWatchRequest>(value.clone())
+                .map_err(|error| format!("start_file_watch: invalid request: {error}"))?,
+        ),
+        _ => None,
+    };
+    let legacy_path = args.get("path").and_then(Value::as_str).map(str::to_string);
+    Ok((watch_request, legacy_path))
+}
+
+fn files_start_file_watch(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let (watch_request, legacy_path) = files_watch_parts(args)?;
+    let recursive = args.get("recursive").and_then(Value::as_bool);
+    block_on(files::start_file_watch(
+        &context.files,
+        watch_request,
+        legacy_path,
+        recursive,
+    ))??;
+    Ok(Value::Null)
+}
+
+fn files_stop_file_watch(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let (watch_request, legacy_path) = files_watch_parts(args)?;
+    block_on(files::stop_file_watch(
+        &context.files,
+        watch_request,
+        legacy_path,
+    ))??;
+    Ok(Value::Null)
+}
+
+fn files_get_watched_paths() -> Result<Value, String> {
+    let _ = require_context()?;
+    let paths = block_on(files::get_watched_paths())?;
+    to_json("get_watched_paths", paths)
+}
+
+fn files_get_file_watch_status() -> Result<Value, String> {
+    let _ = require_context()?;
+    to_json("get_file_watch_status", files::get_file_watch_status())
+}
+
+fn files_retry_file_watch() -> Result<Value, String> {
+    let _ = require_context()?;
+    block_on(files::retry_file_watch())?;
+    Ok(Value::Null)
 }
 
 fn startup_state() -> Result<Value, String> {
@@ -259,6 +738,23 @@ fn optional_config_missing(error: &str, path: Option<&str>) -> bool {
     match path {
         Some(path) => error.contains(&format!("Config path '{path}' not found")),
         None => false,
+    }
+}
+
+/// Read one config path through the assembled config service (r7 T17: host
+/// window domains gate on user settings — desktop cards read
+/// `app.ai_experience.enable_desktop_cards`). `Ok(None)` = the key is not
+/// persisted, which callers treat as the documented default.
+pub(crate) fn read_config_value(path: &str) -> Result<Option<Value>, String> {
+    let context = require_context()?;
+    let request = config::GetConfigRequest {
+        path: Some(path.to_string()),
+        skip_retry_on_not_found: true,
+    };
+    match block_on(config::get_config(&context.config_service, request))? {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if optional_config_missing(&error, Some(path)) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -545,12 +1041,38 @@ mod tests {
 
     #[test]
     fn dispatch_keeps_out_of_other_domains() {
-        // A command owned by another (M2) domain stays unhandled here.
-        assert!(dispatch("git_status", &Value::Null).is_none());
-        // A T9 command without an assembled context answers the handled error
-        // path instead of falling through (visible degradation, not a fallback).
+        // A command owned by a later (T13+) domain stays unhandled here.
+        assert!(dispatch("terminal_create", &Value::Null).is_none());
+        // A wired command without an assembled context answers the handled
+        // error path instead of falling through (visible degradation, not a
+        // fallback).
         let outcome = dispatch("list_pending_permission_requests", &Value::Null);
         assert!(matches!(outcome, Some(Err(_))));
+        let git_outcome = dispatch("git_get_status", &Value::Null);
+        assert!(matches!(git_outcome, Some(Err(_))));
+    }
+
+    #[test]
+    fn git_and_files_domains_stay_in_this_table() {
+        // The workspace-open git probes fire on the web face (T12); they must
+        // reach the context guard instead of the bridge's unhandled path.
+        for cmd in [
+            "git_is_repository",
+            "git_get_repository_basic",
+            "git_get_status",
+            "get_file_tree",
+            "explorer_get_children",
+            "read_file_content",
+            "write_file_content",
+            "get_file_watch_status",
+            // `reveal_in_explorer` is owned too, but it dispatches through
+            // `dispatch_with_cx` (it needs the GPUI platform API).
+        ] {
+            assert!(
+                matches!(dispatch(cmd, &Value::Null), Some(Err(_))),
+                "{cmd} should be owned by the web command domain"
+            );
+        }
     }
 
     #[test]

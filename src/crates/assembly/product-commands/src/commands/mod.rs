@@ -8,6 +8,8 @@
 //! channel events, ACP cancellation); the behavior below is the shared part.
 
 pub mod config;
+pub mod files;
+pub mod git;
 pub mod permissions;
 pub mod session;
 pub mod workspace;

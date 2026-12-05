@@ -16,6 +16,7 @@ thiserror = { workspace = true }
 chrono = { workspace = true }
 dirs = { workspace = true }
 async-trait = { workspace = true }
+base64 = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 openbitfun-agent-runtime = { path = "../../execution/agent-runtime", features = [
     "agent-runtime",
@@ -29,6 +30,7 @@ openbitfun-core = { path = "../core", features = [
     "mcp-runtime",
     "tools-miniapp",
     "opencode-plugin-host",
+    "file-watch",
 ] }
 openbitfun-core-types = { path = "../../contracts/core-types" }
 openbitfun-product-domains = { path = "../../contracts/product-domains" }

@@ -290,7 +290,7 @@ mod tests {
             let script = startup_bootstrap_script(cx);
             assert!(
                 script.contains("window.__TAURI__ = window.__TAURI__ || {};"),
-                "desktop-only web-ui flows gate on a plain __TAURI__ check"
+                "desktop-only frontend flows gate on a plain __TAURI__ check"
             );
             let trimmed = script.trim();
             assert!(trimmed.starts_with("(function()"), "{trimmed}");

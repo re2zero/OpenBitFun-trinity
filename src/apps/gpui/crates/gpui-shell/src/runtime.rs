@@ -6094,27 +6094,42 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
         let config_service = get_global_config_service().await.map_err(|error| {
             anyhow::anyhow!("Config service unavailable for the web commands: {error}")
         })?;
+        let ssh_slot = Arc::new(tokio::sync::RwLock::new(
+            None::<openbitfun_core::service::remote_ssh::SSHConnectionManager>,
+        ));
         let desktop_runtime = openbitfun_product_commands::runtime::DesktopRuntimeContext::build(
             agentic_system.coordinator.clone(),
             scheduler.clone(),
             agentic_system.token_usage_service.clone(),
             workspace_service.clone(),
-            Arc::new(tokio::sync::RwLock::new(
-                None::<openbitfun_core::service::remote_ssh::SSHConnectionManager>,
-            )),
+            ssh_slot.clone(),
             crate::web_host::commands::new_session_host_effects(),
             session_event_journal.clone(),
         )
         .map_err(|error| anyhow::anyhow!("Failed to build the web command runtime: {error}"))?;
+        let filesystem_service = Arc::new(
+            openbitfun_core::service::filesystem::FileSystemServiceFactory::create_default(),
+        );
         if !crate::web_host::commands::install(crate::web_host::commands::WebCommandContext {
             runtime: Arc::new(desktop_runtime),
             config_service,
-            workspace_service,
+            workspace_service: workspace_service.clone(),
+            ssh: ssh_slot,
+            files: openbitfun_product_commands::commands::files::FilesCommandServices::web_face(
+                workspace_service.clone(),
+                filesystem_service.clone(),
+            ),
             initial_workspace: workspace.clone(),
             tokio: tokio::runtime::Handle::current(),
         }) {
             tracing::warn!("Web command context installed twice; keeping the first");
         }
+        // T12: the shared file watcher serves the files domain here too; its
+        // events ride the same hop the projected runtime events use, so the
+        // page's `event.listen` subscriptions see file-system-changed.
+        openbitfun_core::service::file_watch::initialize_file_watch_service(Arc::new(
+            crate::web_host::event_pump::WebFaceEventEmitter,
+        ));
         if !crate::web_host::event_pump::install_journal(session_event_journal) {
             tracing::warn!("Web-face event journal installed twice; keeping the first");
         }

@@ -94,6 +94,26 @@ pub(crate) fn push_frontend_event(name: &str, payload: Value) -> bool {
         .unwrap_or(false)
 }
 
+/// The `EventEmitter` the shared file watcher (and any future shared service)
+/// emits through on this host: every event rides the same hop the projected
+/// runtime events use, so the page's `event.listen` subscriptions receive it.
+/// Events fired before the face installs its hop are dropped with a log, like
+/// every other pre-wire publication.
+pub(crate) struct WebFaceEventEmitter;
+
+#[async_trait::async_trait]
+impl openbitfun_events::EventEmitter for WebFaceEventEmitter {
+    async fn emit(&self, event_name: &str, payload: Value) -> anyhow::Result<()> {
+        if !push_frontend_event(event_name, payload) {
+            tracing::debug!(
+                target: "web_host",
+                "Dropping a shared-service event before the face hop is wired: {event_name}"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Take the receiver half of the hop channel. One taker: the face drains it.
 pub(crate) fn take_hop_receiver() -> Option<mpsc::UnboundedReceiver<FrontendDelivery>> {
     HOP_RX
