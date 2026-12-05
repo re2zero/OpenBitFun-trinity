@@ -22,8 +22,10 @@
 
 pub mod assets;
 pub mod bootstrap;
+pub mod event_pump;
 pub mod ipc;
 pub mod window_bridge;
+pub mod window_events;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{div, prelude::*, px, App, Context, Entity, IntoElement, Render, Styled, Window};
@@ -37,18 +39,15 @@ use crate::runtime::RuntimeEvent;
 pub struct WebFace {
     web: Option<Entity<dtk_gpui::webview::DtkWebView>>,
     failure: Option<String>,
-    /// Keeps the runtime event receiver alive for the face lifetime. The M0
-    /// face does not pump `RuntimeEvent`s yet (no business surface); dropping
-    /// the receiver would turn every bootstrap publish into a send error, so
-    /// the channel buffers instead. T8 replaces this with the event pump.
-    _runtime_events: mpsc::UnboundedReceiver<RuntimeEvent>,
+    /// Window event observations ([`window_events`]); dropped with the face.
+    _subscriptions: Vec<gpui_kit::Subscription>,
     /// Mirrors `ShellWindow::new`: the view keeps its own sender for the
     /// session reload action and later web-face replies.
     _view_events: mpsc::UnboundedSender<RuntimeEvent>,
 }
 
 impl WebFace {
-    pub fn new(
+    pub(crate) fn new(
         view_event_tx: mpsc::UnboundedSender<RuntimeEvent>,
         runtime_events: mpsc::UnboundedReceiver<RuntimeEvent>,
         window: &mut Window,
@@ -87,10 +86,32 @@ impl WebFace {
             Some(Err(error)) => (None, Some(format!("{error:#}"))),
             None => (None, Some("no web face source resolved".to_string())),
         };
+
+        // r7-webview T8: the pump→webview hop. The projected frontend events
+        // (agentic + permission) dispatch into the page, filtered by its
+        // `event.listen` subscription table.
+        let (hop_tx, hop_rx) = mpsc::unbounded_channel();
+        if event_pump::install_hop(hop_tx, hop_rx) {
+            if let Some(hop_rx) = event_pump::take_hop_receiver() {
+                spawn_frontend_dispatch(web.clone(), hop_rx, window, cx);
+            }
+            // The bootstrap's native-vocabulary channel: the web face only
+            // consumes the readiness signal that starts the pump; the rest of
+            // the native shell's vocabulary is dropped so the buffer stays
+            // flat while this face owns the receiver.
+            spawn_bootstrap_readiness(runtime_events, window, cx);
+        }
+
+        // r7-webview T8: push the window events the page subscribes to.
+        let subscriptions = match web.as_ref() {
+            Some(web) => window_events::install(web, window, cx),
+            None => Vec::new(),
+        };
+
         Self {
             web,
             failure,
-            _runtime_events: runtime_events,
+            _subscriptions: subscriptions,
             _view_events: view_event_tx,
         }
     }
@@ -104,6 +125,59 @@ impl Render for WebFace {
             (None, None) => div().size_full().into_any_element(),
         }
     }
+}
+
+/// Drains the pump hop channel on the UI thread: every projected frontend
+/// event the page subscribed to is dispatched into the webview (`dtk:event`
+/// CustomEvents). Loop dies with the face entity.
+fn spawn_frontend_dispatch(
+    web: Option<Entity<dtk_gpui::webview::DtkWebView>>,
+    mut hop_rx: mpsc::UnboundedReceiver<event_pump::FrontendDelivery>,
+    window: &Window,
+    cx: &mut Context<WebFace>,
+) {
+    let Some(web) = web else {
+        return;
+    };
+    cx.spawn_in(window, async move |_this, cx| {
+        while let Some((name, payload)) = hop_rx.recv().await {
+            let alive = cx
+                .update(|_, cx| window_events::dispatch_to_face(Some(&web), &name, &payload, cx))
+                .is_ok();
+            if !alive {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+/// Drains the bootstrap's native-vocabulary channel while this face owns the
+/// receiver. Only `Ready` matters to the web face: it starts the event pump
+/// ([`event_pump::ensure_started`]) against the assembled runtime. Everything
+/// else is the native shell page's vocabulary and is dropped here — dropping
+/// keeps the unbounded buffer flat, which a buffered receiver does not.
+fn spawn_bootstrap_readiness(
+    mut event_rx: mpsc::UnboundedReceiver<RuntimeEvent>,
+    window: &Window,
+    cx: &mut Context<WebFace>,
+) {
+    cx.spawn_in(window, async move |this, cx| {
+        while let Some(event) = event_rx.recv().await {
+            if matches!(event, RuntimeEvent::Ready) {
+                if let Some(handle) = crate::runtime::runtime_handle() {
+                    event_pump::ensure_started(handle);
+                }
+            }
+            let alive = cx
+                .update(|_, cx| this.update(cx, |_, _| ()).is_ok())
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 /// Honest unsupported state (degrade loudly): no web-ui bundle, no webview

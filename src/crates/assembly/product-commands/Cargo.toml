@@ -15,7 +15,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 dirs = { workspace = true }
 async-trait = { workspace = true }
-tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 openbitfun-agent-runtime = { path = "../../execution/agent-runtime", features = [
     "agent-runtime",
 ] }
@@ -43,4 +43,5 @@ openbitfun-services-integrations = { path = "../../services/services-integration
 ] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true }

@@ -928,6 +928,13 @@ impl RuntimeHandle {
             .clone()
     }
 
+    /// Agent Runtime SDK facade for the embedded assembly. The web-face event
+    /// pump subscribes its broadcast sources through this handle (r7 T8);
+    /// command domains will follow with the product-commands wiring (r7 T9).
+    pub(crate) fn agent_runtime(&self) -> &AgentRuntime {
+        &self.agent_runtime
+    }
+
     /// Process-lifetime tokio handle for spawning service-side tasks (the
     /// terminal pane's PTY pump and writes).
     pub(crate) fn tokio_handle(&self) -> tokio::runtime::Handle {

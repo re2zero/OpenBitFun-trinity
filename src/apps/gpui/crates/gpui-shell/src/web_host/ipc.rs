@@ -10,8 +10,10 @@
 //!   is logged with its name — visible degradation, never a null fake success
 //!   (r7 design D-decision).
 //! - `host.log` — page console/panic forwarding to tracing.
-//! - `event.listen` / `event.emit` — intent registration; T8 turns the
-//!   registry into the dispatch_event pump.
+//! - `event.listen` / `event.emit` — intent registration (T8): the registry
+//!   now feeds the event pump's dispatch filter
+//!   ([`event_pump`]), and `subscribe_permission_requests` /
+//!   `list_pending_permission_requests` route through the embedded runtime.
 //! - `window.*` / `path.dir` — real window-handle facts and controls (T7):
 //!   DPI/bounds/monitor/cursor cross as physical pixels, controls map onto
 //!   the GPUI window API, `close` follows the shell's close-button setting.
@@ -93,6 +95,16 @@ pub fn subscribed_events() -> Vec<String> {
         .read()
         .map(|guard| guard.clone())
         .unwrap_or_default()
+}
+
+/// Whether the page registered a listener for `event`. The pump dispatches
+/// only subscribed events, the same delivery semantics as a Tauri emit
+/// without a listener.
+pub(crate) fn is_subscribed(event: &str) -> bool {
+    event_subscriptions()
+        .read()
+        .map(|guard| guard.iter().any(|known| known == event))
+        .unwrap_or(false)
 }
 
 pub(crate) fn bridge_options(initialization_scripts: Vec<String>) -> BridgeOptions {
@@ -428,9 +440,22 @@ fn handle_invoke(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
             Some(json!([]))
         }
         "miniapp_presentation" => Some(json!({ "ok": false, "reason": "gpui-webview host" })),
-        "list_pending_permission_requests" => Some(json!([])),
+        "list_pending_permission_requests" => {
+            Some(json!(super::event_pump::pending_permission_requests()))
+        }
         "dispatch_list_jobs" => Some(json!([])),
-        "subscribe_permission_requests" => Some(Value::Null),
+        // r7-webview T8: start the permission event forwarding (the desktop
+        // `subscribe_permission_requests` contract); the pump answers through
+        // `permission://event` pushes.
+        "subscribe_permission_requests" => {
+            match super::event_pump::request_permission_forwarding() {
+                Ok(()) => Some(Value::Null),
+                Err(error) => {
+                    tracing::warn!(target: "web_host", "permission forwarding failed to start: {error}");
+                    None
+                }
+            }
+        }
         "get_runtime_logging_info" => Some(json!({
             "level": "info",
             "consoleForwarding": true,
@@ -559,6 +584,28 @@ mod tests {
                     .filter(|event| event.as_str() == "agentic://session-created")
                     .count(),
                 1
+            );
+            // The pump dispatch filter reads the same registry.
+            assert!(is_subscribed("agentic://session-created"));
+            assert!(!is_subscribed("agentic://session-never-listened"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn permission_commands_route_through_the_runtime_pump(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            // Forwarding start without an assembled runtime defers to the
+            // Ready signal (order-independent start) and answers success —
+            // the desktop command contract.
+            assert_eq!(
+                handle_invoke("subscribe_permission_requests", &Value::Null, cx),
+                Some(Value::Null)
+            );
+            // The pending snapshot without a runtime is the empty list the
+            // frontend renders (the same shape the M0 stub served).
+            assert_eq!(
+                handle_invoke("list_pending_permission_requests", &Value::Null, cx),
+                Some(json!([]))
             );
         });
     }

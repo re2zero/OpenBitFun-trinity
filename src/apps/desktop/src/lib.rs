@@ -2586,195 +2586,26 @@ pub(crate) async fn deliver_projected_event(
     // demand. Do not duplicate every payload on the per-controller ephemeral channel.
 }
 
-/// Update the rate EMA from a flush that produced `flushed_chars` characters.
+/// Drive the agentic event queue and deliver merged events to the WebView.
 ///
-/// `arm_time` is when the flushed window was armed (the first buffered chunk).
-/// When there is a recorded previous flush, the elapsed interval is measured
-/// from that point so that an idle gap longer than `RATE_EMA_RESET_MS` resets
-/// the estimate instead of blending the old stream's rate into the new one.
-fn update_rate_after_flush(
-    rate_ema: &mut f64,
-    flushed_chars: usize,
-    arm_time: tokio::time::Instant,
-    last_flush_time: &mut Option<tokio::time::Instant>,
-) {
-    let now = tokio::time::Instant::now();
-    let elapsed = last_flush_time
-        .map(|t| now - t)
-        .unwrap_or_else(|| arm_time.elapsed());
-    *rate_ema = crate::api::event_coalescer::update_rate_ema(*rate_ema, flushed_chars, elapsed);
-    *last_flush_time = Some(now);
-}
-
-/// Flush all buffered chunks as merged events and feed the flushed content
-/// volume back into the rate estimate that sizes the next window.
-async fn flush_coalesced<D, F>(
-    deliver: &mut D,
-    coalescer: &mut crate::api::event_coalescer::TextChunkCoalescer,
-    rate_ema: &mut f64,
-    arm_time: tokio::time::Instant,
-    last_flush_time: &mut Option<tokio::time::Instant>,
-) where
-    D: FnMut(AgenticEvent) -> F,
-    F: std::future::Future<Output = ()>,
-{
-    let flushed_chars = coalescer.buffered_chars();
-    update_rate_after_flush(rate_ema, flushed_chars, arm_time, last_flush_time);
-    for event in coalescer.flush() {
-        deliver(event).await;
-    }
-}
-
-/// Drive the agentic event queue: route raw events to internal subscribers,
-/// coalesce streamed text chunks, and deliver merged events through `deliver`.
-///
-/// Scheduling contract:
-/// - The coalescing window is armed as soon as the first chunk is buffered
-///   (even while the queue is still being drained), so the window counts from
-///   the first chunk, not from the end of the drain.
-/// - The window timer is only polled at the outer `select!`. Under sustained
-///   load the queue may stay non-empty and the drain loop never exits, so an
-///   expired deadline is also honored inside the drain: the buffered text is
-///   flushed in place before processing continues. Text therefore waits at
-///   most one window regardless of queue pressure.
+/// The scheduling loop itself (coalescing windows, rate EMA, deadline-in-drain
+/// semantics) is the neutral `openbitfun_product_commands::event_delivery`
+/// implementation shared with the GPUI web face (r7-webview T8); this host
+/// only supplies the Tauri deliver closure.
 async fn event_loop_driver<D, F>(
     event_queue: Arc<openbitfun_core::agentic::events::EventQueue>,
     event_router: Arc<openbitfun_core::agentic::events::EventRouter>,
-    mut deliver: D,
+    deliver: D,
 ) where
     D: FnMut(AgenticEvent) -> F,
     F: std::future::Future<Output = ()>,
 {
-    use crate::api::event_coalescer::{
-        next_flush_deadline, next_window, TextChunkCoalescer, INITIAL_RATE_EMA_CPS,
-    };
-    use tokio::time::{sleep_until, Instant};
-
-    let mut coalescer = TextChunkCoalescer::new();
-    let mut flush_deadline: Option<Instant> = None;
-    // Instant at which the current `flush_deadline` was armed. Kept in sync
-    // with the deadline so flushes can measure the actual window elapsed.
-    let mut flush_arm_time: Option<Instant> = None;
-    // Instant of the previous flush. Used to detect idle gaps that should
-    // reset the stream-rate EMA.
-    let mut last_flush_time: Option<Instant> = None;
-    // Measured stream rate (chars/sec), blended per window flush. Starts at
-    // the reference rate so the first window matches the previous fixed
-    // 50ms behavior.
-    let mut rate_ema = INITIAL_RATE_EMA_CPS;
-    let mut last_window = next_window(rate_ema);
-
-    loop {
-        let window_timer = async {
-            match flush_deadline {
-                Some(deadline) => sleep_until(deadline).await,
-                // No buffered chunks: wait for the queue without a timer.
-                None => std::future::pending::<()>().await,
-            }
-        };
-
-        tokio::select! {
-            _ = event_queue.wait_for_events() => {
-                loop {
-                    let batch = event_queue.dequeue_configured_batch().await;
-                    if batch.is_empty() {
-                        break;
-                    }
-
-                    for envelope in batch {
-                        // Route to internal subscribers (e.g. RemoteSessionStateTracker)
-                        // sequentially so that text chunks are appended in order.
-                        // Internal routing stays on the raw events; only the
-                        // WebView / peer delivery below is coalesced.
-                        if let Err(e) = event_router.route(envelope.clone()).await {
-                            log::warn!("Internal event routing failed: {:?}", e);
-                        }
-
-                        // A non-chunk event flushes pending text immediately.
-                        // Capture the flushed volume and the arm time before the
-                        // coalescer drains, then feed it into the rate estimate
-                        // through the same path as a timer-driven flush.
-                        let pre_flush_chars = coalescer.buffered_chars();
-                        let arm_time = flush_arm_time;
-                        let pushed = coalescer.push(envelope.event);
-                        let did_flush = !pushed.is_empty();
-
-                        for event in pushed {
-                            deliver(event).await;
-                        }
-
-                        if did_flush && pre_flush_chars > 0 {
-                            if let Some(arm) = arm_time {
-                                update_rate_after_flush(
-                                    &mut rate_ema,
-                                    pre_flush_chars,
-                                    arm,
-                                    &mut last_flush_time,
-                                );
-                            }
-                        }
-
-                        // Arm the coalescing window as soon as the first chunk
-                        // is buffered so the window counts while the drain is
-                        // still running; clear a stale deadline when a flush
-                        // (e.g. a non-chunk event) drained the buffer.
-                        if coalescer.is_pending() && flush_deadline.is_none() {
-                            last_window = next_window(rate_ema);
-                        }
-                        let now = Instant::now();
-                        let new_deadline = next_flush_deadline(
-                            coalescer.is_pending(),
-                            flush_deadline,
-                            now,
-                            last_window,
-                        );
-                        // Keep the arm time in sync with the deadline: record
-                        // it when the window is armed, clear it when drained.
-                        match (flush_deadline, new_deadline) {
-                            (None, Some(_)) => flush_arm_time = Some(now),
-                            (Some(_), None) => flush_arm_time = None,
-                            _ => {}
-                        }
-                        flush_deadline = new_deadline;
-                    }
-
-                    // The window timer is only polled at the outer select, but
-                    // the queue may stay non-empty under sustained load. Honor
-                    // an expired deadline here so the throttle semantics hold
-                    // (text waits at most one window) no matter how busy the
-                    // queue is.
-                    if flush_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                        let arm_time = flush_arm_time
-                            .expect("arm_time must be set when a deadline is armed");
-                        flush_deadline = None;
-                        flush_arm_time = None;
-                        flush_coalesced(
-                            &mut deliver,
-                            &mut coalescer,
-                            &mut rate_ema,
-                            arm_time,
-                            &mut last_flush_time,
-                        )
-                        .await;
-                    }
-                }
-            }
-            _ = window_timer => {
-                let arm_time = flush_arm_time
-                    .expect("arm_time must be set when a deadline is armed");
-                flush_deadline = None;
-                flush_arm_time = None;
-                flush_coalesced(
-                    &mut deliver,
-                    &mut coalescer,
-                    &mut rate_ema,
-                    arm_time,
-                    &mut last_flush_time,
-                )
-                .await;
-            }
-        }
-    }
+    openbitfun_product_commands::event_delivery::event_loop_driver(
+        event_queue,
+        event_router,
+        deliver,
+    )
+    .await;
 }
 
 fn start_event_loop_with_transport(
