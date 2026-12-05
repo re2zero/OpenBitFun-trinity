@@ -12,7 +12,7 @@ use gdkx11::{
   X11Display,
 };
 #[cfg(feature = "x11")]
-use gtk::glib::{self, translate::FromGlibPtrFull};
+use gtk::glib::translate::FromGlibPtrFull;
 use gtk::{
   gdk::{self},
   gio::Cancellable,
@@ -254,9 +254,22 @@ impl InnerWebView {
 
     // Gtk.Window
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
-    window.connect_realize(glib::clone!(@weak gdk_window as wd => move |w| w.set_window(wd)));
     window.set_has_window(true);
     window.realize();
+    window.set_window(gdk_window.clone());
+    // OPENBITFUN-PATCH: GTK 3.24's gtk_widget_set_window only assigns the
+    // pointer (unlike the older implementation it no longer registers the
+    // window with the widget). An adopted foreign window is therefore never
+    // registered, and destroying the GTK window aborts in
+    // gtk_widget_unregister_window (`user_data == widget`) — which killed the
+    // host process when a browser child closed (r7 T18). Register it
+    // explicitly; see OPENBITFUN-PATCH.md.
+    unsafe {
+      gtk::ffi::gtk_widget_register_window(
+        gtk::glib::object::ObjectType::as_ptr(&window) as *mut _,
+        gtk::glib::object::ObjectType::as_ptr(&gdk_window) as *mut _,
+      );
+    }
 
     // Gtk.Box (vertical)
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);

@@ -219,6 +219,14 @@ fn handle_request_for(label: &str, request: &IpcRequest, cx: &mut App) -> Option
                 }
             })
         }
+        // r7-webview T18: the browser panel's visibility gate reads this pair.
+        // GPUI exposes no minimized-state read (it can minimize but not query),
+        // so report false; a minimized X11 window unmaps its webview children
+        // and the page's own visibilitychange still drives the hide.
+        "window.isMinimized" => {
+            tracing::debug!(target: "web_host", "window.isMinimized -> false (no gpui read)");
+            Some(json!(false))
+        }
         "window.isMaximized" => {
             windows::with_window(label, cx, |window, _| json!(window.is_maximized()))
         }
@@ -369,6 +377,11 @@ fn handle_request_for(label: &str, request: &IpcRequest, cx: &mut App) -> Option
         }
         "path.dir" => Some(path_dir(request.params.get("kind").and_then(Value::as_str))),
         other => {
+            // r7 T18: the `api/webview` shim addresses browser children with
+            // the Tauri webview plugin methods (get_all/close/hide/show/focus).
+            if let Some(value) = super::browser_views::dispatch_method(other, &request.params, cx) {
+                return Some(value);
+            }
             // r7 T11: the plugin shims call their host methods directly
             // (`plugin:fs|…`, `plugin:dialog|…`) rather than wrapping them in
             // an `invoke`; the seam table answers them here, with the request
@@ -494,6 +507,17 @@ fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
         };
     }
     if let Some(outcome) = super::desktop_cards::dispatch(cmd, args, cx) {
+        return match outcome {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
+                None
+            }
+        };
+    }
+    // r7 T18: embedded browser child webviews (the desktop browser_webview_*
+    // surface) — host-local native views over the main window.
+    if let Some(outcome) = super::browser_views::dispatch(cmd, args, cx) {
         return match outcome {
             Ok(value) => Some(value),
             Err(error) => {

@@ -23,6 +23,7 @@
 pub mod acp_commands;
 pub mod assets;
 pub mod bootstrap;
+pub mod browser_views;
 pub mod commands;
 pub mod desktop_cards;
 pub mod event_pump;
@@ -191,7 +192,34 @@ impl WebFace {
 impl Render for WebFace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match (self.web.clone(), self.failure.clone()) {
-            (Some(web), _) => div().size_full().child(web).into_any_element(),
+            (Some(web), _) => {
+                let mut root = div().relative().size_full().child(web);
+                // r7 T18: embedded browser children render as positioned
+                // native views over the main page. Only the main window hosts
+                // them; auxiliary faces have no browser surface.
+                //
+                // Paint order matters for keyboard focus: every webview
+                // element registers a window-level MouseDown listener during
+                // paint and the bubble phase runs them newest-first. Painting
+                // the children last makes their "click outside → focus the
+                // GTK window" listener run before the main DtkWebView's focus
+                // arbitration, so clicking the app page keeps X input focus on
+                // the main page instead of the browser child.
+                if self.role.is_main() {
+                    for (webview, bounds) in browser_views::renderable() {
+                        root = root.child(
+                            div()
+                                .absolute()
+                                .left(px(bounds.x))
+                                .top(px(bounds.y))
+                                .w(px(bounds.width))
+                                .h(px(bounds.height))
+                                .child(webview),
+                        );
+                    }
+                }
+                root.into_any_element()
+            }
             (None, Some(failure)) => failure_panel(cx, &failure).into_any_element(),
             (None, None) => div().size_full().into_any_element(),
         }

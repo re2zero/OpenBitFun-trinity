@@ -42,3 +42,23 @@ native teardown order.
 Removal condition: upstream lb-wry closes the GTK window before destroying the
 X window (or stops adopting the host window), at which point this hunk goes
 away with the webkit pin relaxation above.
+
+# Adopted GdkWindow registration (r7-webview T18)
+
+`create_gtk_window` adopted the foreign X11 window through a `realize` signal
+handler calling `gtk_widget_set_window`. In GTK 3.24 that setter only assigns
+the pointer; the older implementation also (un)registered the window with the
+widget. The adopted window therefore never carried the widget's
+`gdk-window-user-data`, and destroying the GTK window aborted the host process
+in `gtk_widget_unregister_window` (`user_data == widget`) — reproduced when an
+embedded browser child webview closed at runtime. The window is now realized
+first, adopted, and registered with `gtk_widget_register_window` explicitly, so
+the teardown unregisters a registered window.
+
+No engine rendering, navigation, IPC or feature behavior changes; only the
+widget/window registration bookkeeping.
+
+Removal condition: upstream lb-wry adopts the foreign window on a GTK version
+where `gtk_widget_set_window` still registers it, or moves to a teardown that
+does not rely on GTK's registered-window list.
+

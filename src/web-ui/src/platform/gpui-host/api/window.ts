@@ -61,6 +61,7 @@ export interface Window {
   close(): Promise<void>;
   setFocus(): Promise<void>;
   isVisible(): Promise<boolean>;
+  isMinimized(): Promise<boolean>;
   isMaximized(): Promise<boolean>;
   isFullscreen(): Promise<boolean>;
   minimize(): Promise<void>;
@@ -116,6 +117,7 @@ const windowApi: Window = {
   close: simple('window.close'),
   setFocus: simple('window.setFocus'),
   isVisible: simple('window.isVisible', () => null),
+  isMinimized: simple('window.isMinimized', () => null),
   isMaximized: simple('window.isMaximized', () => null),
   isFullscreen: simple('window.isFullscreen', () => null),
   minimize: simple('window.minimize'),
