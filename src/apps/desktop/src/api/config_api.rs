@@ -3,10 +3,9 @@
 use crate::api::app_state::AppState;
 use crate::startup_trace::DesktopStartupTrace;
 use log::{error, info};
-use openbitfun_core::service::config::{
-    ConfigExport, SaveCloudSpeechConfigRequest, SaveCloudSpeechConfigResult,
-};
+use openbitfun_core::service::config::{SaveCloudSpeechConfigRequest, SaveCloudSpeechConfigResult};
 use openbitfun_core::util::errors::OpenBitFunError;
+use openbitfun_product_commands::commands::settings;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -43,11 +42,7 @@ pub struct ResetConfigRequest {
     pub path: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportConfigRequest {
-    pub config_data: Value,
-}
+pub use openbitfun_product_commands::commands::settings::ImportConfigRequest;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct GetRuntimeLoggingInfoRequest {}
@@ -249,7 +244,7 @@ pub async fn save_cloud_speech_config(
     state: State<'_, AppState>,
     request: SaveCloudSpeechConfigRequest,
 ) -> Result<SaveCloudSpeechConfigResult, String> {
-    match state.config_service.save_cloud_speech_config(request).await {
+    match settings::save_cloud_speech_config(&state.config_service, request).await {
         Ok(result) => {
             state.ai_client_factory.invalidate_cache();
 
@@ -261,10 +256,7 @@ pub async fn save_cloud_speech_config(
         }
         Err(error) => {
             error!("Failed to save cloud speech configuration: {}", error);
-            Err(format!(
-                "Failed to save cloud speech configuration: {}",
-                error
-            ))
+            Err(error)
         }
     }
 }
@@ -274,9 +266,7 @@ pub async fn get_web_search_credential_status(
     _state: State<'_, AppState>,
     request: GetWebSearchCredentialStatusRequest,
 ) -> Result<openbitfun_core::service::web_search::WebSearchCredentialStatus, String> {
-    openbitfun_core::service::web_search::get_web_search_credential_status(&request.provider)
-        .await
-        .map_err(|error| format!("Failed to read WebSearch credential status: {error}"))
+    settings::get_web_search_credential_status(&request.provider).await
 }
 
 #[tauri::command]
@@ -284,9 +274,7 @@ pub async fn save_web_search_credential(
     _state: State<'_, AppState>,
     request: openbitfun_core::service::web_search::SaveWebSearchCredentialRequest,
 ) -> Result<openbitfun_core::service::web_search::WebSearchCredentialStatus, String> {
-    openbitfun_core::service::web_search::save_web_search_credential(request)
-        .await
-        .map_err(|error| format!("Failed to save WebSearch credential: {error}"))
+    settings::save_web_search_credential(request).await
 }
 
 #[tauri::command]
@@ -294,9 +282,7 @@ pub async fn clear_web_search_credential(
     _state: State<'_, AppState>,
     request: openbitfun_core::service::web_search::ClearWebSearchCredentialRequest,
 ) -> Result<openbitfun_core::service::web_search::WebSearchCredentialStatus, String> {
-    openbitfun_core::service::web_search::clear_web_search_credential(request)
-        .await
-        .map_err(|error| format!("Failed to clear WebSearch credential: {error}"))
+    settings::clear_web_search_credential(request).await
 }
 
 #[tauri::command]
@@ -304,9 +290,7 @@ pub async fn get_decision_model_credential_status(
     _state: State<'_, AppState>,
     _request: GetDecisionModelCredentialStatusRequest,
 ) -> Result<openbitfun_core::service::decision_model::DecisionModelCredentialStatus, String> {
-    openbitfun_core::service::decision_model::get_credential_status()
-        .await
-        .map_err(|error| format!("Failed to read decision-model credential status: {error}"))
+    settings::get_decision_model_credential_status().await
 }
 
 #[tauri::command]
@@ -314,9 +298,7 @@ pub async fn save_decision_model_credential(
     _state: State<'_, AppState>,
     request: openbitfun_core::service::decision_model::SaveDecisionModelCredentialRequest,
 ) -> Result<openbitfun_core::service::decision_model::DecisionModelCredentialStatus, String> {
-    openbitfun_core::service::decision_model::save_credential(request)
-        .await
-        .map_err(|error| format!("Failed to save decision-model credential: {error}"))
+    settings::save_decision_model_credential(request).await
 }
 
 #[tauri::command]
@@ -324,9 +306,7 @@ pub async fn clear_decision_model_credential(
     _state: State<'_, AppState>,
     _request: GetDecisionModelCredentialStatusRequest,
 ) -> Result<openbitfun_core::service::decision_model::DecisionModelCredentialStatus, String> {
-    openbitfun_core::service::decision_model::clear_credential()
-        .await
-        .map_err(|error| format!("Failed to clear decision-model credential: {error}"))
+    settings::clear_decision_model_credential().await
 }
 
 #[tauri::command]
@@ -372,15 +352,7 @@ pub async fn reset_config(
 
 #[tauri::command]
 pub async fn export_config(state: State<'_, AppState>) -> Result<Value, String> {
-    let config_service = &state.config_service;
-
-    match config_service.export_config().await {
-        Ok(export_data) => Ok(to_json_value(export_data, "export config data")?),
-        Err(e) => {
-            error!("Failed to export config: {}", e);
-            Err(format!("Failed to export config: {}", e))
-        }
-    }
+    settings::export_config(&state.config_service).await
 }
 
 #[tauri::command]
@@ -388,60 +360,29 @@ pub async fn import_config(
     state: State<'_, AppState>,
     request: ImportConfigRequest,
 ) -> Result<Value, String> {
-    let config_service = &state.config_service;
-    let export: ConfigExport = serde_json::from_value(request.config_data)
-        .map_err(|error| format!("Failed to parse OpenBitFun config export: {error}"))?;
-
-    match config_service.import_config(export).await {
-        Ok(result) => {
-            if result.success {
-                state.ai_client_factory.invalidate_cache();
-                info!("Config imported, AI client cache invalidated");
-            }
-            Ok(to_json_value(result, "import config result")?)
-        }
-        Err(e) => {
-            error!("Failed to import config: {}", e);
-            Err(format!("Failed to import config: {}", e))
-        }
+    let result = settings::import_config(&state.config_service, request).await?;
+    if result.get("success").and_then(Value::as_bool) == Some(true) {
+        state.ai_client_factory.invalidate_cache();
+        info!("Config imported, AI client cache invalidated");
     }
+    Ok(result)
 }
 
 #[tauri::command]
 pub async fn validate_config(state: State<'_, AppState>) -> Result<Value, String> {
-    let config_service = &state.config_service;
-
-    match config_service.validate_config().await {
-        Ok(validation_result) => Ok(to_json_value(
-            validation_result,
-            "config validation result",
-        )?),
-        Err(e) => {
-            error!("Failed to validate config: {}", e);
-            Err(format!("Failed to validate config: {}", e))
-        }
-    }
+    settings::validate_config(&state.config_service).await
 }
 
 #[tauri::command]
 pub async fn reload_config(state: State<'_, AppState>) -> Result<String, String> {
-    let config_service = &state.config_service;
-
-    match config_service.reload().await {
-        Ok(_) => {
-            info!("Config reloaded");
-            Ok("Configuration reloaded successfully".to_string())
-        }
-        Err(e) => {
-            error!("Failed to reload config: {}", e);
-            Err(format!("Failed to reload config: {}", e))
-        }
-    }
+    let message = settings::reload_config(&state.config_service).await?;
+    info!("Config reloaded");
+    Ok(message)
 }
 
 #[tauri::command]
 pub async fn get_global_config_health() -> Result<bool, String> {
-    Ok(openbitfun_core::service::config::GlobalConfigManager::is_initialized())
+    Ok(settings::get_global_config_health())
 }
 
 #[tauri::command]

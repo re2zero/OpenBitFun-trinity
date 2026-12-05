@@ -29,7 +29,7 @@ use openbitfun_core::service::config::ConfigService;
 use openbitfun_core::service::workspace::manager::WorkspaceInfo;
 use openbitfun_core::service::workspace::WorkspaceService;
 use openbitfun_product_commands::commands::{
-    config, files, git, permissions, session, terminal, workspace,
+    config, files, git, i18n, permissions, session, settings, terminal, workspace,
 };
 use openbitfun_product_commands::dto::WorkspaceKindDto;
 use openbitfun_product_commands::runtime::{DesktopRuntimeContext, DesktopSessionHostEffects};
@@ -99,7 +99,7 @@ fn require_context() -> Result<&'static WebCommandContext, String> {
 /// Drive one async command body on the process runtime. The ipc hook runs on
 /// the GPUI main thread (never a tokio worker); refuse the call from inside a
 /// runtime instead of panicking.
-fn block_on<F: Future>(future: F) -> Result<F::Output, String> {
+pub(crate) fn block_on<F: Future>(future: F) -> Result<F::Output, String> {
     let context = require_context()?;
     if tokio::runtime::Handle::try_current().is_ok() {
         return Err("web command dispatch must not run inside a tokio runtime".to_string());
@@ -177,8 +177,30 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         // Config.
         "get_config" => Some(get_config(args)),
         "get_configs" => Some(get_configs(args)),
-        "set_config" => Some(set_config(args)),
         "reset_config" => Some(reset_config(args)),
+        // `set_config` routes through `dispatch_with_cx`: controlled paths take
+        // the product-control validation/commit path and a language write
+        // reloads the GPUI shell catalog.
+        // Settings domain (T14): the config document lifecycle, credential
+        // vault status, and realtime voice settings. Language writes need the
+        // GPUI shell catalog, so they dispatch through `dispatch_with_cx`.
+        "export_config" => Some(settings_export_config()),
+        "import_config" => Some(settings_import_config(args)),
+        "validate_config" => Some(settings_validate_config()),
+        "reload_config" => Some(settings_reload_config()),
+        "get_global_config_health" => Some(settings_global_config_health()),
+        "save_cloud_speech_config" => Some(settings_save_cloud_speech_config(args)),
+        "get_web_search_credential_status" => Some(settings_web_search_status(args)),
+        "save_web_search_credential" => Some(settings_web_search_save(args)),
+        "clear_web_search_credential" => Some(settings_web_search_clear(args)),
+        "get_decision_model_credential_status" => Some(settings_decision_model_status()),
+        "save_decision_model_credential" => Some(settings_decision_model_save(args)),
+        "clear_decision_model_credential" => Some(settings_decision_model_clear()),
+        "speech_get_realtime_config" => Some(settings_speech_get_realtime_config(args)),
+        "speech_save_realtime_config" => Some(settings_speech_save_realtime_config(args)),
+        "i18n_get_current_language" => Some(i18n_get_current_language()),
+        "i18n_get_supported_languages" => Some(i18n_get_supported_languages()),
+        "i18n_get_config" => Some(i18n_get_config()),
         // Session main loop.
         "create_session" => Some(create_session(args)),
         "ensure_coordinator_session" => Some(ensure_coordinator_session(args)),
@@ -404,6 +426,17 @@ pub(crate) fn dispatch_with_cx(
 ) -> Option<Result<Value, String>> {
     match cmd {
         "reveal_in_explorer" => Some(reveal_in_explorer(args, cx)),
+        // Language writes reload the GPUI shell catalog (tray labels included)
+        // after the shared config write; the page switches its own i18n.
+        "i18n_set_language" => Some(i18n_set_language(args, cx)),
+        "i18n_set_config" => Some(i18n_set_config(args, cx)),
+        // Settings surface control: get/configure the shared product settings,
+        // with the shell's native launch-at-login / prevent-sleep providers.
+        "product_control_invoke" => Some(super::product_control::invoke(args, cx)),
+        // The compatibility config write validates controlled paths through
+        // the same product-control catalog (T9 note: the settings domain
+        // landing here owns that boundary).
+        "set_config" => Some(set_config(args, cx)),
         _ => dispatch(cmd, args),
     }
 }
@@ -941,11 +974,75 @@ fn get_configs(args: &Value) -> Result<Value, String> {
     }
 }
 
-fn set_config(args: &Value) -> Result<Value, String> {
+/// The compatibility config write. Controlled paths (theme, language, the
+/// settings options) take the product-control validation/commit path; every
+/// other path is validated and committed through the shared legacy mutation
+/// exactly like the desktop's `set_config_from_gui`. A language change also
+/// reloads the GPUI shell catalog.
+fn set_config(args: &Value, cx: &mut App) -> Result<Value, String> {
     let context = require_context()?;
     let request: config::SetConfigRequest = parse("set_config", request(args))?;
-    let message = block_on(config::set_config(&context.config_service, request))??;
-    to_json("set_config", message)
+    if request.expected_models.is_some() && request.path != "ai.models" {
+        return Err("A model snapshot requires the ai.models array path".to_string());
+    }
+
+    let language_changed: Option<String> = if let Some((capability, option)) =
+        openbitfun_core::agentic::tools::openbitfun_control_config::exact_config_binding(
+            &request.path,
+        )? {
+        let control_request = openbitfun_product_domains::product_control::ProductControlRequest {
+            action: openbitfun_product_domains::product_control::ProductControlAction::Configure,
+            query: None,
+            capability_id: Some(capability.id.clone()),
+            item_id: None,
+            operation_id: None,
+            option_id: Some(option.id.clone()),
+            arguments: None,
+            value: Some(request.value.clone()),
+            cursor: None,
+            limit: None,
+            source: openbitfun_product_domains::product_control::ProductControlSource::Gui,
+        };
+        let result = block_on(async {
+            openbitfun_core::agentic::tools::openbitfun_control_config::global_shared_product_control_executor()
+                .await?
+                .configure(&control_request)
+                .await
+        })??;
+        if option.id == "language" {
+            result
+                .get("effectiveValue")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        } else {
+            None
+        }
+    } else {
+        let applied = block_on(
+            openbitfun_core::agentic::tools::openbitfun_control_config::apply_legacy_config_mutation_with_model_snapshot(
+                &context.config_service,
+                &request.path,
+                request.value,
+                request.expected_models,
+            ),
+        )??;
+        if applied
+            .controlled_bindings
+            .iter()
+            .any(|binding| binding.option_id == "language")
+        {
+            Some(block_on(i18n::get_current_language(
+                &context.config_service,
+            ))??)
+        } else {
+            None
+        }
+    };
+
+    if let Some(language) = language_changed {
+        apply_shell_language_effects(&language, cx)?;
+    }
+    to_json("set_config", "Configuration set successfully")
 }
 
 fn reset_config(args: &Value) -> Result<Value, String> {
@@ -953,6 +1050,185 @@ fn reset_config(args: &Value) -> Result<Value, String> {
     let request: config::ResetConfigRequest = parse("reset_config", request(args))?;
     let message = block_on(config::reset_config(&context.config_service, request))??;
     to_json("reset_config", message)
+}
+
+// ---------------------------------------------------------------------------
+// settings domain plumbing (T14)
+// ---------------------------------------------------------------------------
+
+fn settings_export_config() -> Result<Value, String> {
+    let context = require_context()?;
+    block_on(settings::export_config(&context.config_service))?
+}
+
+fn settings_import_config(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: settings::ImportConfigRequest = parse("import_config", request(args))?;
+    block_on(settings::import_config(&context.config_service, request))?
+}
+
+fn settings_validate_config() -> Result<Value, String> {
+    let context = require_context()?;
+    block_on(settings::validate_config(&context.config_service))?
+}
+
+fn settings_reload_config() -> Result<Value, String> {
+    let context = require_context()?;
+    let message = block_on(settings::reload_config(&context.config_service))??;
+    to_json("reload_config", message)
+}
+
+fn settings_global_config_health() -> Result<Value, String> {
+    to_json(
+        "get_global_config_health",
+        settings::get_global_config_health(),
+    )
+}
+
+fn settings_save_cloud_speech_config(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: openbitfun_core::service::config::SaveCloudSpeechConfigRequest =
+        parse("save_cloud_speech_config", request(args))?;
+    let result = block_on(settings::save_cloud_speech_config(
+        &context.config_service,
+        request,
+    ))??;
+    to_json("save_cloud_speech_config", result)
+}
+
+fn settings_web_search_status(args: &Value) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProviderRequest {
+        provider: String,
+    }
+    let request: ProviderRequest = parse("get_web_search_credential_status", request(args))?;
+    let status = block_on(settings::get_web_search_credential_status(
+        &request.provider,
+    ))??;
+    to_json("get_web_search_credential_status", status)
+}
+
+fn settings_web_search_save(args: &Value) -> Result<Value, String> {
+    let request: openbitfun_core::service::web_search::SaveWebSearchCredentialRequest =
+        parse("save_web_search_credential", request(args))?;
+    let status = block_on(settings::save_web_search_credential(request))??;
+    to_json("save_web_search_credential", status)
+}
+
+fn settings_web_search_clear(args: &Value) -> Result<Value, String> {
+    let request: openbitfun_core::service::web_search::ClearWebSearchCredentialRequest =
+        parse("clear_web_search_credential", request(args))?;
+    let status = block_on(settings::clear_web_search_credential(request))??;
+    to_json("clear_web_search_credential", status)
+}
+
+fn settings_decision_model_status() -> Result<Value, String> {
+    let status = block_on(settings::get_decision_model_credential_status())??;
+    to_json("get_decision_model_credential_status", status)
+}
+
+fn settings_decision_model_save(args: &Value) -> Result<Value, String> {
+    let request: openbitfun_core::service::decision_model::SaveDecisionModelCredentialRequest =
+        parse("save_decision_model_credential", request(args))?;
+    let status = block_on(settings::save_decision_model_credential(request))??;
+    to_json("save_decision_model_credential", status)
+}
+
+fn settings_decision_model_clear() -> Result<Value, String> {
+    let status = block_on(settings::clear_decision_model_credential())??;
+    to_json("clear_decision_model_credential", status)
+}
+
+fn settings_speech_get_realtime_config(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: openbitfun_core_types::speech::SpeechGetRealtimeConfigRequest =
+        parse("speech_get_realtime_config", request(args))?;
+    let config = block_on(settings::speech_get_realtime_config(
+        &context.config_service,
+        request,
+    ))??;
+    to_json("speech_get_realtime_config", config)
+}
+
+fn settings_speech_save_realtime_config(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: openbitfun_core_types::speech::SpeechSaveRealtimeConfigRequest =
+        parse("speech_save_realtime_config", request(args))?;
+    let config = block_on(settings::speech_save_realtime_config(
+        &context.config_service,
+        request,
+    ))??;
+    to_json("speech_save_realtime_config", config)
+}
+
+fn i18n_get_current_language() -> Result<Value, String> {
+    let context = require_context()?;
+    let language = block_on(i18n::get_current_language(&context.config_service))??;
+    to_json("i18n_get_current_language", language)
+}
+
+fn i18n_get_supported_languages() -> Result<Value, String> {
+    to_json(
+        "i18n_get_supported_languages",
+        i18n::get_supported_languages(),
+    )
+}
+
+fn i18n_get_config() -> Result<Value, String> {
+    let context = require_context()?;
+    block_on(i18n::get_config(&context.config_service))?
+}
+
+fn i18n_set_language(args: &Value, cx: &mut App) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: i18n::SetLanguageRequest = parse("i18n_set_language", request(args))?;
+    let language = block_on(i18n::set_language(
+        &context.config_service,
+        &request.language,
+    ))??;
+    apply_shell_language_effects(&language, cx)?;
+    to_json(
+        "i18n_set_language",
+        format!("Language switched to: {language}"),
+    )
+}
+
+fn i18n_set_config(args: &Value, cx: &mut App) -> Result<Value, String> {
+    let context = require_context()?;
+    // The desktop wire is `{ config: {...} }` (the handler parameter is named
+    // `config`), not the usual `{ request: ... }` envelope.
+    let config_value = args
+        .get("config")
+        .cloned()
+        .unwrap_or_else(|| request(args).clone());
+    let message = block_on(i18n::set_config(&context.config_service, &config_value))??;
+    if let Some(language) = config_value.get("currentLanguage").and_then(Value::as_str) {
+        apply_shell_language_effects(language, cx)?;
+    }
+    to_json("i18n_set_config", message)
+}
+
+/// After the shared config write: sync the core i18n runtime service and
+/// reload the GPUI shell catalog (tray labels follow through the shell hook).
+pub(crate) fn apply_shell_language_effects(language: &str, cx: &mut App) -> Result<(), String> {
+    let Some(locale_id) = openbitfun_core::service::i18n::LocaleId::from_str(language) else {
+        return Err(format!("Unsupported language: {language}"));
+    };
+    match block_on(openbitfun_core::service::i18n::sync_global_i18n_service_locale(locale_id))? {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            target: "web_host",
+            "global i18n service not initialized after language change: {language}"
+        ),
+        Err(error) => {
+            return Err(format!(
+                "Failed to sync backend language runtime: language={language}, error={error}"
+            ));
+        }
+    }
+    gpui_foundation::i18n::load_locale(locale_id, cx);
+    Ok(())
 }
 
 fn create_session(args: &Value) -> Result<Value, String> {
@@ -1239,6 +1515,49 @@ mod tests {
             Some("app.keybindings")
         ));
         assert!(!optional_config_missing(error, None));
+    }
+
+    #[test]
+    fn settings_and_i18n_domains_stay_in_this_table() {
+        // The settings scene drives these; each must reach this table instead
+        // of the bridge's unhandled path. Commands that need no assembled
+        // context answer `Some(Ok)`; the rest reach the context guard.
+        for cmd in [
+            "export_config",
+            "import_config",
+            "validate_config",
+            "reload_config",
+            "get_global_config_health",
+            "save_cloud_speech_config",
+            "get_web_search_credential_status",
+            "save_web_search_credential",
+            "clear_web_search_credential",
+            "get_decision_model_credential_status",
+            "save_decision_model_credential",
+            "clear_decision_model_credential",
+            "speech_get_realtime_config",
+            "speech_save_realtime_config",
+            "i18n_get_current_language",
+            "i18n_get_supported_languages",
+            "i18n_get_config",
+        ] {
+            assert!(
+                dispatch(cmd, &Value::Null).is_some(),
+                "{cmd} should be owned by the web command domain"
+            );
+        }
+        // Language writes and the ProductControl surface need the GPUI App;
+        // they belong to the cx-aware entry, not the plain table.
+        for cmd in [
+            "i18n_set_language",
+            "i18n_set_config",
+            "product_control_invoke",
+        ] {
+            assert!(
+                dispatch(cmd, &Value::Null).is_none(),
+                "{cmd} is dispatched through dispatch_with_cx"
+            );
+        }
     }
 
     #[test]

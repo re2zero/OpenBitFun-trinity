@@ -21,78 +21,66 @@
 //! fallback would silently produce nothing). It is a capability marker, not a
 //! Tauri runtime: every API call still goes through the gpui-webview adapter.
 //!
-//! Appearance truth: the generated startup manifest is embedded from the
-//! desktop's generated directory (the generator writes one repo-wide copy;
-//! the settings/appearance domain migration, r7 T14, moves the owner). The
-//! selection resolves to the system dark/light default — the web face has no
-//! config-backed selection yet, which is exactly the desktop's no-config
-//! path. The script must stay a valid IIFE (T6 regression class).
+//! Appearance truth: the generated startup manifest is owned by
+//! `openbitfun-product-commands` (r7 T14) and shared with the desktop; the
+//! web face resolves the persisted `appearance.selection` prepared before the
+//! window exists (the same no-config path degrades to the system default).
+//! The script must stay a valid IIFE (T6 regression class).
 
-use serde::Deserialize;
 use serde_json::Value;
 
 use gpui_kit::App;
 
+use openbitfun_product_commands::commands::appearance::{
+    resolve_startup_appearance, StartupAppearanceEntry,
+};
+
 use super::ipc;
 
-/// The repo-wide generated manifest; r7 T14 moves the owner into the
-/// settings/appearance domain migration.
-const STARTUP_APPEARANCE_BOOTSTRAP_JSON: &str =
-    include_str!("../../../../../desktop/src/generated/startup_appearance_bootstrap.json");
+const MAX_BOOTSTRAP_KEYBINDINGS_JSON_BYTES: usize = 64 * 1024;
 
-#[derive(Deserialize)]
-struct StartupAppearanceManifest {
-    #[serde(rename = "defaultLightAppearanceId")]
-    default_light_appearance_id: String,
-    #[serde(rename = "defaultDarkAppearanceId")]
-    default_dark_appearance_id: String,
-    appearances: Vec<StartupAppearanceEntry>,
+/// The config-backed facts prepared before the window exists (r7 T14). The
+/// bootstrap assembles the same globals the desktop injects from its
+/// pre-window config read.
+#[derive(Debug, Clone)]
+struct StartupFaceConfig {
+    appearance_selection: Option<String>,
+    locale: String,
+    keybindings: Option<Value>,
 }
 
-#[derive(Deserialize, Clone)]
-struct StartupAppearanceEntry {
-    id: String,
-    #[serde(rename = "bgPrimary")]
-    bg_primary: String,
-    #[serde(rename = "bgSecondary")]
-    bg_secondary: String,
-    #[serde(rename = "bgScene")]
-    bg_scene: String,
-    #[serde(rename = "isLight")]
-    is_light: bool,
-    #[serde(rename = "textPrimary")]
-    text_primary: String,
-    #[serde(rename = "textMuted")]
-    text_muted: String,
-    #[serde(rename = "accentColor")]
-    accent_color: String,
+static STARTUP_FACE_CONFIG: std::sync::OnceLock<StartupFaceConfig> = std::sync::OnceLock::new();
+
+/// Install the prepared face bootstrap. One installation per process; later
+/// calls keep the first (the bootstrap runs once).
+pub(crate) fn install_startup_face_config(
+    appearance_selection: Option<String>,
+    locale: String,
+    keybindings: Option<Value>,
+) -> bool {
+    STARTUP_FACE_CONFIG
+        .set(StartupFaceConfig {
+            appearance_selection,
+            locale,
+            keybindings,
+        })
+        .is_ok()
 }
 
-fn manifest() -> &'static StartupAppearanceManifest {
-    static MANIFEST: std::sync::OnceLock<StartupAppearanceManifest> = std::sync::OnceLock::new();
-    MANIFEST.get_or_init(|| {
-        serde_json::from_str(STARTUP_APPEARANCE_BOOTSTRAP_JSON)
-            .expect("startup appearance bootstrap manifest must be valid JSON")
-    })
+fn face_config() -> Option<&'static StartupFaceConfig> {
+    STARTUP_FACE_CONFIG.get()
 }
 
-/// Resolves the startup appearance without a config-backed selection: the
-/// system dark/light pick over the manifest defaults (the desktop's
-/// `resolve_builtin_appearance_id` no-config path).
-fn startup_appearance() -> StartupAppearanceEntry {
-    let manifest = manifest();
-    let default_id = match dark_light::detect() {
-        dark_light::Mode::Dark => &manifest.default_dark_appearance_id,
-        dark_light::Mode::Light | dark_light::Mode::Default => {
-            &manifest.default_light_appearance_id
-        }
-    };
-    manifest
-        .appearances
-        .iter()
-        .find(|entry| entry.id == *default_id)
-        .cloned()
-        .unwrap_or_else(|| manifest.appearances[0].clone())
+/// Resolve the startup palette from the persisted selection (or the system
+/// default when nothing was prepared/resolved).
+fn startup_appearance() -> (StartupAppearanceEntry, Option<String>) {
+    let system_is_light = matches!(
+        dark_light::detect(),
+        dark_light::Mode::Light | dark_light::Mode::Default
+    );
+    let selection = face_config().and_then(|config| config.appearance_selection.as_deref());
+    let resolved = resolve_startup_appearance(selection, system_is_light);
+    (resolved.appearance, resolved.selection)
 }
 
 /// Primary log level string for the bootstrap global, mirroring the shell's
@@ -138,12 +126,16 @@ fn workspace_startup_state() -> Value {
 
 /// Builds the bootstrap initialization script (runs before the bundle).
 pub(crate) fn startup_bootstrap_script(cx: &App) -> String {
-    let appearance = startup_appearance();
+    let (appearance, appearance_selection) = startup_appearance();
     let appearance_mode = if appearance.is_light { "light" } else { "dark" };
-    let locale = gpui_foundation::i18n::current(cx)
-        .locale
-        .as_str()
-        .to_string();
+    let locale = face_config()
+        .map(|config| config.locale.clone())
+        .unwrap_or_else(|| {
+            gpui_foundation::i18n::current(cx)
+                .locale
+                .as_str()
+                .to_string()
+        });
     let locale_json = serde_json::to_string(&locale).unwrap_or_else(|_| "\"zh-CN\"".to_string());
     let log_level_json =
         serde_json::to_string(&bootstrap_log_level()).unwrap_or_else(|_| "\"info\"".to_string());
@@ -152,8 +144,16 @@ pub(crate) fn startup_bootstrap_script(cx: &App) -> String {
     let perf_trace_enabled = cfg!(debug_assertions);
     let appearance_id_json = serde_json::to_string(&appearance.id)
         .unwrap_or_else(|_| "\"openbitfun-light\"".to_string());
-    // No config-backed selection until r7 T9; `null` means "system default".
-    let appearance_selection_json = "null";
+    // The persisted selection when it names a built-in appearance; `null`
+    // means the system default (same contract as the desktop bootstrap).
+    let appearance_selection_json =
+        serde_json::to_string(&appearance_selection).unwrap_or_else(|_| "null".to_string());
+    let bootstrap_keybindings_assignment = face_config()
+        .and_then(|config| config.keybindings.as_ref())
+        .and_then(|keybindings| serde_json::to_string(keybindings).ok())
+        .filter(|json| json.len() <= MAX_BOOTSTRAP_KEYBINDINGS_JSON_BYTES)
+        .map(|json| format!("window.__OPENBITFUN_BOOTSTRAP_KEYBINDINGS__ = {json};"))
+        .unwrap_or_default();
     let workspace_state_json =
         serde_json::to_string(&workspace_startup_state()).unwrap_or_default();
     // The Linux shell paints the frame radius itself (same contract as the
@@ -177,6 +177,7 @@ pub(crate) fn startup_bootstrap_script(cx: &App) -> String {
             window.__OPENBITFUN_SHOW_STARTUP_WINDOW_CONTROLS__ = true;
             window.__OPENBITFUN_BOOTSTRAP_APPEARANCE_ID__ = {appearance_id_json};
             window.__OPENBITFUN_BOOTSTRAP_APPEARANCE_SELECTION__ = {appearance_selection_json};
+            {bootstrap_keybindings_assignment}
             window.__OPENBITFUN_BOOTSTRAP_WORKSPACE_STARTUP_STATE__ = {workspace_state_json};
             function applyAppearance() {{
                 var root = document.documentElement;
@@ -233,6 +234,7 @@ pub(crate) fn startup_bootstrap_script(cx: &App) -> String {
         locale_json = locale_json,
         appearance_id_json = appearance_id_json,
         appearance_selection_json = appearance_selection_json,
+        bootstrap_keybindings_assignment = bootstrap_keybindings_assignment,
         workspace_state_json = workspace_state_json,
         native_frame_attribute = native_frame_attribute,
         transparent_page_background = transparent_page_background,
@@ -242,6 +244,7 @@ pub(crate) fn startup_bootstrap_script(cx: &App) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openbitfun_product_commands::commands::appearance::manifest;
 
     #[test]
     fn manifest_has_defaults() {
@@ -253,7 +256,7 @@ mod tests {
 
     #[test]
     fn startup_appearance_resolves_to_a_manifest_entry() {
-        let appearance = startup_appearance();
+        let (appearance, _selection) = startup_appearance();
         assert!(manifest()
             .appearances
             .iter()

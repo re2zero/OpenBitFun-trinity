@@ -125,6 +125,7 @@ pub(crate) async fn prepare_web_startup_workspace_state() -> Option<serde_json::
         tracing::warn!("Web startup snapshot: config initialization failed: {error}");
         return None;
     }
+    prepare_web_startup_face_config().await;
     let root = match std::env::current_dir() {
         Ok(root) => root,
         Err(error) => {
@@ -162,6 +163,39 @@ pub(crate) async fn prepare_web_startup_workspace_state() -> Option<serde_json::
             tracing::warn!("Web startup snapshot: serialization failed: {error}");
             None
         }
+    }
+}
+
+/// r7-webview T14: prepare the config-backed first-paint facts (appearance
+/// selection, locale, keybindings) the desktop reads from its config file
+/// before the window exists. The shared config service is initialized by
+/// [`prepare_web_startup_workspace_state`]; this only reads it.
+#[cfg(feature = "webview")]
+pub(crate) async fn prepare_web_startup_face_config() {
+    let service = match openbitfun_core::service::config::get_global_config_service().await {
+        Ok(service) => service,
+        Err(error) => {
+            tracing::warn!("Web startup face config: config service unavailable: {error}");
+            return;
+        }
+    };
+    let config: openbitfun_core::service::config::GlobalConfig =
+        match service.get_config(None).await {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::warn!("Web startup face config: config read failed: {error}");
+                return;
+            }
+        };
+    let locale = openbitfun_core::service::i18n::LocaleId::from_str(&config.app.language)
+        .unwrap_or_default();
+    let installed = crate::web_host::bootstrap::install_startup_face_config(
+        Some(config.appearance.selection.clone()),
+        locale.as_str().to_string(),
+        config.app.keybindings,
+    );
+    if !installed {
+        tracing::warn!("Web startup face config: bootstrap already assembled");
     }
 }
 

@@ -26,6 +26,7 @@ pub mod commands;
 pub mod desktop_cards;
 pub mod event_pump;
 pub mod ipc;
+pub mod product_control;
 pub mod seams;
 pub mod window_bridge;
 pub mod window_commands;

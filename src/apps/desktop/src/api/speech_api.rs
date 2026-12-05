@@ -262,22 +262,11 @@ pub async fn speech_get_realtime_config(
     state: State<'_, AppState>,
     request: SpeechGetRealtimeConfigRequest,
 ) -> Result<SpeechRealtimeConfig, String> {
-    let _ = request;
-    let global_config: openbitfun_core::service::config::GlobalConfig = state
-        .config_service
-        .get_config(None)
-        .await
-        .map_err(|error| format!("Failed to load controller realtime voice settings: {error}"))?;
-    let config = global_config.app.voice_call;
-    Ok(SpeechRealtimeConfig {
-        enabled: config.enabled,
-        provider: config.provider,
-        api_key: config.api_key,
-        voice: config.voice,
-        speed: config.speed,
-        loudness: config.loudness,
-        microphone_device_id: config.microphone_device_id,
-    })
+    openbitfun_product_commands::commands::settings::speech_get_realtime_config(
+        &state.config_service,
+        request,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -285,44 +274,11 @@ pub async fn speech_save_realtime_config(
     state: State<'_, AppState>,
     request: SpeechSaveRealtimeConfigRequest,
 ) -> Result<SpeechRealtimeConfig, String> {
-    let api_key = request.api_key.trim().to_string();
-    let voice = request.voice.trim().to_string();
-    if request.enabled && api_key.is_empty() {
-        return Err(
-            "Volcengine realtime speech API key is required when voice calling is enabled"
-                .to_string(),
-        );
-    }
-    if voice.is_empty() {
-        return Err("Volcengine realtime speech voice cannot be empty".to_string());
-    }
-    if !(-50..=100).contains(&request.speed) || !(-50..=100).contains(&request.loudness) {
-        return Err("Realtime speech speed and loudness must be between -50 and 100".to_string());
-    }
-    let config = openbitfun_core::service::config::VoiceCallConfig {
-        enabled: request.enabled,
-        provider: "volcengine".to_string(),
-        api_key,
-        voice,
-        speed: request.speed,
-        loudness: request.loudness,
-        microphone_device_id: request.microphone_device_id,
-    };
-    state
-        .config_service
-        .set_config("app.voice_call", &config)
-        .await
-        .map_err(|error| format!("Failed to save controller realtime voice settings: {error}"))?;
-
-    Ok(SpeechRealtimeConfig {
-        enabled: config.enabled,
-        provider: config.provider,
-        api_key: config.api_key,
-        voice: config.voice,
-        speed: config.speed,
-        loudness: config.loudness,
-        microphone_device_id: config.microphone_device_id,
-    })
+    openbitfun_product_commands::commands::settings::speech_save_realtime_config(
+        &state.config_service,
+        request,
+    )
+    .await
 }
 
 fn emit_status(app: &AppHandle, status: &SpeechModelStatus) {

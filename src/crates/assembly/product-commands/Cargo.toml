@@ -31,6 +31,8 @@ openbitfun-core = { path = "../core", features = [
     "tools-miniapp",
     "opencode-plugin-host",
     "file-watch",
+    "decision-model-credentials",
+    "web-tools",
 ] }
 openbitfun-core-types = { path = "../../contracts/core-types" }
 openbitfun-product-domains = { path = "../../contracts/product-domains" }
@@ -46,5 +48,7 @@ openbitfun-services-integrations = { path = "../../services/services-integration
 ] }
 
 [dev-dependencies]
+openbitfun-core = { path = "../core", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true }
+tempfile = { workspace = true }

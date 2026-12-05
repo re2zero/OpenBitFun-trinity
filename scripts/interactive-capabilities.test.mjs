@@ -396,7 +396,7 @@ test('docs, runtime, and technical views are generated projections of one semant
   const appearance = runtimeCatalog.capabilities
     .find(({ id }) => id === 'setting.application.appearance');
   const appearanceContract = JSON.parse(await read(
-    'src/apps/desktop/src/generated/startup_appearance_bootstrap.json',
+    'src/crates/assembly/product-commands/src/generated/startup_appearance_bootstrap.json',
   ));
   const localeContract = JSON.parse(await read('src/shared/i18n/contract/locales.json'));
   assert.deepEqual(

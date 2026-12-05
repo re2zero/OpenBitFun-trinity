@@ -1,27 +1,19 @@
 //! I18n API
+//!
+//! r7 T14: the request shapes and config-backed reads are shared with the web
+//! host through `openbitfun-product-commands::commands::i18n`. Desktop keeps
+//! its language-write transaction (product-control validation + rollback) and
+//! the host runtime effects (global service, menus, tray).
 
 use crate::api::app_state::AppState;
 use log::{error, info, warn};
-use openbitfun_core::service::i18n::{sync_global_i18n_service_locale, LocaleId, LocaleMetadata};
-use serde::{Deserialize, Serialize};
+use openbitfun_core::service::i18n::{sync_global_i18n_service_locale, LocaleId};
+use openbitfun_product_commands::commands::i18n as i18n_commands;
+use serde::Deserialize;
 use serde_json::Value;
 use tauri::State;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LocaleMetadataResponse {
-    pub id: String,
-    pub name: String,
-    #[serde(rename = "englishName")]
-    pub english_name: String,
-    #[serde(rename = "nativeName")]
-    pub native_name: String,
-    pub rtl: bool,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SetLanguageRequest {
-    pub language: String,
-}
+pub use openbitfun_product_commands::commands::i18n::{LocaleMetadataResponse, SetLanguageRequest};
 
 #[derive(Debug, Deserialize)]
 pub struct TranslateRequest {
@@ -71,18 +63,7 @@ pub(crate) async fn apply_language_runtime_effects(
 
 #[tauri::command]
 pub async fn i18n_get_current_language(state: State<'_, AppState>) -> Result<String, String> {
-    let config_service = &state.config_service;
-
-    match config_service
-        .get_config::<String>(Some("app.language"))
-        .await
-    {
-        Ok(language) => Ok(LocaleId::from_str(&language)
-            .unwrap_or_default()
-            .as_str()
-            .to_string()),
-        Err(_) => Ok("zh-CN".to_string()),
-    }
+    i18n_commands::get_current_language(&state.config_service).await
 }
 
 #[tauri::command]
@@ -91,6 +72,8 @@ pub async fn i18n_set_language(
     app: tauri::AppHandle,
     request: SetLanguageRequest,
 ) -> Result<String, String> {
+    // Desktop keeps the product-control transaction (typed validation and
+    // rollback on a failed runtime effect), exactly as before the migration.
     let Some(locale_id) = LocaleId::from_str(&request.language) else {
         return Err(format!("Unsupported language: {}", request.language));
     };
@@ -112,38 +95,12 @@ pub async fn i18n_set_language(
 
 #[tauri::command]
 pub async fn i18n_get_supported_languages() -> Result<Vec<LocaleMetadataResponse>, String> {
-    Ok(LocaleMetadata::all()
-        .into_iter()
-        .map(|locale| LocaleMetadataResponse {
-            id: locale.id.as_str().to_string(),
-            name: locale.name,
-            english_name: locale.english_name,
-            native_name: locale.native_name,
-            rtl: locale.rtl,
-        })
-        .collect())
+    Ok(i18n_commands::get_supported_languages())
 }
 
 #[tauri::command]
 pub async fn i18n_get_config(state: State<'_, AppState>) -> Result<Value, String> {
-    let config_service = &state.config_service;
-
-    let current_language = match config_service
-        .get_config::<String>(Some("app.language"))
-        .await
-    {
-        Ok(language) => LocaleId::from_str(&language)
-            .unwrap_or_default()
-            .as_str()
-            .to_string(),
-        Err(_) => "zh-CN".to_string(),
-    };
-
-    Ok(serde_json::json!({
-        "currentLanguage": current_language,
-        "fallbackLanguage": "en-US",
-        "autoDetect": false
-    }))
+    i18n_commands::get_config(&state.config_service).await
 }
 
 #[tauri::command]
@@ -154,7 +111,7 @@ pub async fn i18n_set_config(
 ) -> Result<String, String> {
     if let Some(language) = config.get("currentLanguage").and_then(|v| v.as_str()) {
         let Some(locale_id) = LocaleId::from_str(language) else {
-            return Err(format!("Unsupported language: {}", language));
+            return Err(format!("Unsupported language: {language}"));
         };
 
         crate::openbitfun_control_host::configure_option_from_gui(

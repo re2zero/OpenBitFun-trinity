@@ -544,9 +544,6 @@ fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
             "consoleForwarding": true,
             "fileLogging": false
         })),
-        "i18n_get_current_language" => {
-            Some(json!(gpui_foundation::i18n::current(cx).locale.as_str()))
-        }
         "debug_devtools_available" => Some(json!(false)),
         "computer_use_control_status" => Some(json!({
             "supported": false,

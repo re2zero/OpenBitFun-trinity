@@ -10,6 +10,8 @@
  * Message/ask/confirm render inside the page: the native webview covers every
  * GPUI pixel, so a window-level GPUI dialog would be invisible.
  */
+import { i18nService } from '@/infrastructure/i18n';
+
 import { invokeHost, listenHost, type UnlistenFn } from './runtime';
 
 export type DialogFilter = { name: string; extensions: string[] };
@@ -108,12 +110,22 @@ interface PageDialogOptions {
   buttons: PageDialogButton[];
 }
 
-function isChineseLocale(): boolean {
-  const language =
-    typeof navigator !== 'undefined' && typeof navigator.language === 'string'
-      ? navigator.language.toLowerCase()
-      : '';
-  return language.startsWith('zh');
+/**
+ * Default button labels come from the shared components catalog (the dialog
+ * seam renders inside the page, so it follows the page locale); the plain
+ * English fallback covers a dialog shown before i18n initialization.
+ */
+async function dialogLabel(
+  key: 'dialog.confirm.ok' | 'dialog.confirm.cancel',
+  fallback: string,
+): Promise<string> {
+  await i18nService.loadNamespace('components').catch(() => undefined);
+  try {
+    const label = i18nService.getT()(key, { ns: 'components' });
+    return typeof label === 'string' && label !== key ? label : fallback;
+  } catch {
+    return fallback;
+  }
 }
 
 function pageDialogButtonTheme(
@@ -249,12 +261,12 @@ export async function message(
   messageText: string,
   options: MessageDialogOptions = {},
 ): Promise<void> {
-  const chinese = isChineseLocale();
+  const okLabel = options.okLabel ?? (await dialogLabel('dialog.confirm.ok', 'OK'));
   await showPageDialog({
     title: options.title,
     message: messageText,
     kind: options.kind,
-    buttons: [{ id: 'ok', label: options.okLabel ?? (chinese ? '确定' : 'OK'), primary: true }],
+    buttons: [{ id: 'ok', label: okLabel, primary: true }],
   });
 }
 
@@ -269,7 +281,10 @@ export async function confirm(
   messageText: string,
   options: ConfirmDialogOptions = {},
 ): Promise<boolean> {
-  const chinese = isChineseLocale();
+  const [okLabel, cancelLabel] = await Promise.all([
+    options.okLabel ?? dialogLabel('dialog.confirm.ok', 'OK'),
+    options.cancelLabel ?? dialogLabel('dialog.confirm.cancel', 'Cancel'),
+  ]);
   const answer = await showPageDialog({
     title: options.title,
     message: messageText,
@@ -277,11 +292,11 @@ export async function confirm(
     buttons: [
       {
         id: 'cancel',
-        label: options.cancelLabel ?? (chinese ? '取消' : 'Cancel'),
+        label: cancelLabel,
       },
       {
         id: 'ok',
-        label: options.okLabel ?? (chinese ? '确定' : 'OK'),
+        label: okLabel,
         primary: true,
       },
     ],

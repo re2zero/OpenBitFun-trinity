@@ -9,7 +9,7 @@ OpenBitFun Playbook currently contains **24 features**, **24 settings pages**, a
 
 - 手工维护的说明、关键词与证据 overlay：`src/shared/interactive-capabilities/catalog.json`
 - 编译期业务 Query/Command、schema、风险与 handler owner：`src/crates/contracts/product-domains/src/product_control_owner_registry.rs`
-- 真实主题值源：`src/apps/desktop/src/generated/startup_appearance_bootstrap.json`
+- 真实主题值源：`src/crates/assembly/product-commands/src/generated/startup_appearance_bootstrap.json`
 - 真实语言值源：`src/shared/i18n/contract/locales.json`
 - 生成的公开目录：`docs/interactive-capabilities/capabilities.json`
 - 生成的前端运行目录：`src/web-ui/src/app/global-search/generated/interactive-capabilities.json`
@@ -19,7 +19,7 @@ OpenBitFun Playbook currently contains **24 features**, **24 settings pages**, a
 
 - Human-authored explanations, keywords, and evidence overlay: `src/shared/interactive-capabilities/catalog.json`
 - Compiled business Query/Command, schema, risk, and handler owners: `src/crates/contracts/product-domains/src/product_control_owner_registry.rs`
-- Real theme values: `src/apps/desktop/src/generated/startup_appearance_bootstrap.json`
+- Real theme values: `src/crates/assembly/product-commands/src/generated/startup_appearance_bootstrap.json`
 - Real locale values: `src/shared/i18n/contract/locales.json`
 - Generated public catalog: `docs/interactive-capabilities/capabilities.json`
 - Generated frontend catalog: `src/web-ui/src/app/global-search/generated/interactive-capabilities.json`
