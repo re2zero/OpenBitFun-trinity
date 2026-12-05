@@ -2955,9 +2955,9 @@ pub fn launch_main_window(tokio_handle: tokio::runtime::Handle) {
         .with_assets(dtk_support::compose_assets(ShellAssets))
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
-            // T2: DTK theme/icon globals and the font truth land before the
-            // shell preset below, which keeps the current colors until T3
-            // makes the DTK palette the truth.
+            // DTK theme/icon globals and the font truth land before the shell
+            // preset; the preset itself is built from the same DTK palette
+            // (theme.rs), so colors, fonts, and DTK widgets share one truth.
             dtk_support::init(cx);
 
             // Global search palette shortcut (R1b), matching the desktop's
@@ -3005,19 +3005,17 @@ pub fn launch_main_window(tokio_handle: tokio::runtime::Handle) {
                         size: size(px(1180.), px(760.)),
                     })),
                     window_min_size: Some(size(px(960.), px(640.))),
-                    // Glass sidebar: the design-system palettes paint the
-                    // sidebar column at 90% chrome over the window surface, so
-                    // the compositor blur shows through. Only Wayland has a
-                    // per-window blur protocol (KDE's blur manager); there the
-                    // window surface opts into it. On X11 `Blurred` switches
-                    // the wgpu surface to the transparent pipeline with no
-                    // blur behind it and visibly shifts the whole window's
-                    // color rendition (measured: background #0e0e10 renders
-                    // as rgb(18,19,41), reproduced on Xvfb, absent with
-                    // Opaque), so X11 stays opaque and the 90% tint blends
-                    // against the theme background — visually a slightly
-                    // deeper sidebar. Override with OPENBITFUN_GPUI_FORCE_BLUR
-                    // for X11 blur experiments.
+                    // Window surface: the DTK palettes paint the shell chrome
+                    // opaque (window/base roles), so the compositor blur has
+                    // nothing to show through. Only Wayland has a per-window
+                    // blur protocol (KDE's blur manager) and the shell still
+                    // opts into it there. On X11 `Blurred` switches the wgpu
+                    // surface to the transparent pipeline with no blur behind
+                    // it and visibly shifts the whole window's color rendition
+                    // (measured on the pre-DTK palette: #0e0e10 rendered as
+                    // rgb(18,19,41), reproduced on Xvfb, absent with Opaque),
+                    // so X11 stays opaque. Override with
+                    // OPENBITFUN_GPUI_FORCE_BLUR for X11 blur experiments.
                     window_background: if std::env::var("WAYLAND_DISPLAY").is_ok()
                         || std::env::var("WAYLAND_SOCKET").is_ok()
                         || std::env::var("OPENBITFUN_GPUI_FORCE_BLUR").is_ok()

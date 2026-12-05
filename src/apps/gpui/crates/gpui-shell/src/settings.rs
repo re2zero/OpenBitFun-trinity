@@ -25,7 +25,6 @@ use openbitfun_runtime_ports::PermissionPolicyPreset;
 
 use gpui_foundation::i18n::{self, ShellText};
 use gpui_foundation::theme;
-use gpui_foundation::theme_openbitfun;
 use gpui_host::update::UpdateUiState;
 // The terminal value domains live with the terminal crate so the panes and
 // this grid validate against the same constants.
@@ -885,42 +884,50 @@ enum AppearanceTarget {
     },
 }
 
-/// Appearance ids the shell renders, all inside the Web UI / desktop value
-/// domain. Ids outside this list (for example Web UI only palettes without a
-/// shell preset) stay persisted but fall back to the default theme.
+/// Appearance ids the shell renders. The DTK palette truth has one light and
+/// one dark color mode (D1), so the shell converges to System / Dark / Light;
+/// the retired design-system dark palettes keep resolving below so a persisted
+/// selection still paints instead of silently keeping the previous theme.
 static APPEARANCE_CHOICES: &[AppearanceChoice] = &[
     AppearanceChoice {
         id: "system",
         label: "",
         target: AppearanceTarget::System {
-            dark: theme_openbitfun::DARK_PRESET_ID,
-            light: theme_openbitfun::LIGHT_PRESET_ID,
+            dark: theme::DARK_PRESET_ID,
+            light: theme::LIGHT_PRESET_ID,
         },
     },
     AppearanceChoice {
         id: "openbitfun-dark",
         label: "Dark",
-        target: AppearanceTarget::Fixed(theme_openbitfun::DARK_PRESET_ID),
+        target: AppearanceTarget::Fixed(theme::DARK_PRESET_ID),
     },
     AppearanceChoice {
         id: "openbitfun-light",
         label: "Light",
-        target: AppearanceTarget::Fixed(theme_openbitfun::LIGHT_PRESET_ID),
+        target: AppearanceTarget::Fixed(theme::LIGHT_PRESET_ID),
     },
+];
+
+/// Persisted design-system palettes that no longer have their own shell
+/// preset: every one of them was a dark palette, so they map to the DTK dark
+/// mode. Kept as display labels too, so an upgraded install shows what is
+/// stored instead of "unsupported" for a value that does render.
+static LEGACY_APPEARANCE_CHOICES: &[AppearanceChoice] = &[
     AppearanceChoice {
         id: "openbitfun-midnight",
         label: "Midnight",
-        target: AppearanceTarget::Fixed("openbitfun-midnight"),
+        target: AppearanceTarget::Fixed(theme::DARK_PRESET_ID),
     },
     AppearanceChoice {
         id: "openbitfun-tokyo-night",
         label: "Tokyo Night",
-        target: AppearanceTarget::Fixed("openbitfun-tokyo-night"),
+        target: AppearanceTarget::Fixed(theme::DARK_PRESET_ID),
     },
     AppearanceChoice {
         id: "openbitfun-cyber",
         label: "Cyber",
-        target: AppearanceTarget::Fixed("openbitfun-cyber"),
+        target: AppearanceTarget::Fixed(theme::DARK_PRESET_ID),
     },
 ];
 
@@ -932,6 +939,7 @@ pub(crate) fn resolve_appearance(
 ) -> Option<&'static str> {
     let choice = APPEARANCE_CHOICES
         .iter()
+        .chain(LEGACY_APPEARANCE_CHOICES)
         .find(|choice| choice.id == selection)?;
     Some(match choice.target {
         AppearanceTarget::Fixed(preset) => preset,
@@ -7269,10 +7277,13 @@ fn select_appearance(id: String, window: &mut Window, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Display label for the current appearance value, including unsupported ids.
+/// Display label for the current appearance value, including retired
+/// design-system palettes (they render the DTK dark mode) and truly unknown
+/// ids (Web UI only palettes without a shell preset).
 fn appearance_label(current: &str, text: &ShellText) -> String {
     match APPEARANCE_CHOICES
         .iter()
+        .chain(LEGACY_APPEARANCE_CHOICES)
         .find(|choice| choice.id == current)
     {
         Some(choice) => appearance_choice_label(choice, text),
@@ -7466,31 +7477,39 @@ mod tests {
         let dark = WindowAppearance::Dark;
         assert_eq!(
             resolve_appearance("openbitfun-dark", dark),
-            Some(theme_openbitfun::DARK_PRESET_ID)
+            Some(theme::DARK_PRESET_ID)
         );
         assert_eq!(
             resolve_appearance("openbitfun-light", dark),
-            Some(theme_openbitfun::LIGHT_PRESET_ID)
+            Some(theme::LIGHT_PRESET_ID)
         );
-        assert_eq!(
-            resolve_appearance("openbitfun-tokyo-night", dark),
-            Some("openbitfun-tokyo-night")
-        );
+        // Retired design-system dark palettes keep painting (DTK dark truth).
+        for legacy in [
+            "openbitfun-midnight",
+            "openbitfun-tokyo-night",
+            "openbitfun-cyber",
+        ] {
+            assert_eq!(
+                resolve_appearance(legacy, dark),
+                Some(theme::DARK_PRESET_ID),
+                "{legacy} must keep rendering after the palette convergence"
+            );
+        }
     }
 
     #[test]
     fn system_appearance_follows_the_window() {
         assert_eq!(
             resolve_appearance("system", WindowAppearance::Light),
-            Some(theme_openbitfun::LIGHT_PRESET_ID)
+            Some(theme::LIGHT_PRESET_ID)
         );
         assert_eq!(
             resolve_appearance("system", WindowAppearance::Dark),
-            Some(theme_openbitfun::DARK_PRESET_ID)
+            Some(theme::DARK_PRESET_ID)
         );
         assert_eq!(
             resolve_appearance("system", WindowAppearance::VibrantLight),
-            Some(theme_openbitfun::LIGHT_PRESET_ID)
+            Some(theme::LIGHT_PRESET_ID)
         );
     }
 
@@ -7945,7 +7964,7 @@ mod tests {
         let presets = gpui_foundation::theme::load_presets();
         let active = presets
             .iter()
-            .position(|preset| preset.id == theme_openbitfun::DARK_PRESET_ID)
+            .position(|preset| preset.id == theme::DARK_PRESET_ID)
             .unwrap_or(0);
         if let Some(preset) = presets.get(active) {
             preset.apply(cx);
@@ -8021,25 +8040,26 @@ mod tests {
     fn applying_a_known_appearance_switches_the_preset(cx: &mut gpui_kit::TestAppContext) {
         cx.update(install_theme_state);
         cx.update(|cx| {
+            // A retired design-system palette still paints the DTK dark mode.
             assert_eq!(
                 apply_appearance("openbitfun-tokyo-night", WindowAppearance::Dark, cx),
-                Some("openbitfun-tokyo-night")
+                Some(theme::DARK_PRESET_ID)
             );
-            assert_eq!(active_preset(cx), "openbitfun-tokyo-night");
+            assert_eq!(active_preset(cx), theme::DARK_PRESET_ID);
 
             // An id without a shell palette keeps the previous theme.
             assert_eq!(
                 apply_appearance("openbitfun-slate", WindowAppearance::Dark, cx),
                 None
             );
-            assert_eq!(active_preset(cx), "openbitfun-tokyo-night");
+            assert_eq!(active_preset(cx), theme::DARK_PRESET_ID);
 
             // `system` resolves against the window appearance.
             assert_eq!(
                 apply_appearance("system", WindowAppearance::Light, cx),
-                Some(theme_openbitfun::LIGHT_PRESET_ID)
+                Some(theme::LIGHT_PRESET_ID)
             );
-            assert_eq!(active_preset(cx), theme_openbitfun::LIGHT_PRESET_ID);
+            assert_eq!(active_preset(cx), theme::LIGHT_PRESET_ID);
         });
     }
 

@@ -1,5 +1,6 @@
-// T9：gpui-webview 宿主检测（`window.ipc` 由 lb-wry 安装）。不是 Tauri 机制
-// 仿真：宿主用 wry 原生 IPC，本函数只回答「是否在原生 webview 宿主里」。
+// T9: gpui-webview host detection (`window.ipc` is installed by lb-wry). This
+// is not a Tauri mechanism emulation: the host speaks native wry IPC, and this
+// function only answers whether we are running inside the native webview host.
 import { hasGpuiHost } from '@/platform/gpui-host/runtime';
 
 type TauriInternals = {

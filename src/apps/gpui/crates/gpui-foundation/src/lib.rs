@@ -8,4 +8,3 @@ pub mod highlight;
 pub mod i18n;
 pub mod subagent_identity;
 pub mod theme;
-pub mod theme_openbitfun;

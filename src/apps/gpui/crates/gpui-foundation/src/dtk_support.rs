@@ -1,15 +1,18 @@
-//! dtk-gpui bridge: DTK globals, shared locale, and the font truth (r6 M2/T2).
+//! dtk-gpui bridge: DTK globals, shared locale, and the DTK truth for fonts
+//! and colors (r6 M2/T2-T3).
 //!
 //! Replaces the retired ely bridge. `gpui_kit::init` still owns the component
-//! theme; this module installs the DTK theme and icon globals beside it and
-//! routes typography through `dtk_gpui::theme::FontConfig` (D8: the font stack
-//! belongs to dtk-gpui, no embedded font files). Color truth flips to the DTK
-//! palette in T3 — until then the shell preset applied after this bootstrap
-//! keeps painting the window.
+//! theme object; this module installs the DTK theme and icon globals beside it
+//! and routes typography through `dtk_gpui::theme::FontConfig` (D8: the font
+//! stack belongs to dtk-gpui, no embedded font files). Colors come from the
+//! same DTK palette: [`crate::theme`] builds the shell presets from
+//! `dtk_gpui::theme::theme_json`, so the preset applied after this bootstrap
+//! is the DTK truth rather than an override (D1).
 //!
 //! Bootstrap order matters: `dtk_support::init` runs right after
-//! `gpui_kit::init` and before the shell applies its preset, because
-//! `DtkTheme::init` writes its own theme JSON through `Theme::update`.
+//! `gpui_kit::init` and before the shell applies its preset, so the DTK
+//! globals exist for widget rendering and the preset install lands on the DTK
+//! color pipeline.
 
 use dtk_gpui::icons::DtkIconState;
 use dtk_gpui::theme::{ColorType, DtkTheme, FontConfig};
@@ -31,9 +34,9 @@ pub fn compose_assets(shell: ShellAssets) -> ShellAssets {
 /// Bootstraps the DTK globals after `gpui_kit::init` and before the shell
 /// preset is applied.
 pub fn init(cx: &mut App) {
-    // T2 keeps the shell's color pipeline: DTK starts on the mode gpui-kit
-    // booted with, and the preset applied next wins the color pass. T3 flips
-    // this to the DTK palette truth.
+    // The DTK globals start on the mode gpui-kit booted with. The shell preset
+    // applied next is built from the same DTK palette (theme.rs), so the second
+    // install re-applies one truth instead of overriding it.
     let color_type = if cx.theme().mode.is_dark() {
         ColorType::Dark
     } else {
@@ -48,9 +51,10 @@ pub fn init(cx: &mut App) {
         );
     }
     tracing::info!(
-        "dtk-gpui bootstrap complete: ui font '{}', mono '{}', CJK fallback on",
+        "dtk-gpui bootstrap complete: ui font '{}', mono '{}', size mode {:?}, CJK fallback on",
         DtkTheme::font_config(cx).effective_family(),
-        mono_font_family(cx)
+        mono_font_family(cx),
+        cx.global::<DtkTheme>().size_mode()
     );
 }
 

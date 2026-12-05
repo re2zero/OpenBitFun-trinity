@@ -1,20 +1,28 @@
-//! CLI theme preset JSON to gpui-component theme mapping.
+//! Shell theme presets sourced from the DTK palette truth (r6 M2/T3).
 //!
-//! Preset files stay owned by the CLI TUI (`src/apps/cli/themes/presets/`)
-//! and are embedded here via `include_str!` so both surfaces read one source
-//! of truth for the product palette. Only the semantic color keys the shell
-//! renders today are mapped; diff/markdown/syntax tokens follow together
-//! with the M4 renderers.
+//! D1: the DTK `DPalette` four color tables are the single color truth.
+//! `dtk_gpui::theme::theme_json` maps them onto gpui-kit's semantic
+//! `ThemeConfig` keys; this module parses that document, fills the shell-only
+//! surfaces (sidebar, status bar, scrollbar, selection ...) from the same
+//! palette roles, and installs the result through the documented
+//! `Theme::apply_config` path, which switches the mode and refreshes every
+//! window.
+//!
+//! Presets converge to light/dark (D1). The DTK size mode (`D_DTK_SIZEMODE`,
+//! `SizeMode::from_env`) selects the frame radius (compact 6 / normal 8) at
+//! load time, matching the radius `DtkTheme::init` applies to the DTK globals.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
-use gpui_kit::component::highlighter::{HighlightThemeStyle, SyntaxColors};
-use gpui_kit::component::theme::{Theme, ThemeConfig, ThemeConfigColors, ThemeMode};
-use gpui_kit::{App, SharedString};
-use serde::Deserialize;
+use dtk_gpui::theme::palette::standard_palette;
+use dtk_gpui::theme::{
+    adjust_color, adjust_lightness, blend_color, theme_json, ColorGroup, ColorType, DtkColor, Role,
+    SizeMode,
+};
+use gpui_kit::component::theme::{Theme, ThemeConfig};
+use gpui_kit::App;
 
-/// A parsed CLI theme preset ready to be applied to the global gpui theme.
+/// A parsed shell palette ready to be applied to the global gpui theme.
 #[derive(Debug, Clone)]
 pub struct ThemePreset {
     pub id: &'static str,
@@ -23,22 +31,20 @@ pub struct ThemePreset {
 
 impl ThemePreset {
     pub fn apply(&self, cx: &mut App) {
-        // 0.7.x applies a config by installing it as the mode's current theme
-        // and reloading through `Theme::change`, which also refreshes the
-        // Base-layer copy; `apply_config` no longer exists.
-        let mode = self.config.mode;
-        {
-            let theme = Theme::global_mut(cx);
-            if mode.is_dark() {
-                theme.dark_theme = Rc::clone(&self.config);
-            } else {
-                theme.light_theme = Rc::clone(&self.config);
-            }
-        }
-        Theme::change(mode, None, cx);
+        // `apply_config` is the one-step install: it registers the config for
+        // its mode, loads colors/radius, and switches the mode. `Theme::update`
+        // then syncs the Base layer and refreshes every window. Installing the
+        // config through `dark_theme`/`light_theme` instead would be skipped
+        // by `Theme::change` when the mode actually changes (that path assumes
+        // `apply_config` already ran in the edit closure).
+        let config = Rc::clone(&self.config);
+        Theme::update(cx, |theme| theme.apply_config(&config));
         install_text_view_style(cx);
-        cx.refresh_windows();
-        tracing::info!("Theme preset applied: {}", self.id);
+        tracing::info!(
+            "Theme preset applied: {} (frame radius {}px)",
+            self.id,
+            self.config.radius.unwrap_or_default()
+        );
     }
 }
 
@@ -93,9 +99,13 @@ pub fn install_text_view_style(cx: &mut App) {
         .install(cx);
 }
 
-/// Preset applied on the first frame: the design-system dark palette, with
-/// the CLI presets below kept as the compatibility source.
-pub const DEFAULT_PRESET_ID: &str = crate::theme_openbitfun::DARK_PRESET_ID;
+/// Preset ids the shell exposes. The design-system palettes and the CLI
+/// compatibility presets retired with D1; the DTK palette is light/dark only.
+pub const DARK_PRESET_ID: &str = "dtk-dark";
+pub const LIGHT_PRESET_ID: &str = "dtk-light";
+
+/// Preset applied on the first frame.
+pub const DEFAULT_PRESET_ID: &str = DARK_PRESET_ID;
 
 /// App-global theme state: the parsed presets and the active selection. Lives
 /// outside `ShellWindow` so button handlers, the settings page, and the
@@ -124,358 +134,182 @@ pub fn apply_by_id(preset_id: &str, cx: &mut App) -> bool {
     true
 }
 
-static PRESET_FILES: &[(&str, &str)] = &[
-    (
-        "openbitfun-cyber",
-        include_str!("../../../../cli/themes/presets/openbitfun-cyber.json"),
-    ),
-    (
-        "openbitfun-dark",
-        include_str!("../../../../cli/themes/presets/openbitfun-dark.json"),
-    ),
-    (
-        "openbitfun-ink-night",
-        include_str!("../../../../cli/themes/presets/openbitfun-ink-night.json"),
-    ),
-    (
-        "openbitfun-light",
-        include_str!("../../../../cli/themes/presets/openbitfun-light.json"),
-    ),
-    (
-        "openbitfun-midnight",
-        include_str!("../../../../cli/themes/presets/openbitfun-midnight.json"),
-    ),
-    (
-        "openbitfun-tokyo-night",
-        include_str!("../../../../cli/themes/presets/openbitfun-tokyo-night.json"),
-    ),
-];
-
-/// Parses every palette shown in the shell: the design-system
-/// `theme-openbitfun` tokens first (the product default), then the CLI
-/// presets. Unparsable entries are skipped with a warning instead of failing
-/// the shell startup.
+/// Parses the shell palettes: one DTK dark and one DTK light config. A failure
+/// degrades to skipping that mode with a warning instead of failing startup.
 pub fn load_presets() -> Vec<ThemePreset> {
-    let mut presets = crate::theme_openbitfun::load();
-    presets.extend(
-        PRESET_FILES
-            .iter()
-            .filter_map(|(id, json)| match build_config(id, json) {
-                Ok(config) => Some(ThemePreset {
-                    id,
-                    config: Rc::new(config),
-                }),
-                Err(err) => {
-                    tracing::warn!("Skipping theme preset {}: {}", id, err);
-                    None
-                }
+    let size_mode = SizeMode::from_env();
+    [
+        (DARK_PRESET_ID, ColorType::Dark),
+        (LIGHT_PRESET_ID, ColorType::Light),
+    ]
+    .into_iter()
+    .filter_map(
+        |(id, color_type)| match build_config(color_type, size_mode) {
+            Ok(config) => Some(ThemePreset {
+                id,
+                config: Rc::new(config),
             }),
+            Err(err) => {
+                tracing::warn!("Skipping DTK theme preset {}: {}", id, err);
+                None
+            }
+        },
+    )
+    .collect()
+}
+
+/// Builds one shell palette: the DTK theme JSON document extended with the
+/// shell-only surfaces the DTK-to-ThemeConfig mapping leaves out.
+pub fn build_config(color_type: ColorType, size_mode: SizeMode) -> Result<ThemeConfig, String> {
+    let mut document: serde_json::Value =
+        serde_json::from_str(&theme_json::config_json(color_type, size_mode))
+            .map_err(|err| format!("invalid dtk theme JSON: {}", err))?;
+    let colors = document
+        .get_mut("colors")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| "dtk theme JSON is missing the colors map".to_string())?;
+    // dtk-gpui's mapping spells the five base roles with their short names
+    // ("primary", "muted", "accent", "secondary", "danger"); gpui-kit's
+    // `ThemeConfigColors` deserializes only the `<role>.background` form, so
+    // the short keys would be silently dropped. Normalize to the contract
+    // spelling (upstream spelling gap at dtk HEAD b8f5c64).
+    for (short, canonical) in [
+        ("primary", "primary.background"),
+        ("muted", "muted.background"),
+        ("accent", "accent.background"),
+        ("secondary", "secondary.background"),
+        ("danger", "danger.background"),
+    ] {
+        if !colors.contains_key(canonical) {
+            if let Some(value) = colors.remove(short) {
+                colors.insert(canonical.to_string(), value);
+            }
+        }
+    }
+    for (key, value) in shell_surfaces(color_type) {
+        colors.insert(key.to_string(), value);
+    }
+    serde_json::from_value(document).map_err(|err| format!("invalid dtk theme config: {}", err))
+}
+
+/// gpui-kit surfaces the DTK-to-`ThemeConfig` mapping does not cover, filled
+/// from the same DPalette roles so the shell chrome stays on the DTK truth.
+/// The generic interaction keys repeat the dtk `generatedBrush` rules (hover
+/// L±10, press `adjust(L-20, B+20)` blended with Highlight at 10%) because the
+/// dtk mapping only emits the `button.*` spellings for them.
+fn shell_surfaces(color_type: ColorType) -> Vec<(&'static str, serde_json::Value)> {
+    let palette = standard_palette(color_type);
+    let dark = color_type.is_dark();
+    let hex = |color: DtkColor| serde_json::Value::String(color.to_hex());
+    let border = palette.frame_border();
+    let text = palette.text();
+    let button_hover = adjust_lightness(palette.button(), if dark { 10 } else { -10 });
+    let button_press = blend_color(
+        adjust_color(palette.button(), 0, 0, -20, 0, 0, 20, 0),
+        DtkColor {
+            a: 0.1,
+            ..palette.highlight()
+        },
     );
-    presets
-}
-
-#[derive(Debug, Deserialize)]
-struct PresetFile {
-    theme: HashMap<String, PresetColor>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum PresetColor {
-    Hex(String),
-    Index(u8),
-    Appearance {
-        dark: Box<PresetColor>,
-        light: Box<PresetColor>,
-    },
-}
-
-fn resolve_color(value: &PresetColor, dark: bool) -> Option<String> {
-    match value {
-        PresetColor::Hex(hex) => Some(hex.clone()),
-        // ANSI indexed colors have no meaning in a GPU shell.
-        PresetColor::Index(index) => {
-            tracing::debug!("Ignoring ANSI indexed color {} in theme preset", index);
-            None
-        }
-        PresetColor::Appearance {
-            dark: dark_value,
-            light: light_value,
-        } => resolve_color(if dark { dark_value } else { light_value }, dark),
-    }
-}
-
-fn build_config(id: &'static str, json: &str) -> Result<ThemeConfig, String> {
-    let file: PresetFile =
-        serde_json::from_str(json).map_err(|err| format!("invalid preset JSON: {}", err))?;
-
-    // Appearance follows the background luminance, matching how the CLI sorts
-    // presets into light/dark groups. Shipped presets are flat hex maps; for a
-    // hypothetical {dark, light} variant background the dark value decides.
-    let background = resolved_color(&file, "background", true)
-        .ok_or_else(|| "missing color \"background\"".to_string())?;
-    let dark = relative_luminance(&background)
-        .map(|lum| lum <= 0.5)
-        .unwrap_or(true);
-
-    let pick = |key: &str| -> Option<SharedString> {
-        resolved_color(&file, key, dark).map(SharedString::from)
-    };
-    let required = |key: &str| -> Result<SharedString, String> {
-        pick(key).ok_or_else(|| format!("missing color \"{}\"", key))
-    };
-
-    let primary = required("primary")?;
-    let accent = required("accent")?;
-    let danger = required("error")?;
-    let warning = required("warning")?;
-    let success = required("success")?;
-    let info = required("info")?;
-    let foreground = required("text")?;
-    let background_panel = required("backgroundPanel")?;
-    let border = required("border")?;
-    let border_active = required("borderActive")?;
-
-    // Struct literal syntax is not allowed outside the defining module
-    // because ThemeConfigColors carries private base-color fields.
-    let mut colors = ThemeConfigColors::default();
-    colors.background = Some(SharedString::from(background));
-    colors.foreground = Some(foreground.clone());
-    colors.border = Some(border.clone());
-    colors.primary = Some(primary.clone());
-    colors.primary_foreground = Some(readable_foreground(&primary));
-    colors.accent = Some(accent.clone());
-    colors.accent_foreground = Some(readable_foreground(&accent));
-    colors.danger = Some(danger.clone());
-    colors.danger_foreground = Some(readable_foreground(&danger));
-    colors.warning = Some(warning.clone());
-    colors.warning_foreground = Some(readable_foreground(&warning));
-    colors.success = Some(success.clone());
-    colors.success_foreground = Some(readable_foreground(&success));
-    colors.info = Some(info.clone());
-    colors.info_foreground = Some(readable_foreground(&info));
-    colors.muted_foreground = pick("textMuted");
-    colors.muted = pick("backgroundElement");
-    // R5 parity: the component falls back to a solid accent for a missing
-    // sidebar selection surface, which is louder than the web nav's neutral
-    // quiet-hover pill. Flat presets spend their own element surface on it,
-    // with the preset text color on top.
-    colors.sidebar_accent = pick("backgroundElement");
-    colors.sidebar_accent_foreground = Some(foreground.clone());
-    colors.popover = Some(background_panel.clone());
-    colors.title_bar = Some(background_panel);
-    colors.ring = Some(border_active);
-    colors.input = Some(pick("borderSubtle").unwrap_or(border));
-    colors.link = pick("markdownLink");
-
-    // `ThemeConfig` is `#[non_exhaustive]` since the component 0.9.0 line, so
-    // field assignment on `Default` replaces the struct literal.
-    let mut config = ThemeConfig::default();
-    config.name = id.into();
-    config.mode = if dark {
-        ThemeMode::Dark
-    } else {
-        ThemeMode::Light
-    };
-    config.colors = colors;
-    // Syntax highlighting (M4 renderers): the markdown/diff presentation
-    // keys stay on the CLI/owner surfaces — the shell's markdown view
-    // derives its styles from the semantic colors above.
-    config.highlight = build_highlight_style(&file, dark);
-    Ok(config)
-}
-
-/// Maps the preset's `syntax*` color keys onto the highlighter style consumed
-/// by the markdown/code renderer. `ThemeStyle` fields are private to the
-/// component crate, so the style is built through its serde (Zed-compatible)
-/// shape; unparsable presets degrade to the component defaults.
-fn build_highlight_style(file: &PresetFile, dark: bool) -> Option<HighlightThemeStyle> {
-    let token = |key: &str| -> serde_json::Value {
-        match resolved_color(file, key, dark) {
-            Some(hex) => serde_json::json!({ "color": hex }),
-            None => serde_json::Value::Null,
-        }
-    };
-    let syntax: SyntaxColors = serde_json::from_value(serde_json::json!({
-        "comment": token("syntaxComment"),
-        "keyword": token("syntaxKeyword"),
-        "function": token("syntaxFunction"),
-        "variable": token("syntaxVariable"),
-        "string": token("syntaxString"),
-        "number": token("syntaxNumber"),
-        "type": token("syntaxType"),
-        "operator": token("syntaxOperator"),
-        "punctuation": token("syntaxPunctuation"),
-    }))
-    .ok()?;
-    serde_json::from_value(serde_json::json!({
-        "editor.background": resolved_color(file, "backgroundPanel", dark),
-        "editor.foreground": resolved_color(file, "text", dark),
-        "syntax": syntax,
-    }))
-    .ok()
-}
-
-fn resolved_color(file: &PresetFile, key: &str, dark: bool) -> Option<String> {
-    file.theme
-        .get(key)
-        .and_then(|value| resolve_color(value, dark))
-}
-
-pub fn readable_foreground(hex: &str) -> SharedString {
-    if relative_luminance(hex).unwrap_or(0.0) > 0.36 {
-        "#000000".into()
-    } else {
-        "#ffffff".into()
-    }
-}
-
-fn relative_luminance(hex: &str) -> Option<f64> {
-    let (r, g, b) = parse_rgb(hex)?;
-    fn channel(value: u8) -> f64 {
-        let value = f64::from(value) / 255.0;
-        if value <= 0.03928 {
-            value / 12.92
-        } else {
-            ((value + 0.055) / 1.055).powf(2.4)
-        }
-    }
-    Some(0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b))
-}
-
-fn parse_rgb(hex: &str) -> Option<(u8, u8, u8)> {
-    let hex = hex.trim().strip_prefix('#')?;
-    if hex.len() < 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-    Some((r, g, b))
+    vec![
+        (
+            "primary.hover.background",
+            hex(adjust_lightness(palette.highlight(), 20)),
+        ),
+        (
+            "primary.active.background",
+            hex(adjust_lightness(palette.highlight(), -20)),
+        ),
+        ("secondary.hover.background", hex(button_hover)),
+        ("secondary.active.background", hex(button_press)),
+        ("popover.foreground", hex(text)),
+        ("title_bar.border", hex(border)),
+        ("status_bar.background", hex(palette.window())),
+        ("status_bar.border", hex(border)),
+        ("selection.background", hex(palette.highlight())),
+        ("link.hover", hex(palette.q(ColorGroup::Normal, Role::Link))),
+        ("sidebar.border", hex(border)),
+        ("sidebar.foreground", hex(text)),
+        ("sidebar.accent.background", hex(palette.item_background())),
+        ("sidebar.accent.foreground", hex(text)),
+        ("scrollbar.thumb.background", hex(border)),
+        ("scrollbar.thumb.hover.background", hex(palette.button())),
+        ("window.border", hex(border)),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::component::theme::ThemeMode;
 
-    fn as_str_opt(value: &Option<SharedString>) -> Option<&str> {
-        value.as_ref().map(|s| s.as_ref())
+    fn config(color_type: ColorType, size_mode: SizeMode) -> ThemeConfig {
+        build_config(color_type, size_mode).expect("dtk palette builds a theme config")
     }
 
     #[test]
-    fn all_builtin_presets_load() {
+    fn builtin_presets_converge_to_light_and_dark() {
         let presets = load_presets();
-        // Two theme-openbitfun design-system palettes plus the CLI presets.
-        assert_eq!(presets.len(), PRESET_FILES.len() + 2);
-        assert!(presets
-            .first()
-            .is_some_and(|preset| preset.id == crate::theme_openbitfun::DARK_PRESET_ID));
+        assert_eq!(presets.len(), 2, "DTK light/dark only (D1)");
+        assert_eq!(presets[0].id, DARK_PRESET_ID);
+        assert_eq!(presets[1].id, LIGHT_PRESET_ID);
+        assert_eq!(presets[0].config.mode, ThemeMode::Dark);
+        assert_eq!(presets[1].config.mode, ThemeMode::Light);
+        assert_eq!(DEFAULT_PRESET_ID, DARK_PRESET_ID);
     }
 
     #[test]
-    fn dark_preset_maps_core_colors() {
-        let config = build_config(
-            "test-dark",
-            r##"{"theme": {
-                "primary": "#60a5fa", "secondary": "#8b5cf6", "accent": "#8b5cf6",
-                "error": "#ef4444", "warning": "#f59e0b", "success": "#34d399", "info": "#a1a1aa",
-                "text": "#e7ecf3", "background": "#0e0e10", "backgroundPanel": "#1c1c1f",
-                "backgroundElement": "#252528", "border": "#3b3b40", "borderActive": "#60a5fa"
-            }}"##,
-        )
-        .expect("preset must parse");
-
-        assert_eq!(config.mode, ThemeMode::Dark);
-        assert_eq!(as_str_opt(&config.colors.background), Some("#0e0e10"));
-        assert_eq!(as_str_opt(&config.colors.primary), Some("#60a5fa"));
-        assert_eq!(as_str_opt(&config.colors.ring), Some("#60a5fa"));
-        assert!(config.colors.muted_foreground.is_none());
+    fn dark_preset_is_the_dtk_palette() {
+        let config = config(ColorType::Dark, SizeMode::Normal);
+        // dguiapplicationhelper dark_qpalette/dark_dpalette truth.
+        assert_eq!(config.colors.background.as_deref(), Some("#252525"));
+        assert_eq!(config.colors.foreground.as_deref(), Some("#FFFFFFB2"));
+        assert_eq!(config.colors.primary.as_deref(), Some("#024CCA"));
+        assert_eq!(config.colors.danger.as_deref(), Some("#E43F2E"));
     }
 
     #[test]
-    fn light_background_resolves_to_light_mode() {
-        let config = build_config(
-            "test-light",
-            r##"{"theme": {
-                "primary": "#475569", "secondary": "#8b5cf6", "accent": "#8b5cf6",
-                "error": "#ef4444", "warning": "#9a651f", "success": "#3f7d54", "info": "#a1a1aa",
-                "text": "#1c1c1f", "background": "#f3f3f5", "backgroundPanel": "#ffffff",
-                "border": "#d4d4d8", "borderActive": "#475569"
-            }}"##,
-        )
-        .expect("preset must parse");
-
-        assert_eq!(config.mode, ThemeMode::Light);
-        assert_eq!(as_str_opt(&config.colors.title_bar), Some("#ffffff"));
+    fn light_preset_is_the_dtk_palette() {
+        let config = config(ColorType::Light, SizeMode::Normal);
+        assert_eq!(config.colors.background.as_deref(), Some("#F8F8F8"));
+        // Runtime platform accent (the dtkgui table default #0081FF is
+        // overridden by DConfig on this machine family).
+        assert_eq!(config.colors.primary.as_deref(), Some("#1F6EE7"));
+        assert_eq!(config.colors.foreground.as_deref(), Some("#000000B2"));
     }
 
     #[test]
-    fn missing_required_color_is_reported() {
-        let err = build_config("test-broken", r##"{"theme": {"background": "#0e0e10"}}"##)
-            .expect_err("incomplete preset must fail");
-        assert!(err.contains("missing color"));
+    fn shell_surfaces_follow_the_palette_roles() {
+        let dark = config(ColorType::Dark, SizeMode::Normal);
+        assert_eq!(dark.colors.sidebar.as_deref(), Some("#252525"));
+        assert_eq!(dark.colors.sidebar_accent.as_deref(), Some("#FFFFFF0C"));
+        assert_eq!(dark.colors.status_bar.as_deref(), Some("#252525"));
+        assert_eq!(dark.colors.selection.as_deref(), Some("#024CCA"));
+        assert_eq!(dark.colors.window_border.as_deref(), Some("#FFFFFF19"));
+        assert_eq!(dark.colors.scrollbar_thumb.as_deref(), Some("#FFFFFF19"));
+        assert_eq!(dark.colors.status_bar_border.as_deref(), Some("#FFFFFF19"));
+        // Generic interaction keys mirror the dtk `button.*` generatedBrush
+        // rules and stay distinct from their base colors.
+        assert!(dark.colors.primary_hover.is_some());
+        assert!(dark.colors.primary_active.is_some());
+        assert_ne!(
+            dark.colors.primary_active.as_deref(),
+            dark.colors.primary.as_deref()
+        );
+        assert_ne!(
+            dark.colors.secondary_hover.as_deref(),
+            dark.colors.secondary.as_deref()
+        );
     }
 
     #[test]
-    fn readable_foreground_follows_luminance() {
-        assert_eq!(readable_foreground("#0e0e10"), "#ffffff");
-        assert_eq!(readable_foreground("#f3f3f5"), "#000000");
-    }
-
-    #[test]
-    fn appearance_variants_resolve_by_mode() {
-        let value =
-            serde_json::from_str::<PresetColor>(r##"{"dark": "#101010", "light": "#eeeeee"}"##)
-                .expect("variant must parse");
-        assert_eq!(resolve_color(&value, true).as_deref(), Some("#101010"));
-        assert_eq!(resolve_color(&value, false).as_deref(), Some("#eeeeee"));
-    }
-
-    #[test]
-    fn preset_syntax_keys_map_into_highlight_style() {
-        let config = build_config(
-            "test-syntax",
-            r##"{"theme": {
-                "primary": "#60a5fa", "secondary": "#8b5cf6", "accent": "#8b5cf6",
-                "error": "#ef4444", "warning": "#f59e0b", "success": "#34d399", "info": "#a1a1aa",
-                "text": "#e7ecf3", "background": "#0e0e10", "backgroundPanel": "#1c1c1f",
-                "backgroundElement": "#252528", "border": "#3b3b40", "borderActive": "#60a5fa",
-                "syntaxComment": "#6a737d", "syntaxKeyword": "#c792ea",
-                "syntaxFunction": "#7dcfff", "syntaxVariable": "#7dcfff",
-                "syntaxString": "#a5e844", "syntaxNumber": "#f78c6c",
-                "syntaxType": "#ffc777", "syntaxOperator": "#c792ea",
-                "syntaxPunctuation": "#e7ecf3"
-            }}"##,
-        )
-        .expect("preset must parse");
-
-        let highlight = config.highlight.expect("syntax keys must map");
-        // ThemeStyle fields are private to the component crate; assert through
-        // its serde shape (Hsla serializes with the alpha channel).
-        let comment = serde_json::to_value(highlight.syntax.comment.expect("comment mapped"))
-            .expect("comment serializes");
-        assert_eq!(comment["color"], "#6a737dff");
-        let keyword = serde_json::to_value(highlight.syntax.keyword.expect("keyword mapped"))
-            .expect("keyword serializes");
-        assert_eq!(keyword["color"], "#c792eaff");
-        assert!(highlight.syntax.string.is_some());
-    }
-
-    #[test]
-    fn preset_without_syntax_keys_has_no_highlight_style() {
-        let config = build_config(
-            "test-no-syntax",
-            r##"{"theme": {
-                "primary": "#60a5fa", "secondary": "#8b5cf6", "accent": "#8b5cf6",
-                "error": "#ef4444", "warning": "#f59e0b", "success": "#34d399", "info": "#a1a1aa",
-                "text": "#e7ecf3", "background": "#0e0e10", "backgroundPanel": "#1c1c1f",
-                "backgroundElement": "#252528", "border": "#3b3b40", "borderActive": "#60a5fa"
-            }}"##,
-        )
-        .expect("preset must parse");
-        // Editor colors still map; only the syntax palette stays empty, which
-        // keeps the component defaults for unstyled tokens.
-        let highlight = config.highlight.expect("editor colors always map");
-        assert!(highlight.syntax.keyword.is_none());
+    fn size_mode_selects_the_dtk_frame_radius() {
+        let normal = config(ColorType::Light, SizeMode::Normal);
+        let compact = config(ColorType::Light, SizeMode::Compact);
+        assert_eq!(normal.radius, Some(8), "PM_FrameRadius normal");
+        assert_eq!(compact.radius, Some(6), "PM_FrameRadius compact");
+        assert_eq!(normal.radius_lg, Some(8));
+        assert_eq!(compact.radius_lg, Some(6));
+        assert_eq!(normal.window_radius, Some(12), "DXcb top-level radius");
     }
 }

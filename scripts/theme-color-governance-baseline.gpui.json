@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "description": "Baseline for the GPUI desktop shell color surface. Design colors must come from the canonical design-token authoring sources embedded via include_str!; only the narrowly owned terminal protocol palette and the contrast fallback may be literal. Lower these values when owned literals are removed.",
+  "description": "Baseline for the GPUI desktop shell color surface. Design colors come from the DTK palette truth in the dtk-gpui theme crate (mapped through the shell theme builder); only the narrowly owned terminal protocol palette may be a literal. Lower these values when owned literals are removed.",
   "budgets": {
     "productionColorOccurrences": {
-      "max": 18
+      "max": 16
     },
     "productionUniqueColors": {
       "max": 16
