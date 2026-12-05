@@ -741,23 +741,6 @@ fn optional_config_missing(error: &str, path: Option<&str>) -> bool {
     }
 }
 
-/// Read one config path through the assembled config service (r7 T17: host
-/// window domains gate on user settings — desktop cards read
-/// `app.ai_experience.enable_desktop_cards`). `Ok(None)` = the key is not
-/// persisted, which callers treat as the documented default.
-pub(crate) fn read_config_value(path: &str) -> Result<Option<Value>, String> {
-    let context = require_context()?;
-    let request = config::GetConfigRequest {
-        path: Some(path.to_string()),
-        skip_retry_on_not_found: true,
-    };
-    match block_on(config::get_config(&context.config_service, request))? {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if optional_config_missing(&error, Some(path)) => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 fn get_config(args: &Value) -> Result<Value, String> {
     let context = require_context()?;
     let request: config::GetConfigRequest = parse("get_config", request(args))?;

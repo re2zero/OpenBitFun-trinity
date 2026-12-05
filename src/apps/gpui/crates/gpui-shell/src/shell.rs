@@ -3069,6 +3069,21 @@ pub fn launch_main_window(tokio_handle: tokio::runtime::Handle) {
         #[cfg(all(feature = "webview", target_os = "linux"))]
         if crate::web_host::assets::resolve().is_some() {
             use crate::web_host::WebFace;
+            // r7-webview T17: the spotlight quick window is an r7 host
+            // surface (the Tauri desktop keeps global search in-window), so
+            // its trigger is a host binding/action rather than an IPC command.
+            // The binding lives with the web face only: the native shell path
+            // below stays untouched while it is retired (M4).
+            cx.bind_keys([gpui_kit::KeyBinding::new(
+                "ctrl-alt-space",
+                crate::web_host::window_commands::ToggleSpotlight,
+                None,
+            )]);
+            cx.on_action(
+                |_: &crate::web_host::window_commands::ToggleSpotlight, cx: &mut gpui_kit::App| {
+                    crate::web_host::window_commands::toggle_spotlight(cx);
+                },
+            );
             // r7-webview T4: the face runs on the locked X11 backend, where
             // GPUI has no per-window blur protocol — a "blurred" surface there
             // is plain transparent. Paint the DTK window base opaquely behind

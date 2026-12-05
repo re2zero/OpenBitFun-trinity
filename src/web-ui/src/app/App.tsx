@@ -16,6 +16,7 @@ import { isTauriRuntime } from '@/infrastructure/runtime';
 import { api } from '@/infrastructure/api/service-api/ApiClient';
 import { useWorkspaceContext } from '../infrastructure/contexts/WorkspaceContext';
 import { useGlobalSceneShortcuts } from './hooks/useGlobalSceneShortcuts';
+import { useSpotlightLauncher } from './hooks/useSpotlightLauncher';
 import { useDebugInspector } from '@/infrastructure/debug/useDebugInspector';
 import { useI18n } from '@/infrastructure/i18n';
 import { scheduleDeferredStartupSystems } from './startup/deferredStartupSystems';
@@ -99,10 +100,12 @@ const DEFERRED_TRAY_INIT_DELAY_MS = 1500;
 
 function App() {
   const { t } = useI18n('settings/application');
+  const { t: tCommon } = useI18n('common');
 
   // Workspace loading state — drives splash exit timing
-  const { loading: workspaceLoading } = useWorkspaceContext();
+  const { loading: workspaceLoading, setActiveWorkspace } = useWorkspaceContext();
   const peerSurfaceActive = usePeerDeviceModeOptional()?.peerMode.active ?? false;
+  useSpotlightLauncher();
 
   const [startupOverlayVisible, setStartupOverlayVisible] = useState(isStartupOverlayPresent);
   const mainWindowShownRef = useRef(false);
@@ -845,6 +848,52 @@ function App() {
       unlisten?.();
     };
   }, []);
+
+  // r7 T17: the spotlight window owns no product stores; it forwards the
+  // chosen target here and this (main) window performs the real activation.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) => listen<{ target?: unknown }>('spotlight://activate', async event => {
+        if (disposed) return;
+        const target = event.payload?.target as import('./global-search/types').GlobalSearchTarget | undefined;
+        if (!target) return;
+        try {
+          const [
+            { activateGlobalSearchTarget },
+            { useMyAgentStore },
+            { useNurseryStore },
+          ] = await Promise.all([
+            import('./global-search/globalSearchActivator'),
+            import('./scenes/my-agent/myAgentStore'),
+            import('./scenes/profile/nurseryStore'),
+          ]);
+          await activateGlobalSearchTarget(target, {
+            setActiveWorkspace,
+            selectAssistantWorkspace: useMyAgentStore.getState().setSelectedAssistantWorkspaceId,
+            openAssistant: useNurseryStore.getState().openAssistant,
+            tCommon,
+          });
+        } catch (error) {
+          log.warn('Failed to activate the spotlight target', { targetKind: target.kind, error });
+        }
+      }))
+      .then(removeListener => {
+        if (disposed) {
+          removeListener();
+          return;
+        }
+        unlisten = removeListener;
+      })
+      .catch(error => {
+        log.warn('Failed to listen for spotlight activations', error);
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [setActiveWorkspace, tCommon]);
 
   useEffect(() => {
     let disposed = false;

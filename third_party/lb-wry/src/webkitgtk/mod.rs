@@ -76,8 +76,15 @@ struct X11Data {
 #[cfg(feature = "x11")]
 impl Drop for X11Data {
   fn drop(&mut self) {
-    unsafe { (self.xlib.XDestroyWindow)(self.x11_display as _, self.x11_window) };
-    self.gtk_window.close();
+    // The GTK window must go first: its GdkWindow wraps `x11_window`, and for
+    // the adopted-window path (is_child == false) that X window belongs to the
+    // host application (GPUI). Destroying it underneath a live GDK wrapper
+    // leaves GDK configuring a dead window and its default X error handler
+    // aborts the process (`BadWindow`); the host destroys its own window.
+    unsafe { self.gtk_window.destroy() };
+    if self.is_child {
+      unsafe { (self.xlib.XDestroyWindow)(self.x11_display as _, self.x11_window) };
+    }
   }
 }
 

@@ -8,6 +8,14 @@
  */
 import { invokeHost, type UnlistenFn } from '../runtime';
 
+/** The host-injected label of the webview that runs this page (r7 T17). */
+function resolveWebviewLabel(): string {
+  if (typeof window === 'undefined') return 'main';
+  const injected = (window as unknown as { __OPENBITFUN_WINDOW_LABEL__?: unknown })
+    .__OPENBITFUN_WINDOW_LABEL__;
+  return typeof injected === 'string' && injected.length > 0 ? injected : 'main';
+}
+
 export interface DragDropEvent {
   type: 'enter' | 'over' | 'drop' | 'leave';
   paths?: string[];
@@ -21,7 +29,7 @@ export interface CurrentWebview {
 }
 
 const current: CurrentWebview = {
-  label: 'main',
+  label: resolveWebviewLabel(),
   setFocus: () => invokeHost('webview.setFocus'),
   onDragDropEvent: async handler => {
     const { listen } = await import('./event');

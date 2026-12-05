@@ -33,7 +33,8 @@ use serde_json::{json, Value};
 use dtk_gpui::webview::bridge::capability::IpcRequest;
 use dtk_gpui::webview::bridge::{BridgeOptions, IpcHook};
 
-use super::window_bridge::{self, physical_point, physical_size, resize_edge, with_window};
+use super::window_bridge::{self, physical_point, physical_size, resize_edge};
+use super::windows;
 
 /// Page-side debug forwarder: console warn/error, uncaught errors and
 /// unhandled rejections go to `host.log`; `dtk:event` echoes keep the
@@ -107,8 +108,16 @@ pub(crate) fn is_subscribed(event: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn bridge_options(initialization_scripts: Vec<String>) -> BridgeOptions {
-    let hook: IpcHook = Arc::new(|request, cx| handle_request(request, cx));
+/// Per-window bridge options (r7 T17): the hook captures the hosting window's
+/// label, so `window.*` requests, `window.close`/`window.hide` semantics and
+/// `event.emit` broadcasts resolve against the requesting face instead of a
+/// process-wide "main" window.
+pub(crate) fn bridge_options_for(
+    role: &windows::WindowRole,
+    initialization_scripts: Vec<String>,
+) -> BridgeOptions {
+    let label = role.label();
+    let hook: IpcHook = Arc::new(move |request, cx| handle_request_for(&label, request, cx));
     let mut scripts = vec![CONSOLE_FORWARD_SCRIPT.to_string()];
     scripts.extend(initialization_scripts);
     BridgeOptions {
@@ -118,9 +127,14 @@ pub(crate) fn bridge_options(initialization_scripts: Vec<String>) -> BridgeOptio
     }
 }
 
+/// Main-window bridge options (tests and callers that do not host aux faces).
+pub(crate) fn bridge_options(initialization_scripts: Vec<String>) -> BridgeOptions {
+    bridge_options_for(&windows::WindowRole::Main, initialization_scripts)
+}
+
 /// `None` means the bridge answers `unhandled by host hook: <method>` for the
 /// request (the visible error path).
-fn handle_request(request: &IpcRequest, cx: &mut App) -> Option<Value> {
+fn handle_request_for(label: &str, request: &IpcRequest, cx: &mut App) -> Option<Value> {
     match request.method.as_str() {
         "invoke" => {
             let cmd = request
@@ -131,7 +145,7 @@ fn handle_request(request: &IpcRequest, cx: &mut App) -> Option<Value> {
                 .to_string();
             let args = request.params.get("args").cloned().unwrap_or(Value::Null);
             tracing::debug!(target: "web_host", "invoke {cmd}");
-            handle_invoke(&cmd, &args, cx)
+            handle_invoke_for(&cmd, &args, cx)
         }
         "host.log" => {
             let level = request
@@ -165,28 +179,54 @@ fn handle_request(request: &IpcRequest, cx: &mut App) -> Option<Value> {
             Some(json!({ "ok": true }))
         }
         "event.emit" => {
-            tracing::debug!(target: "web_host", "event.emit {}", request.params);
+            // Tauri `emit` reaches every window; the page adapter already
+            // delivered to its own listeners, so only the other faces are
+            // dispatched here (r7 T17: pet ↔ main activity/settings events).
+            let event = request
+                .params
+                .get("event")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let payload = request
+                .params
+                .get("payload")
+                .cloned()
+                .unwrap_or(Value::Null);
+            if !event.is_empty() {
+                tracing::debug!(target: "web_host", "event.emit {event} from {label}");
+                windows::broadcast_event(event, &payload, Some(label), cx);
+            }
             Some(Value::Null)
         }
         // r7-webview T7: real window facts and controls through the stored
         // main-window handle (window_bridge). DPI/bounds cross as physical
         // pixels; controls map onto the GPUI window API.
-        "window.scaleFactor" => with_window(cx, |window, _| json!(window.scale_factor() as f64)),
-        "window.innerSize" | "window.outerSize" => with_window(cx, |window, _| {
+        "window.scaleFactor" => {
+            windows::with_window(label, cx, |window, _| json!(window.scale_factor() as f64))
+        }
+        "window.innerSize" | "window.outerSize" => windows::with_window(label, cx, |window, _| {
             physical_size(window.viewport_size(), window.scale_factor())
         }),
-        "window.outerPosition" | "window.innerPosition" => with_window(cx, |window, _| {
-            let scale_factor = window.scale_factor();
-            match window.window_bounds() {
-                WindowBounds::Windowed(bounds)
-                | WindowBounds::Maximized(bounds)
-                | WindowBounds::Fullscreen(bounds) => physical_point(bounds.origin, scale_factor),
-            }
-        }),
-        "window.isMaximized" => with_window(cx, |window, _| json!(window.is_maximized())),
-        "window.isFullscreen" => with_window(cx, |window, _| json!(window.is_fullscreen())),
+        "window.outerPosition" | "window.innerPosition" => {
+            windows::with_window(label, cx, |window, _| {
+                let scale_factor = window.scale_factor();
+                match window.window_bounds() {
+                    WindowBounds::Windowed(bounds)
+                    | WindowBounds::Maximized(bounds)
+                    | WindowBounds::Fullscreen(bounds) => {
+                        physical_point(bounds.origin, scale_factor)
+                    }
+                }
+            })
+        }
+        "window.isMaximized" => {
+            windows::with_window(label, cx, |window, _| json!(window.is_maximized()))
+        }
+        "window.isFullscreen" => {
+            windows::with_window(label, cx, |window, _| json!(window.is_fullscreen()))
+        }
         "window.isVisible" => Some(json!(true)),
-        "window.currentMonitor" => with_window(cx, |window, cx| {
+        "window.currentMonitor" => windows::with_window(label, cx, |window, cx| {
             let scale_factor = window.scale_factor();
             match window.display(cx) {
                 Some(display) => {
@@ -203,7 +243,7 @@ fn handle_request(request: &IpcRequest, cx: &mut App) -> Option<Value> {
                 None => Value::Null,
             }
         }),
-        "window.cursorPosition" => with_window(cx, |window, _| {
+        "window.cursorPosition" => windows::with_window(label, cx, |window, _| {
             physical_point(window.mouse_position(), window.scale_factor())
         }),
         "window.theme" => Some(json!(if cx.theme().mode.is_dark() {
@@ -212,24 +252,42 @@ fn handle_request(request: &IpcRequest, cx: &mut App) -> Option<Value> {
             "light"
         })),
         "window.hide" => {
-            // No per-window hide in gpui (M22); answer the no-op success the
-            // frontend adapter expects.
-            tracing::debug!(target: "web_host", "window.hide -> no-op (no per-window hide in gpui)");
-            Some(Value::Null)
+            // gpui has no per-window hide. The main window minimizes (the
+            // close-button "minimize" behavior); auxiliary windows (pet,
+            // cards, spotlight) close and reopen on demand — the honest
+            // equivalent of the Tauri hide (r7 T17).
+            if windows::WindowRole::from_label(label).is_some_and(|role| role.is_main()) {
+                windows::with_window(label, cx, |window, _| {
+                    window.minimize_window();
+                    Value::Null
+                })
+            } else {
+                windows::close(label, cx);
+                Some(Value::Null)
+            }
         }
-        "window.show" | "window.setFocus" => with_window(cx, |window, _| {
+        "window.show" | "window.setFocus" => windows::with_window(label, cx, |window, _| {
             window.activate_window();
             Value::Null
         }),
-        "window.close" => with_window(cx, |window, cx| {
-            window_bridge::close_requested(window, cx);
-            Value::Null
-        }),
-        "window.minimize" => with_window(cx, |window, _| {
+        "window.close" => {
+            // Auxiliary windows close themselves; the main window keeps the
+            // shell close-button semantics (quit or minimize by setting).
+            if windows::WindowRole::from_label(label).is_some_and(|role| role.is_main()) {
+                windows::with_window(label, cx, |window, cx| {
+                    window_bridge::close_requested(window, cx);
+                    Value::Null
+                })
+            } else {
+                windows::close(label, cx);
+                Some(Value::Null)
+            }
+        }
+        "window.minimize" => windows::with_window(label, cx, |window, _| {
             window.minimize_window();
             Value::Null
         }),
-        "window.maximize" | "window.unmaximize" => with_window(cx, |window, _| {
+        "window.maximize" | "window.unmaximize" => windows::with_window(label, cx, |window, _| {
             let maximized = window.is_maximized();
             let should_maximize = request.method == "window.maximize";
             if maximized != should_maximize {
@@ -237,7 +295,7 @@ fn handle_request(request: &IpcRequest, cx: &mut App) -> Option<Value> {
             }
             Value::Null
         }),
-        "window.setFullscreen" => with_window(cx, |window, _| {
+        "window.setFullscreen" => windows::with_window(label, cx, |window, _| {
             let fullscreen = request
                 .params
                 .get("fullscreen")
@@ -248,11 +306,11 @@ fn handle_request(request: &IpcRequest, cx: &mut App) -> Option<Value> {
             }
             Value::Null
         }),
-        "window.startDragging" => with_window(cx, |window, _| {
+        "window.startDragging" => windows::with_window(label, cx, |window, _| {
             window.start_window_move();
             Value::Null
         }),
-        "window.startResizeDragging" => with_window(cx, |window, _| {
+        "window.startResizeDragging" => windows::with_window(label, cx, |window, _| {
             let direction = request.params.get("direction").and_then(Value::as_str);
             window.start_window_resize(resize_edge(direction));
             Value::Null
@@ -264,13 +322,37 @@ fn handle_request(request: &IpcRequest, cx: &mut App) -> Option<Value> {
                 .and_then(Value::as_str)
                 .unwrap_or("OpenBitFun")
                 .to_string();
-            with_window(cx, move |window, _| {
+            windows::with_window(label, cx, move |window, _| {
                 window.set_window_title(&title);
                 Value::Null
             })
         }
-        "window.setSize"
-        | "window.setPosition"
+        "window.setSize" => {
+            // The frontend passes logical width/height (the pet bubble resize
+            // contract). GPUI resizes the window; a request without a size is
+            // the documented no-op.
+            let width = request
+                .params
+                .get("size")
+                .and_then(|size| size.get("width"))
+                .and_then(Value::as_f64);
+            let height = request
+                .params
+                .get("size")
+                .and_then(|size| size.get("height"))
+                .and_then(Value::as_f64);
+            match (width, height) {
+                (Some(width), Some(height)) => {
+                    windows::resize(label, width as f32, height as f32, cx);
+                    Some(Value::Null)
+                }
+                _ => {
+                    tracing::debug!(target: "web_host", "window.setSize without a size -> no-op");
+                    Some(Value::Null)
+                }
+            }
+        }
+        "window.setPosition"
         | "window.setAlwaysOnTop"
         | "window.setDecorations"
         | "window.setResizable"
@@ -278,9 +360,10 @@ fn handle_request(request: &IpcRequest, cx: &mut App) -> Option<Value> {
         | "window.setVisibleOnAllWorkspaces"
         | "window.setTitleBarStyle"
         | "window.setShadow" => {
-            // No gpui equivalent post-creation (decorations are owned by the
-            // WM/frame); answer the no-op success the adapter documents,
-            // visibly logged.
+            // No gpui equivalent post-creation (GPUI exposes resize and the
+            // WM-driven move, not programmatic moves or stacking hints, and
+            // decorations are owned by the window kind); answer the no-op
+            // success the adapter documents, visibly logged.
             tracing::debug!(target: "web_host", "{} -> no-op (no gpui equivalent)", request.method);
             Some(Value::Null)
         }
@@ -360,43 +443,66 @@ pub(crate) fn startup_workspace_snapshot() -> Value {
 }
 
 /// The startup splash's minimal window controls (desktop command parity).
-/// `close` follows the same close-button setting as the native close button.
+/// The startup splash is a main-window surface, so these route to the main
+/// face; `close` follows the same close-button setting as the native close
+/// button.
 fn startup_window_control(args: &Value, cx: &mut App) -> Option<Value> {
     let action = args
         .get("request")
         .and_then(|request| request.get("action"))
         .and_then(Value::as_str)
         .unwrap_or("get_state");
+    let label = windows::MAIN_LABEL;
     match action {
-        "minimize" => with_window(cx, |window, _| {
+        "minimize" => windows::with_window(label, cx, |window, _| {
             window.minimize_window();
             json!({ "isMaximized": window.is_maximized() })
         }),
-        "toggle_maximize" => with_window(cx, |window, _| {
+        "toggle_maximize" => windows::with_window(label, cx, |window, _| {
             window.zoom_window();
             json!({ "isMaximized": window.is_maximized() })
         }),
-        "close" => with_window(cx, |window, cx| {
+        "close" => windows::with_window(label, cx, |window, cx| {
             window_bridge::close_requested(window, cx);
             json!({ "isMaximized": false })
         }),
         // "get_state" and unknown actions: report the live state.
-        _ => with_window(
+        _ => windows::with_window(
+            label,
             cx,
             |window, _| json!({ "isMaximized": window.is_maximized() }),
         ),
     }
 }
 
-/// `invoke` dispatch: the r7 T9 core command domains first (startup snapshot,
-/// config, workspace, session main loop, permission mailbox — projected through
-/// `openbitfun-product-commands`), then the r7 T11 plugin seams
-/// ([`super::seams`]) and the M0/T7 host table for the remaining surface.
-/// Unknown commands return `None` — the bridge answers `unhandled by host
-/// hook` and the frontend rejects the promise visibly while the host log
+/// `invoke` dispatch: the host window commands first (r7 T17: pet/cards/
+/// spotlight/main-window controls), then the r7 T9 core command domains
+/// (startup snapshot, config, workspace, session main loop, permission
+/// mailbox — projected through `openbitfun-product-commands`), then the r7 T11
+/// plugin seams ([`super::seams`]) and the M0/T7 host table for the remaining
+/// surface. Unknown commands return `None` — the bridge answers `unhandled by
+/// host hook` and the frontend rejects the promise visibly while the host log
 /// records the name.
-fn handle_invoke(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
-    if let Some(outcome) = super::commands::dispatch(cmd, args) {
+fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
+    if let Some(outcome) = super::window_commands::dispatch(cmd, args, cx) {
+        return match outcome {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
+                None
+            }
+        };
+    }
+    if let Some(outcome) = super::desktop_cards::dispatch(cmd, args, cx) {
+        return match outcome {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
+                None
+            }
+        };
+    }
+    if let Some(outcome) = super::commands::dispatch_with_cx(cmd, args, cx) {
         return match outcome {
             Ok(value) => Some(value),
             Err(error) => {
@@ -414,11 +520,6 @@ fn handle_invoke(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
         "startup_window_control" => startup_window_control(args, cx),
         "app.getName" => Some(json!("OpenBitFun")),
         "app.hide" | "app.show" => Some(Value::Null),
-        "get_app_state" => Some(json!({
-            "status": { "isInitialized": true, "hasError": false },
-            "version": env!("CARGO_PKG_VERSION"),
-            "uptime": 1
-        })),
         // Observer/mailbox-style commands answer with the container shape the
         // frontend expects.
         "list_miniapps" | "miniapp_worker_list_running" | "miniapp_market_installed_origins" => {
@@ -454,7 +555,6 @@ fn handle_invoke(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
         })),
         "account_github_info" => Some(Value::Null),
         "get_version" | "app.getVersion" => Some(json!(env!("CARGO_PKG_VERSION"))),
-        "show_main_window" | "toggle_main_window_fullscreen" => Some(Value::Null),
         "update_app_status" => Some(Value::Null),
         other => {
             tracing::warn!(target: "web_host", "command not available in the M0 web host: {other}");
@@ -500,7 +600,7 @@ mod tests {
             // Without an assembled product context the T9 command answers the
             // inspected error path instead of inventing a snapshot.
             assert_eq!(
-                handle_invoke("initialize_workspace_startup_state", &Value::Null, cx),
+                handle_invoke_for("initialize_workspace_startup_state", &Value::Null, cx),
                 None
             );
         });
@@ -509,7 +609,7 @@ mod tests {
     #[gpui_kit::test]
     fn stub_table_reports_version(cx: &mut gpui_kit::TestAppContext) {
         cx.update(|cx| {
-            let value = handle_invoke("get_version", &Value::Null, cx).unwrap();
+            let value = handle_invoke_for("get_version", &Value::Null, cx).unwrap();
             assert_eq!(value.as_str().unwrap(), env!("CARGO_PKG_VERSION"));
         });
     }
@@ -520,13 +620,13 @@ mod tests {
             // A command no domain owns (and no stub covers) is the visible
             // bridge error path.
             assert_eq!(
-                handle_invoke("git_status", &json!({ "request": {} }), cx),
+                handle_invoke_for("git_status", &json!({ "request": {} }), cx),
                 None
             );
             // A T9 command without the assembled context is handled but fails
             // loudly (None), never a fake success.
             assert_eq!(
-                handle_invoke("start_dialog_turn", &json!({ "request": {} }), cx),
+                handle_invoke_for("start_dialog_turn", &json!({ "request": {} }), cx),
                 None
             );
         });
@@ -540,9 +640,9 @@ mod tests {
                 method: "event.listen".to_string(),
                 params: json!({ "event": event }),
             };
-            let first = handle_request(&request("agentic://session-created"), cx);
+            let first = handle_request_for("main", &request("agentic://session-created"), cx);
             assert_eq!(first, Some(json!({ "ok": true })));
-            let duplicate = handle_request(&request("agentic://session-created"), cx);
+            let duplicate = handle_request_for("main", &request("agentic://session-created"), cx);
             assert_eq!(duplicate, Some(json!({ "ok": true })));
             let subscriptions = subscribed_events();
             assert_eq!(
@@ -565,13 +665,13 @@ mod tests {
             // Ready signal (order-independent start) and answers success —
             // the desktop command contract.
             assert_eq!(
-                handle_invoke("subscribe_permission_requests", &Value::Null, cx),
+                handle_invoke_for("subscribe_permission_requests", &Value::Null, cx),
                 Some(Value::Null)
             );
             // The pending snapshot is a product-context command now (r7 T9):
             // without the assembled context it is the inspected error path.
             assert_eq!(
-                handle_invoke("list_pending_permission_requests", &Value::Null, cx),
+                handle_invoke_for("list_pending_permission_requests", &Value::Null, cx),
                 None
             );
         });

@@ -4,12 +4,41 @@
  * Window state lives in the host; every method is a thin `window.*` request.
  * Methods that only exist to drive native decorations/backdrops resolve
  * successfully as no-ops so UI code paths that set them stay unconditional.
+ *
+ * Multi-window (r7 T17): every webview is its own window. The host injects
+ * `__OPENBITFUN_WINDOW_LABEL__` before the bundle runs, and the window events
+ * are namespaced with that label on auxiliary faces so one window's bounds
+ * never surface as another's. `getCurrentWindow()` keeps the Tauri contract:
+ * one stable facade per page, with the real label.
  */
 import { invokeHost } from '../runtime';
 import type { UnlistenFn } from '../runtime';
 import { LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize } from './dpi';
 
 export { LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize };
+
+/** The window label the host assigned to this page. */
+function resolveWindowLabel(): string {
+  if (typeof window === 'undefined') return 'main';
+  const injected = (window as unknown as { __OPENBITFUN_WINDOW_LABEL__?: unknown })
+    .__OPENBITFUN_WINDOW_LABEL__;
+  if (typeof injected === 'string' && injected.length > 0) return injected;
+  // Fallback for a page that missed the bootstrap script (reload, manual
+  // navigation): derive the label from the window-kind query.
+  const params = new URLSearchParams(window.location.search);
+  const kind = params.get('openbitfunWindow');
+  if (kind === 'agent-companion') return 'agent-companion-pet';
+  if (kind === 'desktop-card') return `desktop-card-${params.get('cardId') ?? ''}`;
+  if (kind === 'spotlight') return 'spotlight';
+  return 'main';
+}
+
+const windowLabel = resolveWindowLabel();
+
+/** The main face keeps the plain event names; auxiliary faces append their label. */
+function windowEventName(name: string): string {
+  return windowLabel === 'main' ? name : `${name}:${windowLabel}`;
+}
 
 /** Tauri's size/position unions (logical or physical) accepted by the setters. */
 export type Size = LogicalSize | PhysicalSize;
@@ -81,7 +110,7 @@ function simple<A extends unknown[], T = void>(
 }
 
 const windowApi: Window = {
-  label: 'main',
+  label: windowLabel,
   hide: simple('window.hide'),
   show: simple('window.show'),
   close: simple('window.close'),
@@ -140,7 +169,7 @@ const windowApi: Window = {
 
 async function listenWindowEvent(event: string, handler: (payload: unknown) => void): Promise<UnlistenFn> {
   const { listen } = await import('./event');
-  return listen(event, fired => handler(fired.payload));
+  return listen(windowEventName(event), fired => handler(fired.payload));
 }
 
 /** One gpui host window per page; the object is a stable facade. */
@@ -148,6 +177,12 @@ export function getCurrentWindow(): Window {
   return windowApi;
 }
 
+/**
+ * This host exposes the current window only: the page cannot enumerate other
+ * OS windows through the Tauri contract here, and the in-app multi-window
+ * surfaces (pet/cards/spotlight) address one another through host commands
+ * and events, not through this list.
+ */
 export function getAllWindows(): Window[] {
   return [windowApi];
 }

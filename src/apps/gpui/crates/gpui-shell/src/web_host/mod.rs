@@ -23,11 +23,14 @@
 pub mod assets;
 pub mod bootstrap;
 pub mod commands;
+pub mod desktop_cards;
 pub mod event_pump;
 pub mod ipc;
 pub mod seams;
 pub mod window_bridge;
+pub mod window_commands;
 pub mod window_events;
+pub mod windows;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{div, prelude::*, px, App, Context, Entity, IntoElement, Render, Styled, Window};
@@ -41,11 +44,14 @@ use crate::runtime::RuntimeEvent;
 pub struct WebFace {
     web: Option<Entity<dtk_gpui::webview::DtkWebView>>,
     failure: Option<String>,
+    /// Which product window this face hosts (r7 T17).
+    role: windows::WindowRole,
     /// Window event observations ([`window_events`]); dropped with the face.
     _subscriptions: Vec<gpui_kit::Subscription>,
-    /// Mirrors `ShellWindow::new`: the view keeps its own sender for the
-    /// session reload action and later web-face replies.
-    _view_events: mpsc::UnboundedSender<RuntimeEvent>,
+    /// Mirrors `ShellWindow::new`: the main view keeps its own sender for the
+    /// session reload action and later web-face replies. Auxiliary windows do
+    /// not own the runtime event pump and carry no sender.
+    _view_events: Option<mpsc::UnboundedSender<RuntimeEvent>>,
 }
 
 impl WebFace {
@@ -55,27 +61,65 @@ impl WebFace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // r7-webview T7: the window bridge resolves `window.*` requests
-        // against this handle; store it before the webview can deliver any.
-        window_bridge::store_window_handle(window);
+        Self::build(
+            windows::WindowRole::Main,
+            Some(view_event_tx),
+            Some(runtime_events),
+            window,
+            cx,
+        )
+    }
+
+    /// An auxiliary window (pet / desktop card / spotlight, r7 T17): it hosts
+    /// its own webview with the window-kind bootstrap query, but it never owns
+    /// the runtime event pump — the main face broadcasts the projected events
+    /// to every live window.
+    pub(crate) fn new_aux(
+        role: windows::WindowRole,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(role, None, None, window, cx)
+    }
+
+    fn build(
+        role: windows::WindowRole,
+        view_event_tx: Option<mpsc::UnboundedSender<RuntimeEvent>>,
+        runtime_events: Option<mpsc::UnboundedReceiver<RuntimeEvent>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let label = role.label();
         // Mirror the native close-button semantics (quit through the setting,
-        // otherwise minimize). The web face owns no terminal PTYs yet, so the
-        // quit path is direct (see `window_bridge::close_requested`).
+        // otherwise minimize) for the main window; an auxiliary window closes
+        // itself and forgets its registry entry. The web face owns no terminal
+        // PTYs yet, so the quit path is direct (see
+        // `window_bridge::close_requested`).
+        let close_label = label.clone();
         window.on_window_should_close(cx, move |window, cx| {
-            window_bridge::close_requested(window, cx);
-            false
+            if windows::WindowRole::Main.label() == close_label {
+                window_bridge::close_requested(window, cx);
+                false
+            } else {
+                // Hidden, never destroyed (the bridge keeps its native handle
+                // for the process lifetime; see windows.rs).
+                windows::hide_from_callback(&close_label, window, cx);
+                false
+            }
         });
         let bootstrap_script = bootstrap::startup_bootstrap_script(cx);
+        let window_script = windows::window_bootstrap_script(&role);
+        let scripts = vec![bootstrap_script, window_script];
         let outcome = match assets::resolve() {
             Some(assets::WebUiSource::DevUrl(url)) => Some(dtk_gpui::webview::bridge::build_with(
-                ipc::bridge_options(vec![bootstrap_script]),
+                ipc::bridge_options_for(&role, scripts),
                 url,
                 window,
                 cx,
             )),
             Some(assets::WebUiSource::Dist(dir)) => {
                 Some(dtk_gpui::webview::bridge::build_asset_dir(
-                    ipc::bridge_options(vec![bootstrap_script]),
+                    ipc::bridge_options_for(&role, scripts),
                     dtk_gpui::webview::bridge::assets::AssetServer::new(dir, "index.html"),
                     window,
                     cx,
@@ -89,33 +133,55 @@ impl WebFace {
             None => (None, Some("no web face source resolved".to_string())),
         };
 
-        // r7-webview T8: the pump→webview hop. The projected frontend events
-        // (agentic + permission) dispatch into the page, filtered by its
-        // `event.listen` subscription table.
-        let (hop_tx, hop_rx) = mpsc::unbounded_channel();
-        if event_pump::install_hop(hop_tx, hop_rx) {
-            if let Some(hop_rx) = event_pump::take_hop_receiver() {
-                spawn_frontend_dispatch(web.clone(), hop_rx, window, cx);
+        if let Some(web) = web.as_ref() {
+            // Register before the page can deliver IPC, so `window.*`
+            // requests from this face resolve against its own window.
+            windows::register(role.clone(), window, web);
+            if !role.is_main() {
+                // lb-wry's builder-time transparency flag is not exposed
+                // through the dtk bridge; clear the webview background at
+                // runtime instead.
+                windows::apply_transparent_background(web, cx);
             }
-            // The bootstrap's native-vocabulary channel: the web face only
-            // consumes the readiness signal that starts the pump; the rest of
-            // the native shell's vocabulary is dropped so the buffer stays
-            // flat while this face owns the receiver.
-            spawn_bootstrap_readiness(runtime_events, window, cx);
+        }
+
+        // r7-webview T8: the pump→webview hop. Only the main face owns it —
+        // auxiliary faces receive the same projected events through the
+        // broadcast in `spawn_frontend_dispatch`.
+        if role.is_main() {
+            if let Some(runtime_events) = runtime_events {
+                let (hop_tx, hop_rx) = mpsc::unbounded_channel();
+                if event_pump::install_hop(hop_tx, hop_rx) {
+                    if let Some(hop_rx) = event_pump::take_hop_receiver() {
+                        spawn_frontend_dispatch(hop_rx, window, cx);
+                    }
+                    // The bootstrap's native-vocabulary channel: the web face
+                    // only consumes the readiness signal that starts the pump;
+                    // the rest of the native shell's vocabulary is dropped so
+                    // the buffer stays flat while this face owns the receiver.
+                    spawn_bootstrap_readiness(runtime_events, window, cx);
+                }
+            }
         }
 
         // r7-webview T8: push the window events the page subscribes to.
         let subscriptions = match web.as_ref() {
-            Some(web) => window_events::install(web, window, cx),
+            Some(web) => window_events::install(web, &label, window, cx),
             None => Vec::new(),
         };
 
         Self {
             web,
             failure,
+            role,
             _subscriptions: subscriptions,
             _view_events: view_event_tx,
         }
+    }
+
+    /// Which window role this face hosts (tests and command routing).
+    pub(crate) fn role(&self) -> &windows::WindowRole {
+        &self.role
     }
 }
 
@@ -130,21 +196,19 @@ impl Render for WebFace {
 }
 
 /// Drains the pump hop channel on the UI thread: every projected frontend
-/// event the page subscribed to is dispatched into the webview (`dtk:event`
-/// CustomEvents). Loop dies with the face entity.
+/// event the page subscribed to is dispatched into every live webview
+/// (`dtk:event` CustomEvents) — the Tauri `emit` broadcast semantics that the
+/// pet/card windows rely on once more than one face exists (r7 T17). Loop dies
+/// with the main face entity.
 fn spawn_frontend_dispatch(
-    web: Option<Entity<dtk_gpui::webview::DtkWebView>>,
     mut hop_rx: mpsc::UnboundedReceiver<event_pump::FrontendDelivery>,
     window: &Window,
     cx: &mut Context<WebFace>,
 ) {
-    let Some(web) = web else {
-        return;
-    };
     cx.spawn_in(window, async move |_this, cx| {
         while let Some((name, payload)) = hop_rx.recv().await {
             let alive = cx
-                .update(|_, cx| window_events::dispatch_to_face(Some(&web), &name, &payload, cx))
+                .update(|_, cx| windows::broadcast_event(&name, &payload, None, cx))
                 .is_ok();
             if !alive {
                 break;
@@ -170,6 +234,10 @@ fn spawn_bootstrap_readiness(
                 if let Some(handle) = crate::runtime::runtime_handle() {
                     event_pump::ensure_started(handle);
                 }
+                // r7 T17: the card windows restore once the product context is
+                // assembled (their pages call the card commands and share the
+                // same web host). The pet restores through its settings sync.
+                let _ = cx.update(|_, cx| desktop_cards::restore_visible_cards(cx));
             }
             let alive = cx
                 .update(|_, cx| this.update(cx, |_, _| ()).is_ok())

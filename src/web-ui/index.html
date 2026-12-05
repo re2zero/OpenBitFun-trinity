@@ -473,6 +473,7 @@
         var params = new URLSearchParams(window.location.search);
         var isPetWindow = params.get('openbitfunWindow') === 'agent-companion';
         var isDesktopCardWindow = params.get('openbitfunWindow') === 'desktop-card';
+        var isSpotlightWindow = params.get('openbitfunWindow') === 'spotlight';
         var messages = window.__OPENBITFUN_RESOLVE_BOOTSTRAP_MESSAGES__();
         var locale = window.__OPENBITFUN_RESOLVE_BOOTSTRAP_LOCALE__();
         var startupOverlay = document.getElementById('openbitfun-startup-overlay');
@@ -492,8 +493,12 @@
           return;
         }
 
-        if (isDesktopCardWindow) {
-          document.body.classList.add('openbitfun-desktop-card-preload-body');
+        if (isDesktopCardWindow || isSpotlightWindow) {
+          document.body.classList.add(
+            isDesktopCardWindow
+              ? 'openbitfun-desktop-card-preload-body'
+              : 'openbitfun-spotlight-preload-body',
+          );
           if (startupOverlay) startupOverlay.remove();
           if (startupRoot) startupRoot.removeAttribute('data-startup-stage');
           return;

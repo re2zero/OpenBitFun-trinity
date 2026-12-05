@@ -7,6 +7,11 @@
 //! contracts). Payloads carry the Tauri shapes (physical pixels); the
 //! dedup key is physical too, so a pure scale change does not read as a
 //! resize.
+//!
+//! r7 T17: with several windows alive the same event name would carry every
+//! window's bounds to every page, so auxiliary faces append their label
+//! (`window:resized:agent-companion-pet`); the main face keeps the plain
+//! names and the `window.ts` shim derives the same suffix from its own label.
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{Context, Entity, Pixels, Size, Subscription, Window, WindowBounds};
@@ -104,10 +109,23 @@ fn bounds_key(bounds: WindowBounds, scale_factor: f32) -> ((f64, f64), (f64, f64
 /// The returned subscriptions live with the face entity.
 pub(crate) fn install(
     web: &Entity<DtkWebView>,
+    label: &str,
     window: &mut Window,
     cx: &mut Context<WebFace>,
 ) -> Vec<Subscription> {
     let mut subscriptions = Vec::new();
+    let scoped = |name: &str| -> String {
+        if label == super::windows::MAIN_LABEL {
+            name.to_string()
+        } else {
+            format!("{name}:{label}")
+        }
+    };
+    let resize_event = scoped("window:resized");
+    let moved_event = scoped("window:moved");
+    let focus_event = scoped("window:focus");
+    let scale_event = scoped("window:scale");
+    let theme_event = scoped("window:theme");
 
     // Resize + move share one bounds observer, deduped per axis.
     let last_bounds = std::cell::Cell::new(None::<((f64, f64), (f64, f64))>);
@@ -116,7 +134,12 @@ pub(crate) fn install(
         let key = bounds_key(window.window_bounds(), scale_factor);
         let web = this.web.clone();
         for (name, payload) in bounds_pushes(last_bounds.get(), key.0, key.1) {
-            dispatch_to_face(web.as_ref(), name, &payload, cx);
+            let event = if name == "window:resized" {
+                &resize_event
+            } else {
+                &moved_event
+            };
+            dispatch_to_face(web.as_ref(), event, &payload, cx);
         }
         last_bounds.set(Some(key));
     }));
@@ -127,7 +150,7 @@ pub(crate) fn install(
             let web = this.web.clone();
             dispatch_to_face(
                 web.as_ref(),
-                "window:focus",
+                &focus_event,
                 &json!({ "focused": window.is_window_active() }),
                 cx,
             );
@@ -146,7 +169,12 @@ pub(crate) fn install(
             let dark = cx.theme().mode.is_dark();
             let physical = physical_size_tuple(window.viewport_size(), window.scale_factor());
             for (name, payload) in appearance_pushes(last_appearance.get(), scale, dark, physical) {
-                dispatch_to_face(Some(&web), name, &payload, cx);
+                let event = if name == "window:scale" {
+                    &scale_event
+                } else {
+                    &theme_event
+                };
+                dispatch_to_face(Some(&web), event, &payload, cx);
             }
             last_appearance.set(Some((scale, dark)));
         }

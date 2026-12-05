@@ -24,3 +24,21 @@ Removal condition: upstream `lb-wry` publishes a release with a ranged
 webkit2gtk requirement (or `gpui-webview` rebases onto the upstream wry
 train, as 0.12.0 does with wry 0.57); the workspace then drops this vendored
 copy and the `[patch.crates-io]` entry in favor of the plain crate.
+
+# Adopted-window teardown order (r7-webview T17)
+
+`X11Data::drop` destroyed the X window before closing the GTK window. For the
+adopted-window path (`is_child == false`, the path the GPUI webview host uses),
+`x11_window` is the host application's own window: destroying it underneath the
+live GDK wrapper makes GDK treat the follow-up geometry work as a fatal X
+error (`BadWindow`) when the host keeps running, and leaks a double destroy
+when the host later tears the window down. The drop now closes the GTK window
+first and only destroys the X window when this layer created it as a child
+window.
+
+No engine rendering, navigation, IPC or feature behavior changes; only the
+native teardown order.
+
+Removal condition: upstream lb-wry closes the GTK window before destroying the
+X window (or stops adopting the host window), at which point this hunk goes
+away with the webkit pin relaxation above.

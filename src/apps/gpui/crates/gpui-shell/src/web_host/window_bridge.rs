@@ -1,40 +1,17 @@
 //! r7-webview T7: the window bridge between the web face IPC surface and the
 //! real GPUI window — DPI, bounds, monitor facts and window controls.
 //!
-//! The IPC hook runs with `&mut App`, so the face stores its
-//! [`AnyWindowHandle`] at mount and every `window.*` request routes through
-//! [`with_window`]. Pixels in GPUI are logical; the frontend contract (Tauri
-//! shape) is physical, so every fact crosses the boundary scaled.
+//! r7 T17 moved the window-handle lookup to the multi-window registry
+//! ([`super::windows`]): every face registers its own handle under its label,
+//! so `window.*` requests resolve against the requesting window instead of a
+//! process-wide "main" handle. This module keeps the pure conversions and the
+//! main-window close semantics.
+//!
+//! Pixels in GPUI are logical; the frontend contract (Tauri shape) is
+//! physical, so every fact crosses the boundary scaled.
 
-use std::sync::RwLock;
-
-use gpui_kit::{AnyWindowHandle, App, Pixels, Point, ResizeEdge, Size, Window};
+use gpui_kit::{App, Pixels, Point, ResizeEdge, Size, Window};
 use serde_json::{json, Value};
-
-/// The web face's main window. Stored at mount, before the webview bridge can
-/// deliver any request.
-fn web_window() -> &'static RwLock<Option<AnyWindowHandle>> {
-    static WEB_WINDOW: std::sync::OnceLock<RwLock<Option<AnyWindowHandle>>> =
-        std::sync::OnceLock::new();
-    WEB_WINDOW.get_or_init(|| RwLock::new(None))
-}
-
-pub(crate) fn store_window_handle(window: &Window) {
-    if let Ok(mut guard) = web_window().write() {
-        *guard = Some(window.window_handle());
-    }
-}
-
-/// Runs `f` with the face window; `None` means the window is gone (closed) or
-/// not mounted yet — the bridge answers the visible error path. The root view
-/// argument is swallowed; the IPC surface only needs the window and app.
-pub(crate) fn with_window<R>(
-    cx: &mut App,
-    f: impl FnOnce(&mut Window, &mut App) -> R,
-) -> Option<R> {
-    let handle = web_window().read().ok().and_then(|guard| *guard)?;
-    handle.update(cx, |_view, window, cx| f(window, cx)).ok()
-}
 
 /// GPUI logical size → Tauri physical pixels.
 pub(crate) fn physical_size(size: Size<Pixels>, scale_factor: f32) -> Value {
@@ -74,12 +51,31 @@ pub(crate) fn resize_edge(direction: Option<&str>) -> ResizeEdge {
 
 /// What the host should do when the page asks to close the window: the shell
 /// mirrors the shared close-button setting, so the face follows it too.
-pub(crate) fn close_requested(window: &Window, cx: &App) {
+///
+/// r7 T17: when auxiliary webview windows (pet/cards/spotlight) are alive, they
+/// are closed first and the quit is deferred one foreground turn. Destroying a
+/// foreign GTK webview window in the same turn as the main X window made GTK
+/// `ConfigureWindow` a destroyed window (fatal `BadWindow`); giving the aux
+/// teardown its own turn keeps the quit path clean.
+pub(crate) fn close_requested(window: &Window, cx: &mut App) {
     if crate::shell::close_button_quits() {
         // The web face owns no terminal PTYs yet (the native terminal dock is
         // retired with the native pages and returns in r7 T13 through the
         // migrated terminal domain), so the quit path is direct instead of
         // going through the shell's pump.
+        if super::windows::close_aux_windows(cx) {
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                cx.update(|cx| {
+                    gpui_host::diagnostics::mark_clean_shutdown("web_face_close");
+                    cx.quit();
+                });
+            })
+            .detach();
+            return;
+        }
         gpui_host::diagnostics::mark_clean_shutdown("web_face_close");
         cx.quit();
     } else {
