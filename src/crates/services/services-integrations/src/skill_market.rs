@@ -7,7 +7,6 @@
 //! market without a second client).
 
 use regex::Regex;
-use reqwest::Client;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::RwLock;
@@ -63,7 +62,7 @@ pub async fn fetch_skills_sh(
     let endpoint = format!("{}/api/search", base_url);
 
     openbitfun_services_core::tls_provider::ensure_ring_crypto_provider();
-    let client = Client::builder()
+    let client = crate::reqwest_client_builder()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|_| "Failed to initialize marketplace client")?;
@@ -130,7 +129,7 @@ fn market_description_cache() -> &'static RwLock<HashMap<String, String>> {
 }
 
 async fn fill_market_descriptions(
-    client: &Client,
+    client: &reqwest::Client,
     base_url: &str,
     items: &mut [SkillMarketRecord],
 ) {
@@ -204,7 +203,7 @@ async fn fill_market_descriptions(
     }
 }
 
-async fn fetch_description_from_skill_page(client: &Client, page_url: &str) -> Option<String> {
+async fn fetch_description_from_skill_page(client: &reqwest::Client, page_url: &str) -> Option<String> {
     let response = timeout(
         Duration::from_secs(MAX_DESCRIPTION_FETCH_TIMEOUT_SECS),
         client.get(page_url).send(),

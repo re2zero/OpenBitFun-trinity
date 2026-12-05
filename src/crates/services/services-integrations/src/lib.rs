@@ -12,6 +12,7 @@
     feature = "remote-connect",
     feature = "review-platform",
     feature = "speech",
+    feature = "skill-market",
     feature = "skillhub",
     feature = "web-tools",
 ))]

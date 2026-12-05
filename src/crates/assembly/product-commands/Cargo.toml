@@ -44,6 +44,7 @@ openbitfun-core = { path = "../core", features = [
     "file-watch",
     "decision-model-credentials",
     "web-tools",
+    "scheduled-jobs",
 ] }
 openbitfun-core-types = { path = "../../contracts/core-types" }
 openbitfun-product-domains = { path = "../../contracts/product-domains" }

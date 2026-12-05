@@ -1,102 +1,41 @@
-use log::{error, info};
-use openbitfun_core::agentic::insights::{InsightsReport, InsightsReportMeta, InsightsService};
-use serde::Deserialize;
+//! Insights API (r7 T16 thin shell).
+//!
+//! The command bodies live in `openbitfun-product-commands::commands::insights`
+//! so the desktop and the GPUI web host share one projection of the core
+//! `InsightsService`. The re-exports keep the existing `api::insights_api::*`
+//! paths and the Tauri registration unchanged.
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GenerateInsightsRequest {
-    pub days: Option<u32>,
-    pub model_id: Option<String>,
-    pub generation_id: Option<String>,
-}
+use openbitfun_core::agentic::insights::{InsightsReport, InsightsReportMeta};
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoadInsightsReportRequest {
-    pub path: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CancelInsightsRequest {
-    pub generation_id: Option<String>,
-}
+pub use openbitfun_product_commands::commands::insights::{
+    CancelInsightsRequest, GenerateInsightsRequest, LoadInsightsReportRequest,
+};
 
 #[tauri::command]
 pub async fn generate_insights(request: GenerateInsightsRequest) -> Result<InsightsReport, String> {
-    let days = request.days.unwrap_or(30);
-    let model_id = request.model_id;
-    info!(
-        "Generating insights for the last {} days with model selector {:?}",
-        days, model_id
-    );
-
-    InsightsService::generate(days, model_id, request.generation_id)
-        .await
-        .map_err(|e| {
-            error!("Failed to generate insights: {}", e);
-            format!("Failed to generate insights: {}", e)
-        })
+    openbitfun_product_commands::commands::insights::generate_insights(request).await
 }
 
 #[tauri::command]
 pub async fn get_latest_insights() -> Result<Vec<InsightsReportMeta>, String> {
-    InsightsService::load_latest_reports().await.map_err(|e| {
-        error!("Failed to load latest insights: {}", e);
-        format!("Failed to load latest insights: {}", e)
-    })
+    openbitfun_product_commands::commands::insights::get_latest_insights().await
 }
 
 #[tauri::command]
 pub async fn load_insights_report(
     request: LoadInsightsReportRequest,
 ) -> Result<InsightsReport, String> {
-    InsightsService::load_report(&request.path)
-        .await
-        .map_err(|e| {
-            error!("Failed to load insights report: {}", e);
-            format!("Failed to load insights report: {}", e)
-        })
+    openbitfun_product_commands::commands::insights::load_insights_report(request).await
 }
 
 #[tauri::command]
 pub async fn has_insights_data(request: GenerateInsightsRequest) -> Result<bool, String> {
-    let days = request.days.unwrap_or(30);
-    InsightsService::has_data(days).await.map_err(|e| {
-        error!("Failed to check insights data: {}", e);
-        format!("Failed to check insights data: {}", e)
-    })
+    openbitfun_product_commands::commands::insights::has_insights_data(request).await
 }
 
 #[tauri::command]
 pub async fn cancel_insights_generation(
     request: Option<CancelInsightsRequest>,
 ) -> Result<(), String> {
-    let generation_id = request.and_then(|request| request.generation_id);
-    InsightsService::cancel(generation_id.as_deref())
-        .await
-        .map_err(|e| {
-            error!("Failed to cancel insights generation: {}", e);
-            e
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn accepts_legacy_generation_requests_and_correlated_requests() {
-        let legacy: GenerateInsightsRequest =
-            serde_json::from_value(serde_json::json!({ "days": 7, "modelId": "primary" })).unwrap();
-        assert_eq!(legacy.days, Some(7));
-        assert_eq!(legacy.model_id.as_deref(), Some("primary"));
-        assert_eq!(legacy.generation_id, None);
-
-        let current: GenerateInsightsRequest =
-            serde_json::from_value(serde_json::json!({ "generationId": "run-new" })).unwrap();
-        let cancel: CancelInsightsRequest =
-            serde_json::from_value(serde_json::json!({ "generationId": "run-new" })).unwrap();
-        assert_eq!(current.generation_id, cancel.generation_id);
-    }
+    openbitfun_product_commands::commands::insights::cancel_insights_generation(request).await
 }

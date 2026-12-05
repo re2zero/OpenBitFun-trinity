@@ -29,6 +29,7 @@ pub mod event_pump;
 pub mod ipc;
 pub mod product_control;
 pub mod seams;
+pub mod session_commands;
 pub mod window_bridge;
 pub mod window_commands;
 pub mod window_events;

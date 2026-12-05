@@ -29,8 +29,8 @@ use openbitfun_core::service::config::ConfigService;
 use openbitfun_core::service::workspace::manager::WorkspaceInfo;
 use openbitfun_core::service::workspace::WorkspaceService;
 use openbitfun_product_commands::commands::{
-    agents, config, files, git, i18n, mcp, permissions, session, settings, skills, terminal,
-    workspace,
+    agents, config, cron, files, git, i18n, insights, mcp, permissions, session, settings, skills,
+    terminal, workspace,
 };
 use openbitfun_product_commands::dto::WorkspaceKindDto;
 use openbitfun_product_commands::runtime::{DesktopRuntimeContext, DesktopSessionHostEffects};
@@ -117,19 +117,19 @@ pub(crate) fn block_on<F: Future>(future: F) -> Result<F::Output, String> {
 
 /// The request payload of one `invoke {cmd, args}` call. Product service APIs
 /// send `{ request: ... }`; a bare payload is accepted too.
-fn request(args: &Value) -> &Value {
+pub(crate) fn request(args: &Value) -> &Value {
     match args.get("request") {
         Some(value) if !value.is_null() => value,
         _ => args,
     }
 }
 
-fn parse<T: DeserializeOwned>(cmd: &str, value: &Value) -> Result<T, String> {
+pub(crate) fn parse<T: DeserializeOwned>(cmd: &str, value: &Value) -> Result<T, String> {
     serde_json::from_value(value.clone())
         .map_err(|error| format!("{cmd}: invalid request: {error}"))
 }
 
-fn to_json<T: Serialize>(cmd: &str, value: T) -> Result<Value, String> {
+pub(crate) fn to_json<T: Serialize>(cmd: &str, value: T) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|error| format!("{cmd}: serialization failed: {error}"))
 }
 
@@ -231,6 +231,19 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         "get_session_permission_mode" => Some(get_session_permission_mode(args)),
         "get_session_model_target" => Some(get_session_model_target(args)),
         "manage_dialog_queue" => Some(manage_dialog_queue(args)),
+        // Insights domain (T16): the core InsightsService (same reports the
+        // desktop insights page reads and writes).
+        "generate_insights" => Some(insights_generate(args)),
+        "get_latest_insights" => Some(insights_latest()),
+        "load_insights_report" => Some(insights_load_report(args)),
+        "has_insights_data" => Some(insights_has_data(args)),
+        "cancel_insights_generation" => Some(insights_cancel(args)),
+        // Scheduled jobs / task board (T16): the host's core CronService.
+        "list_cron_jobs" => Some(cron_list(args)),
+        "create_cron_job" => Some(cron_create(args)),
+        "update_cron_job" => Some(cron_update(args)),
+        "delete_cron_job" => Some(cron_delete(args)),
+        "notify_cron_host_ready" => Some(cron_host_ready()),
         // Permission mailbox.
         "list_pending_permission_requests" => Some(list_pending_permission_requests()),
         "respond_permission" => Some(respond_permission(args)),
@@ -619,6 +632,31 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         "get_model_configs" => Some(agents_model_configs()),
         "get_available_modes" => Some(agents_available_modes(args)),
         "get_default_review_team_definition" => Some(agents_review_team_definition()),
+        // T16 explicit unsupported surface (visible degradation, not a fake
+        // empty answer): detached dispatch needs the SSH transport this host
+        // does not own yet (M3 T20), account/remote-connect need the relay
+        // host, the update install surface is an M4 release form, and the
+        // diagnostics bundle builder is desktop-only.
+        other
+            if other.starts_with("dispatch_")
+                || other.starts_with("account_")
+                || other.starts_with("remote_connect_")
+                || matches!(
+                    other,
+                    "check_for_updates"
+                        | "cancel_app_update_download"
+                        | "download_update"
+                        | "get_pending_update"
+                        | "install_pending_update"
+                        | "install_update"
+                        | "export_diagnostics_bundle"
+                ) =>
+        {
+            Some(Err(format!(
+                "{other} is not available on the gpui webview host yet"
+            )))
+        }
+        "get_app_version" => Some(to_json("get_app_version", env!("CARGO_PKG_VERSION"))),
         _ => None,
     }
 }
@@ -2062,6 +2100,89 @@ pub(crate) fn web_external_sources_hook(
     })
 }
 
+// ---------------------------------------------------------------------------
+// insights domain (T16)
+// ---------------------------------------------------------------------------
+
+fn insights_generate(args: &Value) -> Result<Value, String> {
+    let request: insights::GenerateInsightsRequest = parse("generate_insights", request(args))?;
+    let report = block_on(insights::generate_insights(request))??;
+    to_json("generate_insights", report)
+}
+
+fn insights_latest() -> Result<Value, String> {
+    let reports = block_on(insights::get_latest_insights())??;
+    to_json("get_latest_insights", reports)
+}
+
+fn insights_load_report(args: &Value) -> Result<Value, String> {
+    let request: insights::LoadInsightsReportRequest =
+        parse("load_insights_report", request(args))?;
+    let report = block_on(insights::load_insights_report(request))??;
+    to_json("load_insights_report", report)
+}
+
+fn insights_has_data(args: &Value) -> Result<Value, String> {
+    let request: insights::GenerateInsightsRequest = parse("has_insights_data", request(args))?;
+    let has_data = block_on(insights::has_insights_data(request))??;
+    to_json("has_insights_data", has_data)
+}
+
+fn insights_cancel(args: &Value) -> Result<Value, String> {
+    let payload = request(args);
+    let request = if payload.is_null() {
+        None
+    } else {
+        Some(parse::<insights::CancelInsightsRequest>(
+            "cancel_insights_generation",
+            payload,
+        )?)
+    };
+    block_on(insights::cancel_insights_generation(request))??;
+    Ok(Value::Null)
+}
+
+// ---------------------------------------------------------------------------
+// scheduled jobs domain (T16)
+// ---------------------------------------------------------------------------
+
+fn cron_services() -> Result<cron::CronCommandServices, String> {
+    let context = require_context()?;
+    Ok(cron::CronCommandServices::new(
+        context.workspace_service.clone(),
+    ))
+}
+
+fn cron_list(args: &Value) -> Result<Value, String> {
+    let request: cron::ListCronJobsRequest = parse("list_cron_jobs", request(args))?;
+    let jobs = block_on(cron::list_cron_jobs(&cron_services()?, request))??;
+    to_json("list_cron_jobs", jobs)
+}
+
+fn cron_create(args: &Value) -> Result<Value, String> {
+    let request: openbitfun_core::service::cron::CreateCronJobRequest =
+        parse("create_cron_job", request(args))?;
+    let job = block_on(cron::create_cron_job(request))??;
+    to_json("create_cron_job", job)
+}
+
+fn cron_update(args: &Value) -> Result<Value, String> {
+    let request: cron::UpdateCronJobCommandRequest = parse("update_cron_job", request(args))?;
+    let job = block_on(cron::update_cron_job(request))??;
+    to_json("update_cron_job", job)
+}
+
+fn cron_delete(args: &Value) -> Result<Value, String> {
+    let request: cron::DeleteCronJobRequest = parse("delete_cron_job", request(args))?;
+    let deleted = block_on(cron::delete_cron_job(request))??;
+    to_json("delete_cron_job", deleted)
+}
+
+fn cron_host_ready() -> Result<Value, String> {
+    block_on(cron::notify_cron_host_ready())??;
+    Ok(Value::Null)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2078,8 +2199,12 @@ mod tests {
 
     #[test]
     fn dispatch_keeps_out_of_other_domains() {
-        // A command owned by a later (T16+) domain stays unhandled here.
-        assert!(dispatch("generate_insights", &Value::Null).is_none());
+        // A command owned by a later (M3) domain stays unhandled here.
+        assert!(dispatch("browser_webview_create", &Value::Null).is_none());
+        // T16 domains are handled (the request/context error path answers,
+        // never the bridge's unhandled path).
+        assert!(dispatch("get_latest_insights", &Value::Null).is_some());
+        assert!(dispatch("list_cron_jobs", &Value::Null).is_some());
         // A wired command without an assembled context answers the handled
         // error path instead of falling through (visible degradation, not a
         // fallback).
@@ -2289,6 +2414,36 @@ mod tests {
         // context.
         assert!(matches!(
             dispatch("get_default_review_team_definition", &Value::Null),
+            Some(Ok(_))
+        ));
+    }
+
+    #[test]
+    fn t16_domains_answer_the_visible_unsupported_path() {
+        // Detached dispatch, account/remote-connect and the update installer
+        // are handled with a specific error instead of a fake empty answer.
+        for cmd in [
+            "dispatch_submit",
+            "dispatch_query",
+            "dispatch_list_jobs",
+            "account_status",
+            "account_github_start",
+            "remote_connect_status",
+            "check_for_updates",
+            "install_pending_update",
+            "export_diagnostics_bundle",
+        ] {
+            match dispatch(cmd, &Value::Null) {
+                Some(Err(message)) => assert!(
+                    message.contains("not available on the gpui webview host"),
+                    "{cmd}: {message}"
+                ),
+                other => panic!("{cmd} should degrade loudly, got {other:?}"),
+            }
+        }
+        // The app version is a real fact and answers without a context.
+        assert!(matches!(
+            dispatch("get_app_version", &Value::Null),
             Some(Ok(_))
         ));
     }

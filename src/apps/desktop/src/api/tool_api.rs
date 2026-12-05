@@ -217,43 +217,22 @@ fn ensure_workspace_requirement(
 
 #[tauri::command]
 pub async fn get_all_tools_info() -> Result<Vec<ToolInfo>, String> {
-    let tools = get_all_tools().await;
-
-    let mut tool_infos = Vec::new();
-
-    for tool in tools {
-        tool_infos.push(build_tool_info(&tool).await);
-    }
-
-    Ok(tool_infos)
+    openbitfun_product_commands::commands::tools::get_all_tools_info().await
 }
 
 #[tauri::command]
 pub async fn get_readonly_tools_info() -> Result<Vec<ToolInfo>, String> {
-    let tools = get_readonly_tools()
-        .await
-        .map_err(|e| format!("Failed to get readonly tools: {}", e))?;
-
-    let mut tool_infos = Vec::new();
-
-    for tool in tools {
-        tool_infos.push(build_tool_info(&tool).await);
-    }
-
-    Ok(tool_infos)
+    openbitfun_product_commands::commands::tools::get_readonly_tools_info().await
 }
 
 #[tauri::command]
 pub async fn get_tool_info(request: GetToolInfoRequest) -> Result<Option<ToolInfo>, String> {
-    let tools = get_all_tools().await;
-
-    for tool in tools {
-        if tool.name() == request.tool_name {
-            return Ok(Some(build_tool_info(&tool).await));
-        }
-    }
-
-    Ok(None)
+    openbitfun_product_commands::commands::tools::get_tool_info(
+        openbitfun_product_commands::commands::tools::GetToolInfoRequest {
+            tool_name: request.tool_name,
+        },
+    )
+    .await
 }
 
 #[tauri::command]

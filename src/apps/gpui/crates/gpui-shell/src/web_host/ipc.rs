@@ -511,6 +511,18 @@ fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
             }
         };
     }
+    // r7 T16: session management, goal/memory mode, tool catalog and the
+    // memory store project onto the same neutral application the T9 session
+    // loop uses.
+    if let Some(outcome) = super::session_commands::dispatch(cmd, args) {
+        return match outcome {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
+                None
+            }
+        };
+    }
     if cmd.starts_with("plugin:") || cmd == "send_system_notification" {
         if let Some(value) = super::seams::dispatch(cmd, args, cx) {
             return Some(value);
@@ -526,7 +538,6 @@ fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
             Some(json!([]))
         }
         "miniapp_presentation" => Some(json!({ "ok": false, "reason": "gpui-webview host" })),
-        "dispatch_list_jobs" => Some(json!([])),
         // r7-webview T8: start the permission event forwarding (the desktop
         // `subscribe_permission_requests` contract); the pump answers through
         // `permission://event` pushes.
@@ -550,7 +561,6 @@ fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
             "enabled": false,
             "reason": "gpui-webview host"
         })),
-        "account_github_info" => Some(Value::Null),
         "get_version" | "app.getVersion" => Some(json!(env!("CARGO_PKG_VERSION"))),
         "update_app_status" => Some(Value::Null),
         other => {

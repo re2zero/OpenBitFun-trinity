@@ -10,13 +10,16 @@
 pub mod agents;
 pub mod appearance;
 pub mod config;
+pub mod cron;
 pub mod files;
 pub mod git;
 pub mod i18n;
+pub mod insights;
 pub mod mcp;
 pub mod permissions;
 pub mod session;
 pub mod settings;
 pub mod skills;
 pub mod terminal;
+pub mod tools;
 pub mod workspace;

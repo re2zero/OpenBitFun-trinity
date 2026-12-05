@@ -19,7 +19,9 @@ use openbitfun_agent_runtime::sdk::{
     SessionInteractionSnapshot,
 };
 use openbitfun_core::agentic::coordination::{ConversationCoordinator, DialogScheduler};
-use openbitfun_core::agentic::core::{ProcessingPhase, Session, SessionConfig, SessionState};
+use openbitfun_core::agentic::core::{
+    ProcessingPhase, Session, SessionConfig, SessionState, SessionSummary,
+};
 use openbitfun_core::agentic::persistence::{SessionBranchResult, SessionMetadataPage};
 use openbitfun_core::agentic::session::SessionViewRestoreTiming;
 use openbitfun_core::product_runtime::{CoreAgentRuntimeCompatibility, CoreProductAgentRuntime};
@@ -114,6 +116,15 @@ pub enum DesktopSessionApplicationError {
 }
 
 pub type DesktopSessionApplicationResult<T> = Result<T, DesktopSessionApplicationError>;
+
+/// Wire projection: hosts answer command errors as plain strings (the Tauri
+/// and GPUI IPC contracts both carry a string error), so `?` on an
+/// application result inside a host wrapper must not need a manual map.
+impl From<DesktopSessionApplicationError> for String {
+    fn from(error: DesktopSessionApplicationError) -> Self {
+        error.to_string()
+    }
+}
 
 fn desktop_core_session_error(error: OpenBitFunError) -> DesktopSessionApplicationError {
     match error {
@@ -507,6 +518,23 @@ impl DesktopSessionApplication {
                 .get_or_insert_with(|| scope.workspace_id.clone());
         }
         Ok(records)
+    }
+
+    /// List the sessions the runtime coordinator currently owns for the
+    /// resolved workspace storage (`list_sessions`). Unlike the persisted
+    /// catalog this carries the live session state the frontend uses to mark
+    /// busy sessions.
+    pub async fn list_runtime_sessions(
+        &self,
+        request: DesktopSessionScopeRequest,
+    ) -> DesktopSessionApplicationResult<Vec<SessionSummary>> {
+        let scope = self.resolved_scope(request).await?;
+        self.ensure_runtime_ownership(&scope)?;
+        let storage_path = self.storage_path(&scope);
+        self.coordinator
+            .list_sessions(&storage_path)
+            .await
+            .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))
     }
 
     pub async fn list_persisted_sessions_page(
@@ -1151,6 +1179,234 @@ impl DesktopSessionApplication {
             .await
             .map_err(desktop_core_session_error)?;
         Ok(DesktopSessionWithTurnsRestore { session, turns })
+    }
+
+    /// Set (or clear) one session's permission mode and return the applied
+    /// projection. An optional `turn_id` also clears that turn's ephemeral
+    /// override. Desktop and the web host share this projection so the
+    /// composer's permission switch behaves the same in both.
+    pub async fn set_session_permission_mode(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+        mode: Option<openbitfun_runtime_ports::PermissionMode>,
+        turn_id: Option<String>,
+        include_internal: bool,
+    ) -> DesktopSessionApplicationResult<(
+        Option<openbitfun_runtime_ports::PermissionMode>,
+        Option<openbitfun_runtime_ports::PermissionMode>,
+        Option<String>,
+    )> {
+        if request.workspace_id.is_some() || !request.workspace_path.trim().is_empty() {
+            self.ensure_session_loaded(request, session_id, include_internal)
+                .await?;
+        }
+        let session_manager = self.coordinator.get_session_manager();
+        session_manager
+            .update_session_permission_mode(session_id, mode)
+            .await
+            .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))?;
+        let requested_turn_id = turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        if let Some(turn_id) = requested_turn_id.as_deref() {
+            session_manager.clear_active_turn_permission_mode(session_id, turn_id);
+        }
+        let active_turn_id = requested_turn_id.and_then(|turn_id| {
+            session_manager
+                .get_session(session_id)
+                .filter(|session| {
+                    matches!(
+                        &session.state,
+                        SessionState::Processing { current_turn_id, .. } if current_turn_id == &turn_id
+                    )
+                })
+                .map(|_| turn_id)
+        });
+        Ok((
+            session_manager.session_permission_mode(session_id),
+            active_turn_id.as_deref().and_then(|turn_id| {
+                session_manager.active_turn_permission_mode(session_id, turn_id)
+            }),
+            active_turn_id,
+        ))
+    }
+
+    /// Resolve the storage path a thread goal or memory-mode write lands in.
+    /// Mirrors the desktop boundary: an already-bound session keeps its own
+    /// storage, otherwise the caller's scope decides.
+    async fn resolve_goal_storage_path(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+    ) -> Result<PathBuf, String> {
+        if let Some(storage_path) = self
+            .coordinator
+            .get_session_manager()
+            .resolve_session_workspace_binding(session_id)
+            .await
+            .map(|binding| binding.session_storage_dir())
+        {
+            return Ok(storage_path);
+        }
+        if let Some(workspace_path) = self
+            .coordinator
+            .get_session_manager()
+            .get_session(session_id)
+            .and_then(|session| session.config.workspace_path.clone())
+        {
+            return Ok(PathBuf::from(workspace_path));
+        }
+        let scope = self
+            .resolved_scope(request)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(self.storage_path(&scope))
+    }
+
+    /// Make sure the session is loaded and return its workspace path (the
+    /// desktop thread-goal write path).
+    async fn ensure_goal_workspace_path(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+    ) -> Result<PathBuf, String> {
+        if self
+            .coordinator
+            .get_session_manager()
+            .get_session(session_id)
+            .is_none()
+        {
+            let scope = self
+                .resolved_scope(request)
+                .await
+                .map_err(|error| error.to_string())?;
+            let effective = self.storage_path(&scope);
+            self.coordinator
+                .restore_session_from_storage_path(&effective, session_id)
+                .await
+                .map_err(|error| {
+                    format!("Failed to restore session before thread goal access: {error}")
+                })?;
+        }
+        self.coordinator
+            .get_session_manager()
+            .get_session(session_id)
+            .and_then(|session| session.config.workspace_path.clone())
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("Session workspace_path is missing: {session_id}"))
+    }
+
+    /// Read one session's thread goal (goal mode).
+    pub async fn get_session_thread_goal(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+    ) -> Result<Option<openbitfun_core::agentic::goal_mode::ThreadGoal>, String> {
+        let storage_path = self.resolve_goal_storage_path(request, session_id).await?;
+        self.coordinator
+            .get_thread_goal(session_id, storage_path.as_path())
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Activate goal mode for a session with the user's objective hint.
+    pub async fn activate_session_goal(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+        user_hint: Option<String>,
+    ) -> Result<openbitfun_core::agentic::goal_mode::ThreadGoal, String> {
+        if self
+            .coordinator
+            .get_session_manager()
+            .get_session(session_id)
+            .is_none()
+        {
+            let scope = self
+                .resolved_scope(request)
+                .await
+                .map_err(|error| error.to_string())?;
+            let effective = self.storage_path(&scope);
+            self.coordinator
+                .restore_session_from_storage_path(&effective, session_id)
+                .await
+                .map_err(|error| {
+                    format!("Failed to restore session before activating goal mode: {error}")
+                })?;
+        }
+        let user_hint = user_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        self.coordinator
+            .activate_session_goal(session_id.to_string(), user_hint)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Clear one session's thread goal (goal mode).
+    pub async fn clear_session_thread_goal(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+    ) -> Result<(), String> {
+        let workspace_path = self.ensure_goal_workspace_path(request, session_id).await?;
+        self.coordinator
+            .clear_thread_goal(session_id, workspace_path.as_path())
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Move one session's thread goal to a new status.
+    pub async fn set_session_thread_goal_status(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+        status: openbitfun_core::agentic::goal_mode::ThreadGoalStatus,
+    ) -> Result<openbitfun_core::agentic::goal_mode::ThreadGoal, String> {
+        let workspace_path = self.ensure_goal_workspace_path(request, session_id).await?;
+        self.coordinator
+            .set_thread_goal_status(session_id, workspace_path.as_path(), status)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Replace one session's thread-goal objective.
+    pub async fn update_session_thread_goal_objective(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+        objective: String,
+    ) -> Result<openbitfun_core::agentic::goal_mode::ThreadGoal, String> {
+        let workspace_path = self.ensure_goal_workspace_path(request, session_id).await?;
+        self.coordinator
+            .update_thread_goal_objective(session_id, workspace_path.as_path(), objective)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Persist one session's memory mode (`enabled`/`disabled`).
+    pub async fn set_session_memory_mode(
+        &self,
+        request: DesktopSessionScopeRequest,
+        session_id: &str,
+        mode: openbitfun_core::service::session::SessionMemoryMode,
+    ) -> Result<(), String> {
+        let session_manager = self.coordinator.get_session_manager();
+        if session_manager.get_session(session_id).is_some() {
+            self.coordinator
+                .ensure_session_runtime_ownership(session_id, None)
+                .map_err(|error| error.to_string())?;
+        }
+        let storage_path = self.resolve_goal_storage_path(request, session_id).await?;
+        session_manager
+            .set_session_memory_mode(&storage_path, session_id, mode)
+            .await
+            .map_err(|error| error.to_string())
     }
 }
 
