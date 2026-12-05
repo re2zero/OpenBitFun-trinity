@@ -3,11 +3,10 @@ name = "gpui-foundation"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
-description = "Leaf foundations of the OpenBitFun GPUI shell: i18n, theming, embedded assets, and the Ely bridge"
+description = "Leaf foundations of the OpenBitFun GPUI shell: i18n, theming, and embedded assets"
 
 [dependencies]
 gpui-kit = { workspace = true }
-ely-core = { workspace = true }
 openbitfun-core = { path = "../../../../../src/crates/assembly/core", features = [
     "i18n-runtime",
 ] }

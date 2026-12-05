@@ -5,7 +5,7 @@
 //! `openbitfun_gpui::<module>` path keeps working through the re-exports
 //! below.
 
-pub use gpui_foundation::{assets, ely_support, i18n, subagent_identity, theme, theme_openbitfun};
+pub use gpui_foundation::{assets, i18n, subagent_identity, theme, theme_openbitfun};
 pub use gpui_host::{cli, diagnostics, instance, storage, update};
 pub use gpui_shell::{
     acp, files, git, insights, manage, markdown, plugin_ui, runtime, search, settings,

@@ -336,18 +336,11 @@ rustls = { version = "0.23", default-features = false }
 # D20: single-dependency line on gpui-kit; its pinned gpui-pre (zed main
 # snapshot) carries x11/wayland/font-kit by default, so no platform features
 # are selected here.
-# gpui-ely era: 0.9.0 pins gpui-pre =0.3.11, which is also the pin the
-# vendored Ely component library tracks (its 0.3.0 line), so both share one
-# gpui graph.
-gpui-kit = "=0.9.0"
-
-# Ely component library (card/section structure primitives for the gpui-ely
-# redesign), consumed as a git dependency on the upstream repository's main
-# branch (ely-core 0.3.0 line, gpui-pre =0.3.11). Cargo.lock pins the revision;
-# `cargo update -p ely-core` moves it to a newer upstream main. The local path
-# form is retired (2026-11-06); see .relay/design/gpui-ely/README.md (local
-# design ledger) decisions DE1/DE3.
-ely-core = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components.git", branch = "main" }
+# r6-dtk: 0.11.0 pins gpui-pre =0.3.14. The component theme resolves the UI
+# and mono families against the installed system fonts, so the embedded fonts
+# of the retired Ely line leave no gap (D8: the font stack belongs to dtk-gpui
+# from T2 on).
+gpui-kit = "=0.11.0"
 
 [patch.crates-io]
 # Restore compatibility with Rust's never-type fallback in the Linux D-Bus calls.
