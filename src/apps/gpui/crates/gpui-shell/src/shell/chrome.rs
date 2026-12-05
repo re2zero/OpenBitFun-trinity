@@ -553,6 +553,36 @@ impl ShellWindow {
             // marker (the web's badge); its tooltip is the command.
             let startup_command = tab.startup_command.clone();
             let label_hover = startup_command.clone();
+            let select = div()
+                .id(SharedString::from(format!("terminal-tab-select-{index}")))
+                .cursor_pointer()
+                .max_w_32()
+                .truncate()
+                .text_xs()
+                .text_color(if active {
+                    cx.theme().foreground
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .on_click({
+                    let this = cx.entity();
+                    move |_, _, cx| {
+                        this.update(cx, |this, cx| this.select_terminal_tab(index, cx));
+                    }
+                })
+                .child(label);
+            // The startup command rides the DTK hover tooltip (T5): the tab
+            // label itself stays the hover target.
+            let select = match label_hover {
+                Some(command) => crate::dtk_controls::ShellTooltip::new(
+                    SharedString::from(format!("terminal-tab-tooltip-{index}")),
+                    command,
+                    select,
+                )
+                .target_height(20.0)
+                .into_any_element(),
+                None => select.into_any_element(),
+            };
             let mut tab_entry = div()
                 .flex()
                 .items_center()
@@ -568,32 +598,7 @@ impl ShellWindow {
                             .text_color(cx.theme().muted_foreground),
                     )
                 })
-                .child(
-                    div()
-                        .id(SharedString::from(format!("terminal-tab-select-{index}")))
-                        .cursor_pointer()
-                        .max_w_32()
-                        .truncate()
-                        .text_xs()
-                        .text_color(if active {
-                            cx.theme().foreground
-                        } else {
-                            cx.theme().muted_foreground
-                        })
-                        .when_some(label_hover, |this, command| {
-                            this.tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(command.clone())
-                                    .build(window, cx)
-                            })
-                        })
-                        .on_click({
-                            let this = cx.entity();
-                            move |_, _, cx| {
-                                this.update(cx, |this, cx| this.select_terminal_tab(index, cx));
-                            }
-                        })
-                        .child(label),
-                );
+                .child(select);
             // G-T2: reveal the tab's launch directory in the platform file
             // manager (the web's `reveal-directory` action; the pane tracks no
             // live cwd, so this is where the shell started the terminal).

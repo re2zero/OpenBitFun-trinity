@@ -4,6 +4,8 @@
 
 use super::*;
 
+use crate::dtk_controls::{ShellButton, line_edit};
+
 /// Opens the rename dialog for one session. The input entity lives on the
 /// shell (a dialog builder runs every frame and must not create state), and the
 /// dialog is dismissable: unlike a permission ask, a rename nobody answers
@@ -73,7 +75,7 @@ pub(super) fn open_rename_dialog(
         let text = i18n::current(cx);
         dialog
             .title(div().child(text.session_rename_title.clone()))
-            .child(div().w(px(360.)).child(Input::new(&input)))
+            .child(div().w(px(360.)).child(line_edit(&input, cx)))
             .footer(
                 div()
                     .flex()
@@ -81,13 +83,13 @@ pub(super) fn open_rename_dialog(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("rename-cancel")
+                        ShellButton::new("rename-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(cancel.clone()),
                     )
                     .child(
-                        Button::new("rename-confirm")
+                        ShellButton::new("rename-confirm")
                             .label(text.session_action_confirm.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(confirm.clone()),
@@ -203,7 +205,7 @@ pub(crate) fn open_the_host_case_dialog(
                                 label.clone()
                             }),
                     )
-                    .child(Input::new(input)),
+                    .child(line_edit(input, cx)),
             );
         }
         body = body.child(
@@ -225,13 +227,13 @@ pub(crate) fn open_the_host_case_dialog(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("the-host-open-case-cancel")
+                        ShellButton::new("the-host-open-case-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(cancel.clone()),
                     )
                     .child(
-                        Button::new("the-host-open-case-confirm")
+                        ShellButton::new("the-host-open-case-confirm")
                             .label(text.the_host_open_case.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(confirm.clone()),
@@ -314,7 +316,7 @@ pub(super) fn open_workspace_path_dialog(
         }
         dialog
             .title(div().child(text.workspace_open_project.clone()))
-            .child(body.child(Input::new(&input)))
+            .child(body.child(line_edit(&input, cx)))
             .footer(
                 div()
                     .flex()
@@ -322,13 +324,13 @@ pub(super) fn open_workspace_path_dialog(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("workspace-cancel")
+                        ShellButton::new("workspace-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(cancel.clone()),
                     )
                     .child(
-                        Button::new("workspace-confirm")
+                        ShellButton::new("workspace-confirm")
                             .label(text.workspace_open_project.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(confirm.clone()),
@@ -493,7 +495,7 @@ pub(super) fn open_new_project_dialog(
                             .text_color(cx.theme().muted_foreground)
                             .child(text.new_project_parent.clone()),
                     )
-                    .child(Input::new(&parent_input)),
+                    .child(line_edit(&parent_input, cx)),
             )
             .child(
                 div()
@@ -505,7 +507,7 @@ pub(super) fn open_new_project_dialog(
                             .text_color(cx.theme().muted_foreground)
                             .child(text.new_project_name.clone()),
                     )
-                    .child(Input::new(&name_input)),
+                    .child(line_edit(&name_input, cx)),
             );
         if let Some(preview) = preview {
             body = body.child(
@@ -532,13 +534,13 @@ pub(super) fn open_new_project_dialog(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("new-project-cancel")
+                        ShellButton::new("new-project-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(cancel.clone()),
                     )
                     .child(
-                        Button::new("new-project-confirm")
+                        ShellButton::new("new-project-confirm")
                             .label(text.new_project_create.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(confirm.clone()),
@@ -654,7 +656,7 @@ pub(super) fn open_export_dialog(
         let text = i18n::current(cx);
         dialog
             .title(div().child(text.export_title.clone()))
-            .child(div().w(px(420.)).child(Input::new(&input)))
+            .child(div().w(px(420.)).child(line_edit(&input, cx)))
             .footer(
                 div()
                     .flex()
@@ -662,13 +664,13 @@ pub(super) fn open_export_dialog(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("export-cancel")
+                        ShellButton::new("export-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(cancel.clone()),
                     )
                     .child(
-                        Button::new("export-confirm")
+                        ShellButton::new("export-confirm")
                             .label(text.session_action_confirm.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(confirm.clone()),

@@ -654,14 +654,16 @@ pub(super) fn turn_footer(
 pub(super) fn turn_meta_item(label: String, value: String) -> gpui_kit::AnyElement {
     let shown = SharedString::from(value);
     let hover = SharedString::from(format!("{label}: {shown}"));
-    div()
-        .id(SharedString::from(format!("turn-meta-{shown}")))
-        .flex_shrink_0()
-        .tooltip(move |window, cx| {
-            gpui_kit::component::tooltip::Tooltip::new(hover.clone()).build(window, cx)
-        })
-        .child(shown)
-        .into_any_element()
+    crate::dtk_controls::ShellTooltip::new(
+        SharedString::from(format!("turn-meta-tooltip-{shown}")),
+        hover,
+        div()
+            .id(SharedString::from(format!("turn-meta-{shown}")))
+            .flex_shrink_0()
+            .child(shown),
+    )
+    .target_height(16.0)
+    .into_any_element()
 }
 
 /// Per-turn menu under a user prompt: fork including the selected turn, from

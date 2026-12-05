@@ -7504,6 +7504,17 @@ fn the_host_open_case_dialog_opens_from_the_workbench_header(cx: &mut gpui_kit::
         bounds.size.width > px(0.) && bounds.size.height > px(0.),
         "the dialog body lays out"
     );
+
+    // T5: the footer is a DTK button now; its adapter wrapper keeps the call
+    // site id, so the dialog test harness still hits it. Cancel closes.
+    window.update(|window, cx| window.click("the-host-open-case-cancel", cx));
+    window.run_until_parked();
+    window.update(|window, cx| {
+        assert!(
+            !window.has_active_dialog(cx),
+            "the DTK cancel button closes the dialog"
+        );
+    });
 }
 
 /// T4: a subject-opened active case carries its provenance and stays

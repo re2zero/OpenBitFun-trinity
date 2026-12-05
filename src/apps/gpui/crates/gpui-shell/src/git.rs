@@ -18,11 +18,11 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, ResizableState};
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, StyledExt};
 use gpui_kit::{
-    div, list, prelude::*, px, App, ClipboardItem, Context, Entity, IntoElement, ListAlignment,
-    ListState, Pixels, Render, SharedString, TextRun, WeakEntity, Window,
+    App, ClipboardItem, Context, Entity, IntoElement, ListAlignment, ListState, Pixels, Render,
+    SharedString, TextRun, WeakEntity, Window, div, list, prelude::*, px,
 };
 use openbitfun_core::service::filesystem::FileSystemService;
 use openbitfun_core::service::git::{GitBranch, GitGraph};
@@ -1811,33 +1811,31 @@ fn render_header(panel: &GitPanel, text: &ShellText, cx: &mut Context<GitPanel>)
                             .when(ahead > 0, |this| {
                                 let label = i18n::git_ahead(ahead, cx);
                                 this.child(
-                                    div()
-                                        .id("git-ahead-badge")
-                                        .flex_shrink_0()
-                                        .text_color(cx.theme().success)
-                                        .child(format!("↑{ahead}"))
-                                        .tooltip(move |window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(
-                                                label.clone(),
-                                            )
-                                            .build(window, cx)
-                                        }),
+                                    crate::dtk_controls::ShellTooltip::new(
+                                        "git-ahead-badge-tooltip",
+                                        label,
+                                        div()
+                                            .id("git-ahead-badge")
+                                            .text_color(cx.theme().success)
+                                            .child(format!("↑{ahead}")),
+                                    )
+                                    .target_height(16.0)
+                                    .flex_shrink_0(),
                                 )
                             })
                             .when(behind > 0, |this| {
                                 let label = i18n::git_behind(behind, cx);
                                 this.child(
-                                    div()
-                                        .id("git-behind-badge")
-                                        .flex_shrink_0()
-                                        .text_color(cx.theme().warning)
-                                        .child(format!("↓{behind}"))
-                                        .tooltip(move |window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(
-                                                label.clone(),
-                                            )
-                                            .build(window, cx)
-                                        }),
+                                    crate::dtk_controls::ShellTooltip::new(
+                                        "git-behind-badge-tooltip",
+                                        label,
+                                        div()
+                                            .id("git-behind-badge")
+                                            .text_color(cx.theme().warning)
+                                            .child(format!("↓{behind}")),
+                                    )
+                                    .target_height(16.0)
+                                    .flex_shrink_0(),
                                 )
                             }),
                     )

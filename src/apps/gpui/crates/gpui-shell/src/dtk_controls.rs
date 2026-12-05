@@ -444,6 +444,79 @@ impl RenderOnce for ShellCheckbox {
 }
 
 // ---------------------------------------------------------------------------
+// Tooltip
+// ---------------------------------------------------------------------------
+
+/// One DTK hover tooltip around an arbitrary shell element (the call sites
+/// that used gpui-kit's `div().tooltip(..)` builder instead of a control's
+/// own tooltip surface).
+///
+/// The wrapper owns the target and the delayed DToolTip card; the keyed
+/// `ToolTipState` is created per wrapper id so two tooltips never share one
+/// timer. `target_height` is the DTK placement input (card top = target
+/// height + 9, the Qt `QTipLabel` offset); callers pass the real target
+/// height when it is not the DTK control default 36.
+#[derive(gpui_kit::IntoElement)]
+pub(crate) struct ShellTooltip {
+    id: ElementId,
+    text: SharedString,
+    target: AnyElement,
+    target_height: f64,
+    style: StyleRefinement,
+}
+
+impl ShellTooltip {
+    pub(crate) fn new(
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        target: impl IntoElement,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+            target: target.into_any_element(),
+            target_height: 36.0,
+            style: StyleRefinement::default(),
+        }
+    }
+
+    /// The hovered element's height (DTK positions the card below it).
+    pub(crate) fn target_height(mut self, height: f64) -> Self {
+        self.target_height = height;
+        self
+    }
+}
+
+impl Styled for ShellTooltip {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl RenderOnce for ShellTooltip {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let ShellTooltip {
+            id,
+            text,
+            target,
+            target_height,
+            style,
+        } = self;
+        let state = window.use_keyed_state(
+            ElementId::from((id.clone(), SharedString::from("dtk-tooltip-state"))),
+            cx,
+            |_, _| ToolTipState::new(),
+        );
+        let host_id = ElementId::from((id, SharedString::from("dtk-tooltip-host")));
+        let tooltip = HoverToolTip::new(host_id, target, state, text).target_height(target_height);
+        // The style wrapper keeps the call site's flex/box refinements on the
+        // element the surrounding layout sees (the HoverToolTip host is not
+        // styleable).
+        div().child(tooltip).refine_style(&style)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Icons (G-7)
 // ---------------------------------------------------------------------------
 

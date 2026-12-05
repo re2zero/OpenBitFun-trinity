@@ -24,16 +24,17 @@
 //! Entities filter at render time from the gpui globals (no query round
 //! trip), and a hit jumps to the owning settings scene.
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::input::{Enter, Escape, Input, InputState};
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt as _};
 use gpui_kit::InteractiveElement as _;
-use gpui_kit::{div, prelude::*, px, App, Entity, SharedString, WeakEntity};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::input::{Enter, Escape, InputState};
+use gpui_kit::component::{ActiveTheme, Icon, StyledExt as _};
+use gpui_kit::{App, Entity, SharedString, WeakEntity, div, prelude::*, px};
 use openbitfun_core::service::search::WorkspaceSearchHit;
 use openbitfun_runtime_ports::SessionSearchHit;
 use tokio::sync::mpsc;
 
+use crate::dtk_controls::{ShellButton, line_edit};
 use crate::runtime::{self, RuntimeEvent};
 use crate::shell::ShellWindow;
 use gpui_foundation::i18n::ShellText;
@@ -288,7 +289,7 @@ fn query_row(
         .py_2()
         .border_b_1()
         .border_color(cx.theme().border)
-        .child(div().flex_1().min_w_0().child(Input::new(input)));
+        .child(div().flex_1().min_w_0().child(line_edit(input, cx)));
     if state.running {
         row = row.child(
             div()
@@ -300,7 +301,7 @@ fn query_row(
         let run_view = view.clone();
         let run_tx = tx.clone();
         row = row.child(
-            Button::new("search-overlay-run")
+            ShellButton::new("search-overlay-run")
                 .label(text.search_run.clone())
                 .small()
                 .with_variant(ButtonVariant::Primary)

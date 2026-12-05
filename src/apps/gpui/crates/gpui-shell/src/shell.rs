@@ -2137,7 +2137,7 @@ impl ShellWindow {
                         )
                         .footer(
                             div().flex().flex_row().justify_end().child(
-                                Button::new("usage-close")
+                                crate::dtk_controls::ShellButton::new("usage-close")
                                     .label(text.session_action_cancel.clone())
                                     .with_variant(ButtonVariant::Ghost)
                                     .on_click(|_: &gpui_kit::ClickEvent, window, cx| {
