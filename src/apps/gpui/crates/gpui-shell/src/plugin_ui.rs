@@ -18,32 +18,31 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use gpui_kit::AssetSource as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::empty::{
     Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
-use gpui_kit::component::input::{Enter, Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Enter, InputState, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon};
-use gpui_kit::AssetSource as _;
 use gpui_kit::{
-    div, prelude::*, px, Anchor, AnyElement, Context, Entity, FontWeight, Hsla, IntoElement,
-    SharedString, WeakEntity, Window,
+    Anchor, AnyElement, Context, Entity, FontWeight, Hsla, IntoElement, SharedString, WeakEntity,
+    Window, div, prelude::*, px,
 };
 use openbitfun_core::plugin_ui::{
-    resolve_text, FixturePluginUi, PluginLocaleTable, PluginUiEvent, PluginUiEventKind,
-    PluginUiEventPayload, PluginUiNode, PluginUiNodeKind, PluginUiProjection, PluginUiSceneGate,
-    PluginUiTone, PluginUiTree, SceneRef,
+    FixturePluginUi, PluginLocaleTable, PluginUiEvent, PluginUiEventKind, PluginUiEventPayload,
+    PluginUiNode, PluginUiNodeKind, PluginUiProjection, PluginUiSceneGate, PluginUiTone,
+    PluginUiTree, SceneRef, resolve_text,
 };
 use openbitfun_core::plugin_ui_host::{PluginUiSceneOutcome, UiHostBridgeEvent, UiTestChannel};
 
+use crate::dtk_controls::{ShellButton, ShellCheckbox, ShellSwitch, line_edit, text_edit};
 use crate::shell::ShellWindow;
 use crate::tabs::TabKind;
 use gpui_foundation::i18n::ShellText;
@@ -905,7 +904,7 @@ fn render_node(
                 | PluginUiTone::Border => ButtonVariant::Secondary,
                 _ => ButtonVariant::Primary,
             };
-            let button = Button::new(element_id("button", path))
+            let button = ShellButton::new(element_id("button", path))
                 .label(label)
                 .with_variant(variant)
                 .disabled(disabled);
@@ -927,7 +926,7 @@ fn render_node(
                 return div().into_any_element();
             };
             let disabled = node.props.get_bool("disabled").unwrap_or(false) || !events_enabled;
-            let mut input = Input::new(&entity).w_full();
+            let mut input = line_edit(&entity, cx).w_full();
             let _ = locales;
             if disabled {
                 input = input.disabled(true);
@@ -960,7 +959,7 @@ fn render_node(
                 return div().into_any_element();
             };
             let disabled = node.props.get_bool("disabled").unwrap_or(false) || !events_enabled;
-            let mut area = Textarea::new(&entity).w_full().h(px(96.0));
+            let mut area = text_edit(&entity, cx).w_full().h(px(96.0));
             if disabled {
                 area = area.disabled(true);
             }
@@ -1040,7 +1039,7 @@ fn render_node(
             let label = text_of("label");
             let checked = node.props.get_bool("checked").unwrap_or(false);
             let action = node.on.get(&PluginUiEventKind::Change).cloned();
-            let mut checkbox = Checkbox::new(element_id("checkbox", path))
+            let mut checkbox = ShellCheckbox::new(element_id("checkbox", path))
                 .label(label)
                 .checked(checked);
             match action {
@@ -1065,7 +1064,7 @@ fn render_node(
         PluginUiNodeKind::Switch => {
             let checked = node.props.get_bool("checked").unwrap_or(false);
             let action = node.on.get(&PluginUiEventKind::Change).cloned();
-            let mut switch = Switch::new(element_id("switch", path)).checked(checked);
+            let mut switch = ShellSwitch::new(element_id("switch", path)).checked(checked);
             match action {
                 None => switch.into_any_element(),
                 Some(action) => {

@@ -11,45 +11,20 @@
 //! `Settings` pipeline (`settings::render_page`).
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
+use gpui_kit::component::button::{Button, ButtonVariant};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, WindowExt};
 use gpui_kit::{
-    div, prelude::*, px, Anchor, AnyElement, App, Entity, FontWeight, IntoElement, ParentElement,
-    RenderOnce, SharedString, Styled, Subscription, Window,
+    Anchor, AnyElement, App, Entity, FontWeight, IntoElement, ParentElement, RenderOnce,
+    SharedString, Styled, Subscription, Window, div, prelude::*, px,
 };
 use std::rc::Rc;
 
+use crate::dtk_controls::{ShellButton, ShellSwitch, line_edit, spin_box};
 use crate::settings::{
-    add_quick_action, apply_hook_import_plan, delete_quick_action, dismiss_hook_import_plan,
-    fetch_hook_imports, hook_import_state_label, quick_action_builtin_default, remove_hook_import,
-    reset_hook_import_store, review_hook_import, save_quick_action_edit, set_git_commit_coauthor,
-    set_hook_import_enabled, set_hooks_enabled, set_project_hooks_enabled, start_quick_action_edit,
-    toggle_quick_action, HookImportState, QuickActionsEditorState,
-};
-use crate::settings::{
-    archived_sessions_field, diagnostics_export_button, diagnostics_logs_field,
-    previous_exit_notice, set_logging_level, usage_activity_field, usage_distributions_body,
-    usage_endpoint_body, usage_overview_body, usage_trend_body, DiagnosticsNotice,
-};
-use crate::settings::{
-    body_json_valid, headers_json_valid, model_category_values, model_editor_presets_element,
-    model_effective_capabilities, model_provider_groups, model_provider_key,
-    model_supports_capability, model_test_receipt, proxy_enabled, proxy_text,
-    set_ai_model_body_mode, set_ai_model_body_text, set_ai_model_category,
-    set_ai_model_connection_text, set_ai_model_context_window, set_ai_model_header_mode,
-    set_ai_model_headers_text, set_ai_model_inline_think, set_ai_model_max_tokens,
-    set_ai_model_provider, set_ai_model_reasoning_default, set_ai_model_skip_ssl,
-    set_default_model_slot, set_default_primary_model, set_proxy_key, set_stream_timeout_value,
-    start_model_test, ModelEditorState, ModelProviderGroup, ModelTestReceipt, ModelTestState,
-    ModelsPageState, DEFAULT_MODEL_FAST_SLOT, DEFAULT_MODEL_IMAGE_SLOT, DEFAULT_MODEL_SPEECH_SLOT,
-    MAX_STREAM_TIMEOUT_SECS, MODEL_CREATE_MIN_CONTEXT_WINDOW, MODEL_EDITOR_DEFAULT_CONTEXT_WINDOW,
-    MODEL_EDITOR_MIN_CONTEXT_WINDOW, MODEL_PROVIDER_FORMATS, STREAM_IDLE_TIMEOUT_PATH,
-    STREAM_TTFT_TIMEOUT_PATH,
-};
-use crate::settings::{
+    CLOSE_BEHAVIOR_PATH, CLOSE_MINIMIZE, CLOSE_QUIT, GLOBAL_SHORTCUTS, MAX_UI_FONT_PX,
+    MIN_UI_FONT_PX, SettingsEntry, ShellConfig, UI_FONT_CUSTOM_LEVEL, WorktreeProjectsState,
     default_harness_facts, default_worktree_settings_document, entry_description, entry_label,
     flow_chat_fixed_mode, flow_chat_strategy, language_choices, object_bool, object_str,
     object_u64, session_title_model_options, set_autostart, set_flow_chat_fixed_mode,
@@ -58,16 +33,46 @@ use crate::settings::{
     set_terminal_font_size, set_terminal_scrollback, set_ui_font_custom_px, set_ui_font_level,
     set_workspace_search, set_worktree_auto_delete_limit, set_worktree_switch, set_worktree_text,
     shortcut_keycaps, terminal_profiles_field, theme_button, ui_font_base_px,
-    ui_font_level_options, worktree_error_label, worktree_settings_are_default, SettingsEntry,
-    ShellConfig, WorktreeProjectsState, CLOSE_BEHAVIOR_PATH, CLOSE_MINIMIZE, CLOSE_QUIT,
-    GLOBAL_SHORTCUTS, MAX_UI_FONT_PX, MIN_UI_FONT_PX, UI_FONT_CUSTOM_LEVEL,
+    ui_font_level_options, worktree_error_label, worktree_settings_are_default,
 };
 use crate::settings::{
-    memory_actions_button, memory_advanced_toggle_button, memory_model_options,
+    DEFAULT_MODEL_FAST_SLOT, DEFAULT_MODEL_IMAGE_SLOT, DEFAULT_MODEL_SPEECH_SLOT,
+    MAX_STREAM_TIMEOUT_SECS, MODEL_CREATE_MIN_CONTEXT_WINDOW, MODEL_EDITOR_DEFAULT_CONTEXT_WINDOW,
+    MODEL_EDITOR_MIN_CONTEXT_WINDOW, MODEL_PROVIDER_FORMATS, ModelEditorState, ModelProviderGroup,
+    ModelTestReceipt, ModelTestState, ModelsPageState, STREAM_IDLE_TIMEOUT_PATH,
+    STREAM_TTFT_TIMEOUT_PATH, body_json_valid, headers_json_valid, model_category_values,
+    model_editor_presets_element, model_effective_capabilities, model_provider_groups,
+    model_provider_key, model_supports_capability, model_test_receipt, proxy_enabled, proxy_text,
+    set_ai_model_body_mode, set_ai_model_body_text, set_ai_model_category,
+    set_ai_model_connection_text, set_ai_model_context_window, set_ai_model_header_mode,
+    set_ai_model_headers_text, set_ai_model_inline_think, set_ai_model_max_tokens,
+    set_ai_model_provider, set_ai_model_reasoning_default, set_ai_model_skip_ssl,
+    set_default_model_slot, set_default_primary_model, set_proxy_key, set_stream_timeout_value,
+    start_model_test,
+};
+use crate::settings::{
+    DEFAULT_REVIEW_PARALLELISM, DEFAULT_REVIEW_QUEUE_WAIT_SECS, MAX_REVIEW_PARALLELISM,
+    MAX_REVIEW_QUEUE_WAIT_SECS, MAX_RUNTIME_TIMEOUT_SECS, MAX_SUBAGENT_CONCURRENCY,
+    MAX_SWARM_CONCURRENCY, MIN_REVIEW_PARALLELISM, MIN_SUBAGENT_CONCURRENCY,
+};
+use crate::settings::{
+    DiagnosticsNotice, archived_sessions_field, diagnostics_export_button, diagnostics_logs_field,
+    previous_exit_notice, set_logging_level, usage_activity_field, usage_distributions_body,
+    usage_endpoint_body, usage_overview_body, usage_trend_body,
+};
+use crate::settings::{
+    HookImportState, QuickActionsEditorState, add_quick_action, apply_hook_import_plan,
+    delete_quick_action, dismiss_hook_import_plan, fetch_hook_imports, hook_import_state_label,
+    quick_action_builtin_default, remove_hook_import, reset_hook_import_store, review_hook_import,
+    save_quick_action_edit, set_git_commit_coauthor, set_hook_import_enabled, set_hooks_enabled,
+    set_project_hooks_enabled, start_quick_action_edit, toggle_quick_action,
+};
+use crate::settings::{
+    MemoryPageState, memory_actions_button, memory_advanced_toggle_button, memory_model_options,
     memory_notice_element, memory_policy_value, set_memory_btw, set_memory_concurrency,
     set_memory_consolidation_model, set_memory_enabled, set_memory_extract_model,
     set_memory_max_age_days, set_memory_min_idle_hours, set_memory_per_startup, set_memory_policy,
-    set_memory_raw_limit, set_memory_retention_days, set_memory_scan_limit, MemoryPageState,
+    set_memory_raw_limit, set_memory_retention_days, set_memory_scan_limit,
 };
 use crate::settings::{
     permission_mode_description, permission_mode_options, permission_mode_value,
@@ -82,12 +87,7 @@ use crate::settings::{
     set_websearch_http_auth_mode, set_websearch_http_endpoint, set_websearch_http_header_name,
     set_websearch_provider, websearch_credential_field, websearch_http_auth_mode_display,
 };
-use crate::settings::{
-    DEFAULT_REVIEW_PARALLELISM, DEFAULT_REVIEW_QUEUE_WAIT_SECS, MAX_REVIEW_PARALLELISM,
-    MAX_REVIEW_QUEUE_WAIT_SECS, MAX_RUNTIME_TIMEOUT_SECS, MAX_SUBAGENT_CONCURRENCY,
-    MAX_SWARM_CONCURRENCY, MIN_REVIEW_PARALLELISM, MIN_SUBAGENT_CONCURRENCY,
-};
-use crate::shell::{resolve_quick_action_text, ShellWindow};
+use crate::shell::{ShellWindow, resolve_quick_action_text};
 use gpui_foundation::i18n::ShellText;
 use gpui_terminal::config::{MAX_FONT_SIZE, MAX_SCROLLBACK, MIN_FONT_SIZE, MIN_SCROLLBACK};
 use openbitfun_core::service::worktree::WorktreeProjectSummary;
@@ -578,7 +578,7 @@ fn switch_control(
     on_change: impl Fn(bool, &mut App) + 'static,
     disabled: bool,
 ) -> AnyElement {
-    Switch::new(id.into())
+    ShellSwitch::new(id.into())
         .checked(checked)
         .disabled(disabled)
         .on_click(move |checked: &bool, _, cx: &mut App| on_change(*checked, cx))
@@ -593,7 +593,7 @@ fn switch_control_windowed(
     on_change: impl Fn(bool, &mut Window, &mut App) + 'static,
     disabled: bool,
 ) -> AnyElement {
-    Switch::new(id.into())
+    ShellSwitch::new(id.into())
         .checked(checked)
         .disabled(disabled)
         .on_click(move |checked: &bool, window, cx: &mut App| on_change(*checked, window, cx))
@@ -713,7 +713,7 @@ pub(crate) fn search_input_control(
                 }
             });
             let state = state_entity.read(cx);
-            Input::new(&state.input)
+            line_edit(&state.input, cx)
                 .aria_label(label)
                 .w_64()
                 .into_any_element()
@@ -760,7 +760,7 @@ fn text_input_control(
                 }
             });
             let state = state_entity.read(cx);
-            Input::new(&state.input)
+            line_edit(&state.input, cx)
                 .aria_label(label)
                 .w_64()
                 .into_any_element()
@@ -864,7 +864,7 @@ fn number_input_control_with_width(
                 }
             });
             let state = state_entity.read(cx);
-            NumberInput::new(&state.input)
+            spin_box(&state.input, cx)
                 .accessibility_label(label)
                 .disabled(disabled)
                 .w(px(width))
@@ -1149,80 +1149,82 @@ fn terminal_cards(
     let scrollback = f64::from(ShellConfig::current(cx).terminal.scrollback);
     let font_family = SharedString::from(ShellConfig::current(cx).terminal.font_family.clone());
     let default_shell = SharedString::from(ShellConfig::current(cx).terminal.default_shell.clone());
-    vec![SettingsCard::new("terminal")
-        .row(
-            SettingsCardRow::new(
-                "terminal-font-size",
-                text.settings_terminal_font_size.clone(),
-            )
-            .description(text.settings_terminal_font_size_description.clone())
-            .control(number_input_control(
-                "terminal-font-size-input",
-                text.settings_terminal_font_size.clone(),
-                font_size,
-                NumberRange {
-                    min: f64::from(MIN_FONT_SIZE),
-                    max: f64::from(MAX_FONT_SIZE),
-                    step: 1.,
-                },
-                set_terminal_font_size,
-                false,
-            )),
-        )
-        .row(
-            SettingsCardRow::new(
-                "terminal-font-family",
-                text.settings_terminal_font_family.clone(),
-            )
-            .description(text.settings_terminal_font_family_description.clone())
-            .control(text_input_control(
-                "terminal-font-family-input",
-                text.settings_terminal_font_family.clone(),
-                font_family,
-                |value, cx| set_terminal_font_family(&value, cx),
-            )),
-        )
-        .row(
-            SettingsCardRow::new(
-                "terminal-scrollback",
-                text.settings_terminal_scrollback.clone(),
-            )
-            .description(text.settings_terminal_scrollback_description.clone())
-            .control(number_input_control(
-                "terminal-scrollback-input",
-                text.settings_terminal_scrollback.clone(),
-                scrollback,
-                NumberRange {
-                    min: f64::from(MIN_SCROLLBACK),
-                    max: f64::from(MAX_SCROLLBACK),
-                    step: 1000.,
-                },
-                set_terminal_scrollback,
-                false,
-            )),
-        )
-        .row(
-            SettingsCardRow::new("terminal-shell", text.settings_terminal_shell.clone())
-                .description(text.settings_terminal_shell_description.clone())
-                .control(text_input_control(
-                    "terminal-shell-input",
-                    text.settings_terminal_shell.clone(),
-                    default_shell,
-                    |value, cx| set_terminal_default_shell(&value, cx),
-                )),
-        )
-        .row(
-            SettingsCardRow::new("terminal-profiles", text.settings_terminal_profiles.clone())
-                .description(text.settings_terminal_profiles_description.clone())
-                .multiline()
-                .control(DeferredControl {
-                    construct: {
-                        let view = view.clone();
-                        let text = text.clone();
-                        move |window, cx| terminal_profiles_field(view, &text, window, cx)
+    vec![
+        SettingsCard::new("terminal")
+            .row(
+                SettingsCardRow::new(
+                    "terminal-font-size",
+                    text.settings_terminal_font_size.clone(),
+                )
+                .description(text.settings_terminal_font_size_description.clone())
+                .control(number_input_control(
+                    "terminal-font-size-input",
+                    text.settings_terminal_font_size.clone(),
+                    font_size,
+                    NumberRange {
+                        min: f64::from(MIN_FONT_SIZE),
+                        max: f64::from(MAX_FONT_SIZE),
+                        step: 1.,
                     },
-                }),
-        )]
+                    set_terminal_font_size,
+                    false,
+                )),
+            )
+            .row(
+                SettingsCardRow::new(
+                    "terminal-font-family",
+                    text.settings_terminal_font_family.clone(),
+                )
+                .description(text.settings_terminal_font_family_description.clone())
+                .control(text_input_control(
+                    "terminal-font-family-input",
+                    text.settings_terminal_font_family.clone(),
+                    font_family,
+                    |value, cx| set_terminal_font_family(&value, cx),
+                )),
+            )
+            .row(
+                SettingsCardRow::new(
+                    "terminal-scrollback",
+                    text.settings_terminal_scrollback.clone(),
+                )
+                .description(text.settings_terminal_scrollback_description.clone())
+                .control(number_input_control(
+                    "terminal-scrollback-input",
+                    text.settings_terminal_scrollback.clone(),
+                    scrollback,
+                    NumberRange {
+                        min: f64::from(MIN_SCROLLBACK),
+                        max: f64::from(MAX_SCROLLBACK),
+                        step: 1000.,
+                    },
+                    set_terminal_scrollback,
+                    false,
+                )),
+            )
+            .row(
+                SettingsCardRow::new("terminal-shell", text.settings_terminal_shell.clone())
+                    .description(text.settings_terminal_shell_description.clone())
+                    .control(text_input_control(
+                        "terminal-shell-input",
+                        text.settings_terminal_shell.clone(),
+                        default_shell,
+                        |value, cx| set_terminal_default_shell(&value, cx),
+                    )),
+            )
+            .row(
+                SettingsCardRow::new("terminal-profiles", text.settings_terminal_profiles.clone())
+                    .description(text.settings_terminal_profiles_description.clone())
+                    .multiline()
+                    .control(DeferredControl {
+                        construct: {
+                            let view = view.clone();
+                            let text = text.clone();
+                            move |window, cx| terminal_profiles_field(view, &text, window, cx)
+                        },
+                    }),
+            ),
+    ]
 }
 
 /// The 会话与工作区 page's single card: the headless jump row that opens the
@@ -1233,25 +1235,27 @@ fn session_search_cards(
     text: &ShellText,
     view: gpui_kit::WeakEntity<ShellWindow>,
 ) -> Vec<SettingsCard> {
-    vec![SettingsCard::new("session-search-open").row(
-        SettingsCardRow::new(
-            "session-search-open",
-            text.settings_jump_session_description.clone(),
-        )
-        .control(
-            Button::new("open-session-search")
-                .label(text.settings_jump_session_action.clone())
-                .with_variant(ButtonVariant::Ghost)
-                .on_click({
-                    let view = view.clone();
-                    move |_: &gpui_kit::ClickEvent, window, cx| {
-                        if let Some(shell) = view.upgrade() {
-                            shell.update(cx, |shell, cx| shell.open_search_overlay(window, cx));
+    vec![
+        SettingsCard::new("session-search-open").row(
+            SettingsCardRow::new(
+                "session-search-open",
+                text.settings_jump_session_description.clone(),
+            )
+            .control(
+                ShellButton::new("open-session-search")
+                    .label(text.settings_jump_session_action.clone())
+                    .with_variant(ButtonVariant::Ghost)
+                    .on_click({
+                        let view = view.clone();
+                        move |_: &gpui_kit::ClickEvent, window, cx| {
+                            if let Some(shell) = view.upgrade() {
+                                shell.update(cx, |shell, cx| shell.open_search_overlay(window, cx));
+                            }
                         }
-                    }
-                }),
+                    }),
+            ),
         ),
-    )]
+    ]
 }
 
 /// The 工作区与 Git page's cards, one per web section
@@ -1314,7 +1318,7 @@ fn worktrees_git_cards(text: &ShellText, cx: &mut App) -> Vec<SettingsCard> {
         .title(text.settings_worktree_section.clone())
         .description(text.settings_worktree_section_note.clone())
         .extra(
-            Button::new("worktrees-reset")
+            ShellButton::new("worktrees-reset")
                 .label(text.settings_worktree_reset.clone())
                 .small()
                 .outline()
@@ -1409,7 +1413,7 @@ fn worktrees_management_card(text: &ShellText, cx: &App) -> SettingsCard {
         .title(text.settings_worktree_management_title.clone())
         .description(text.settings_worktree_management_description.clone())
         .extra(
-            Button::new("worktrees-management-refresh")
+            ShellButton::new("worktrees-management-refresh")
                 .icon(IconName::RefreshCw)
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -1428,7 +1432,7 @@ fn worktrees_management_card(text: &ShellText, cx: &App) -> SettingsCard {
             SettingsCardRow::new("worktrees-management-error", message)
                 .danger(true)
                 .control(
-                    Button::new("worktrees-management-retry")
+                    ShellButton::new("worktrees-management-retry")
                         .label(text.settings_worktree_management_retry.clone())
                         .small()
                         .outline()
@@ -1610,7 +1614,7 @@ fn worktree_management_row(
         discard_local_work: worktree.dirty || worktree.has_unpublished_commits,
         has_sessions: worktree.associated_session_count > 0,
     };
-    let delete = Button::new(format!("worktrees-delete-{}", worktree.worktree_id))
+    let delete = ShellButton::new(format!("worktrees-delete-{}", worktree.worktree_id))
         .icon(IconName::Trash)
         .small()
         .with_variant(ButtonVariant::Ghost)
@@ -1758,13 +1762,13 @@ fn open_worktree_delete_confirm(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("worktree-delete-cancel")
+                        ShellButton::new("worktree-delete-cancel")
                             .label(text.settings_worktree_delete_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("worktree-delete-confirm")
+                        ShellButton::new("worktree-delete-confirm")
                             .label(confirm_label)
                             .with_variant(ButtonVariant::Danger)
                             .on_click(move |_, window, cx| {
@@ -1966,7 +1970,7 @@ fn models_acquisition_card(
         body = body.child(pills);
     }
     body = body.child(
-        Button::new("models-add-model")
+        ShellButton::new("models-add-model")
             .label(text.models_add.clone())
             .icon(IconName::Plus)
             .small()
@@ -2012,7 +2016,7 @@ fn models_provider_pill(group: &ModelProviderGroup, text: &ShellText, cx: &App) 
         .pr_1()
         .py_0p5()
         .child(
-            Button::new(SharedString::from(format!(
+            ShellButton::new(SharedString::from(format!(
                 "models-provider-open-{}",
                 group.key
             )))
@@ -2027,7 +2031,7 @@ fn models_provider_pill(group: &ModelProviderGroup, text: &ShellText, cx: &App) 
             }),
         )
         .child(
-            Button::new(SharedString::from(format!(
+            ShellButton::new(SharedString::from(format!(
                 "models-provider-delete-{}",
                 group.key
             )))
@@ -2377,7 +2381,7 @@ fn models_pool_list(
                     .child(text.models_no_matches.clone()),
             )
             .child(
-                Button::new("models-pool-clear-filter")
+                ShellButton::new("models-pool-clear-filter")
                     .label(text.models_clear_filter.clone())
                     .small()
                     .with_variant(ButtonVariant::Ghost)
@@ -2425,7 +2429,7 @@ fn models_pool_list(
                 false,
             ))
             .child(
-                Button::new(SharedString::from(format!("models-test-{model_id}")))
+                ShellButton::new(SharedString::from(format!("models-test-{model_id}")))
                     .label(test_label)
                     .small()
                     .with_variant(ButtonVariant::Ghost)
@@ -2438,7 +2442,7 @@ fn models_pool_list(
                     }),
             )
             .child(
-                Button::new(SharedString::from(format!("models-edit-{model_id}")))
+                ShellButton::new(SharedString::from(format!("models-edit-{model_id}")))
                     .icon(IconName::Pencil)
                     .small()
                     .with_variant(ButtonVariant::Ghost)
@@ -2449,7 +2453,7 @@ fn models_pool_list(
                     }),
             )
             .child(
-                Button::new(SharedString::from(format!("models-delete-{model_id}")))
+                ShellButton::new(SharedString::from(format!("models-delete-{model_id}")))
                     .icon(IconName::Trash)
                     .small()
                     .with_variant(ButtonVariant::Ghost)
@@ -2535,13 +2539,13 @@ fn open_provider_delete_confirm(window: &mut Window, cx: &mut App, group: ModelP
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("models-provider-delete-cancel")
+                        ShellButton::new("models-provider-delete-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("models-provider-delete-confirm")
+                        ShellButton::new("models-provider-delete-confirm")
                             .label(text.models_delete_provider.clone())
                             .with_variant(ButtonVariant::Danger)
                             .on_click(move |_, window, cx| {
@@ -2575,13 +2579,13 @@ fn open_model_delete_confirm(window: &mut Window, cx: &mut App, model_id: String
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("models-delete-cancel")
+                        ShellButton::new("models-delete-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("models-delete-confirm")
+                        ShellButton::new("models-delete-confirm")
                             .label(text.models_delete_confirm.clone())
                             .with_variant(ButtonVariant::Danger)
                             .on_click(move |_, window, cx| {
@@ -2630,14 +2634,14 @@ fn models_create_card(text: &ShellText, state: &ModelsPageState) -> SettingsCard
                 .items_center()
                 .gap_2()
                 .child(
-                    Button::new("models-create-cancel")
+                    ShellButton::new("models-create-cancel")
                         .label(text.models_create_cancel.clone())
                         .small()
                         .with_variant(ButtonVariant::Ghost)
                         .on_click(|_, _, cx| crate::settings::cancel_model_create(cx)),
                 )
                 .child(
-                    Button::new("models-create-save")
+                    ShellButton::new("models-create-save")
                         .label(text.models_create_save.clone())
                         .small()
                         .with_variant(ButtonVariant::Primary)
@@ -2785,7 +2789,7 @@ fn models_editor_cards(
         return Vec::new();
     };
 
-    let close_button = Button::new("models-editor-close")
+    let close_button = ShellButton::new("models-editor-close")
         .label(text.models_edit_close.clone())
         .small()
         .with_variant(ButtonVariant::Ghost)
@@ -2793,7 +2797,7 @@ fn models_editor_cards(
             ModelEditorState::mutate(cx, |state| state.model_id = None);
             cx.refresh_windows();
         });
-    let delete_button = Button::new("models-editor-delete")
+    let delete_button = ShellButton::new("models-editor-delete")
         .icon(IconName::Trash)
         .small()
         .with_variant(ButtonVariant::Ghost)
@@ -3307,7 +3311,7 @@ fn models_more_card(text: &ShellText, state: &ModelsPageState) -> SettingsCard {
     SettingsCard::new("models-more")
         .title(text.models_more.clone())
         .extra(
-            Button::new("models-more-toggle")
+            ShellButton::new("models-more-toggle")
                 .label(if open {
                     text.models_more_collapse.clone()
                 } else {
@@ -3896,33 +3900,35 @@ fn websearch_cards(
     let on_provider_select: Rc<dyn Fn(SharedString, &mut App)> =
         Rc::new(|value: SharedString, cx| set_websearch_provider(&value, cx));
 
-    let mut cards = vec![SettingsCard::new("websearch")
-        .title(text.settings_websearch_provider_title.clone())
-        .row(
-            SettingsCardRow::new(
-                "websearch-provider",
-                text.settings_websearch_provider.clone(),
+    let mut cards = vec![
+        SettingsCard::new("websearch")
+            .title(text.settings_websearch_provider_title.clone())
+            .row(
+                SettingsCardRow::new(
+                    "websearch-provider",
+                    text.settings_websearch_provider.clone(),
+                )
+                .description(text.settings_websearch_provider_description.clone())
+                .control(dropdown_control(
+                    "websearch-provider-menu",
+                    provider_label,
+                    Rc::new(provider_options),
+                    on_provider_select,
+                    false,
+                )),
             )
-            .description(text.settings_websearch_provider_description.clone())
-            .control(dropdown_control(
-                "websearch-provider-menu",
-                provider_label,
-                Rc::new(provider_options),
-                on_provider_select,
-                false,
-            )),
-        )
-        .row(
-            SettingsCardRow::new("websearch-credential", text.websearch_credential.clone())
-                .description(text.websearch_credential_description.clone())
-                .control(DeferredControl {
-                    construct: {
-                        let view = view.clone();
-                        let text = text.clone();
-                        move |_, cx| websearch_credential_field(view, &text, cx)
-                    },
-                }),
-        )];
+            .row(
+                SettingsCardRow::new("websearch-credential", text.websearch_credential.clone())
+                    .description(text.websearch_credential_description.clone())
+                    .control(DeferredControl {
+                        construct: {
+                            let view = view.clone();
+                            let text = text.clone();
+                            move |_, cx| websearch_credential_field(view, &text, cx)
+                        },
+                    }),
+            ),
+    ];
 
     // T2-9: the custom HTTP service's endpoint/auth rows follow its provider.
     if ShellConfig::current(cx).web_search_provider == "openbitfun_search_http" {
@@ -4063,14 +4069,18 @@ fn usage_cards(text: &ShellText, view: gpui_kit::WeakEntity<ShellWindow>) -> Vec
 /// inline receipt all come from the shared body.
 fn archived_cards(text: &ShellText, view: gpui_kit::WeakEntity<ShellWindow>) -> Vec<SettingsCard> {
     let owned_text = text.clone();
-    vec![SettingsCard::new("archived").row(
-        SettingsCardRow::new("archived-list", text.settings_archived_list.clone())
-            .description(text.settings_archived_description.clone())
-            .multiline()
-            .control(DeferredControl {
-                construct: move |window, cx| archived_sessions_field(view, &owned_text, window, cx),
-            }),
-    )]
+    vec![
+        SettingsCard::new("archived").row(
+            SettingsCardRow::new("archived-list", text.settings_archived_list.clone())
+                .description(text.settings_archived_description.clone())
+                .multiline()
+                .control(DeferredControl {
+                    construct: move |window, cx| {
+                        archived_sessions_field(view, &owned_text, window, cx)
+                    },
+                }),
+        ),
+    ]
 }
 
 /// The diagnostics page's single card (web has one logging section, so the
@@ -4097,32 +4107,34 @@ fn diagnostics_cards(text: &ShellText, cx: &mut App) -> Vec<SettingsCard> {
         .map(|(_, label)| label.clone())
         .unwrap_or_else(|| level.clone().into());
 
-    vec![SettingsCard::new("diagnostics")
-        .row(
-            SettingsCardRow::new("diagnostics-level", text.settings_logging_level.clone())
-                .description(text.settings_logging_level_description.clone())
-                .control(dropdown_control(
-                    "diagnostics-level-menu",
-                    current_label,
-                    options,
-                    Rc::new(|value: SharedString, cx: &mut App| set_logging_level(&value, cx)),
-                    false,
-                )),
-        )
-        .row(
-            SettingsCardRow::new("diagnostics-logs", text.settings_logs_dir.clone())
-                .description(text.settings_diagnostics_note.clone())
-                .multiline()
-                .control(diagnostics_logs_field(text, cx)),
-        )
-        .row(
-            SettingsCardRow::new(
-                "diagnostics-export",
-                text.settings_diagnostics_export.clone(),
+    vec![
+        SettingsCard::new("diagnostics")
+            .row(
+                SettingsCardRow::new("diagnostics-level", text.settings_logging_level.clone())
+                    .description(text.settings_logging_level_description.clone())
+                    .control(dropdown_control(
+                        "diagnostics-level-menu",
+                        current_label,
+                        options,
+                        Rc::new(|value: SharedString, cx: &mut App| set_logging_level(&value, cx)),
+                        false,
+                    )),
             )
-            .description(text.settings_diagnostics_export_description.clone())
-            .control(diagnostics_export_button(text)),
-        )]
+            .row(
+                SettingsCardRow::new("diagnostics-logs", text.settings_logs_dir.clone())
+                    .description(text.settings_diagnostics_note.clone())
+                    .multiline()
+                    .control(diagnostics_logs_field(text, cx)),
+            )
+            .row(
+                SettingsCardRow::new(
+                    "diagnostics-export",
+                    text.settings_diagnostics_export.clone(),
+                )
+                .description(text.settings_diagnostics_export_description.clone())
+                .control(diagnostics_export_button(text)),
+            ),
+    ]
 }
 
 /// The permissions page — the shell entry that carries both web pages'
@@ -4326,7 +4338,7 @@ fn permissions_cards(
         .unwrap_or_else(|| SharedString::from(batch_policy.clone()));
 
     let agents_view = view;
-    let subagent_model_settings = Button::new("permissions-subagent-model-settings")
+    let subagent_model_settings = ShellButton::new("permissions-subagent-model-settings")
         .icon(gpui_kit::assets::IconName::Settings)
         .small()
         .with_variant(ButtonVariant::Ghost)
@@ -4523,13 +4535,13 @@ fn open_full_access_confirm(window: &mut Window, cx: &mut App) {
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("permissions-full-access-cancel")
+                        ShellButton::new("permissions-full-access-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("permissions-full-access-confirm")
+                        ShellButton::new("permissions-full-access-confirm")
                             .label(text.settings_permissions_full_access_confirm.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(|_, window, cx| {
@@ -4596,7 +4608,7 @@ fn automation_cards(text: &ShellText, cx: &App) -> Vec<SettingsCard> {
         .title(text.settings_automation_qa_custom_title.clone())
         .description(text.settings_automation_qa_custom_desc.clone())
         .extra(
-            Button::new("quick-action-add")
+            ShellButton::new("quick-action-add")
                 .label(add_label)
                 .small()
                 .outline()
@@ -4665,7 +4677,7 @@ fn automation_cards(text: &ShellText, cx: &App) -> Vec<SettingsCard> {
                 text.settings_hooks_compat_reference.clone(),
             )
             .control(
-                Button::new("hooks-compat-open")
+                ShellButton::new("hooks-compat-open")
                     .label(text.settings_hooks_compat_open.clone())
                     .small()
                     .with_variant(ButtonVariant::Ghost)
@@ -4710,7 +4722,7 @@ fn quick_action_row(
             false,
         ))
         .child(
-            Button::new(SharedString::from(format!("{row_id}-edit")))
+            ShellButton::new(SharedString::from(format!("{row_id}-edit")))
                 .label(gpui_foundation::i18n::shared_term("tools.edit", cx))
                 .small()
                 .outline()
@@ -4719,7 +4731,7 @@ fn quick_action_row(
     if deletable {
         let delete_name = label.to_string();
         controls = controls.child(
-            Button::new(SharedString::from(format!("{row_id}-delete")))
+            ShellButton::new(SharedString::from(format!("{row_id}-delete")))
                 .label(text.settings_quick_actions_delete.clone())
                 .small()
                 .with_variant(ButtonVariant::Danger)
@@ -4767,7 +4779,7 @@ fn quick_action_editor_rows(
             )
         })
         .child(
-            Button::new("quick-action-save")
+            ShellButton::new("quick-action-save")
                 .label(save_label)
                 .small()
                 .with_variant(ButtonVariant::Primary)
@@ -4775,7 +4787,7 @@ fn quick_action_editor_rows(
                 .on_click(|_, _, cx| save_quick_action_edit(cx)),
         )
         .child(
-            Button::new("quick-action-cancel")
+            ShellButton::new("quick-action-cancel")
                 .label(cancel_label)
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -4850,7 +4862,7 @@ fn automation_imports_card(text: &ShellText, cx: &App) -> SettingsCard {
             text.settings_hooks_imports_master_disabled.clone()
         })
         .extra(
-            Button::new("hook-imports-refresh")
+            ShellButton::new("hook-imports-refresh")
                 .label(text.settings_hooks_imports_refresh.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -4910,7 +4922,7 @@ fn automation_imports_card(text: &ShellText, cx: &App) -> SettingsCard {
                 .gap_2()
                 .w_full()
                 .child(
-                    Switch::new(SharedString::from(format!("hook-import-toggle-{click_id}")))
+                    ShellSwitch::new(SharedString::from(format!("hook-import-toggle-{click_id}")))
                         .checked(enabled)
                         .disabled(busy || !master_on)
                         .accessibility_label(toggle_label)
@@ -4922,7 +4934,7 @@ fn automation_imports_card(text: &ShellText, cx: &App) -> SettingsCard {
                         }),
                 )
                 .child(
-                    Button::new(SharedString::from(format!(
+                    ShellButton::new(SharedString::from(format!(
                         "hook-import-update-{update_id}"
                     )))
                     .label(update_label)
@@ -4935,7 +4947,7 @@ fn automation_imports_card(text: &ShellText, cx: &App) -> SettingsCard {
                     }),
                 )
                 .child(
-                    Button::new(SharedString::from(format!(
+                    ShellButton::new(SharedString::from(format!(
                         "hook-import-remove-{remove_id}"
                     )))
                     .label(remove_label)
@@ -4975,7 +4987,7 @@ fn automation_imports_card(text: &ShellText, cx: &App) -> SettingsCard {
                 .gap_2()
                 .w_full()
                 .child(
-                    Button::new(SharedString::from(format!("hook-import-reset-{code}")))
+                    ShellButton::new(SharedString::from(format!("hook-import-reset-{code}")))
                         .label(reset_label)
                         .small()
                         .with_variant(ButtonVariant::Primary)
@@ -5089,7 +5101,7 @@ fn automation_imports_card(text: &ShellText, cx: &App) -> SettingsCard {
                 .flex_row()
                 .gap_2()
                 .child(
-                    Button::new("hook-import-review-confirm")
+                    ShellButton::new("hook-import-review-confirm")
                         .label(confirm_label)
                         .small()
                         .with_variant(ButtonVariant::Primary)
@@ -5097,7 +5109,7 @@ fn automation_imports_card(text: &ShellText, cx: &App) -> SettingsCard {
                         .on_click(|_, _, cx| apply_hook_import_plan(cx)),
                 )
                 .child(
-                    Button::new("hook-import-review-cancel")
+                    ShellButton::new("hook-import-review-cancel")
                         .label(cancel_label)
                         .small()
                         .with_variant(ButtonVariant::Ghost)
@@ -5138,13 +5150,13 @@ fn open_project_hooks_confirm(window: &mut Window, cx: &mut App) {
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("project-hooks-confirm-cancel")
+                        ShellButton::new("project-hooks-confirm-cancel")
                             .label(text.settings_quick_actions_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("project-hooks-confirm-enable")
+                        ShellButton::new("project-hooks-confirm-enable")
                             .label(text.settings_project_hooks_risk_confirm.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(|_, window, cx| {
@@ -5179,13 +5191,13 @@ fn open_quick_action_delete_confirm(window: &mut Window, cx: &mut App, index: us
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("quick-action-delete-cancel")
+                        ShellButton::new("quick-action-delete-cancel")
                             .label(text.settings_quick_actions_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("quick-action-delete-confirm")
+                        ShellButton::new("quick-action-delete-confirm")
                             .label(text.settings_quick_actions_delete_action.clone())
                             .with_variant(ButtonVariant::Danger)
                             .on_click(move |_, window, cx| {
@@ -5219,13 +5231,13 @@ fn open_hook_import_remove_confirm(window: &mut Window, cx: &mut App, import_id:
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("hook-import-remove-cancel")
+                        ShellButton::new("hook-import-remove-cancel")
                             .label(text.settings_quick_actions_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("hook-import-remove-confirm")
+                        ShellButton::new("hook-import-remove-confirm")
                             .label(text.settings_hooks_import_remove_confirm.clone())
                             .with_variant(ButtonVariant::Danger)
                             .on_click(move |_, window, cx| {
@@ -5262,13 +5274,13 @@ fn open_hook_import_reset_confirm(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("hook-import-reset-cancel")
+                        ShellButton::new("hook-import-reset-cancel")
                             .label(text.settings_quick_actions_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("hook-import-reset-confirm")
+                        ShellButton::new("hook-import-reset-confirm")
                             .label(text.settings_hooks_import_reset_confirm.clone())
                             .with_variant(ButtonVariant::Danger)
                             .on_click(move |_, window, cx| {

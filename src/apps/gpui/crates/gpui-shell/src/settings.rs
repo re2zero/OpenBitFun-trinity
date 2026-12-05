@@ -10,7 +10,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::sidebar::{Sidebar, SidebarFooter, SidebarItem};
 use gpui_kit::component::{ActiveTheme, Collapsible, Disableable, Sizable, StyledExt, WindowExt};
@@ -26,6 +26,8 @@ use openbitfun_runtime_ports::PermissionPolicyPreset;
 use gpui_foundation::i18n::{self, ShellText};
 use gpui_foundation::theme;
 use gpui_host::update::UpdateUiState;
+
+use crate::dtk_controls::{ShellButton, line_edit, search_edit};
 // The terminal value domains live with the terminal crate so the panes and
 // this grid validate against the same constants.
 use gpui_terminal::config::{
@@ -1537,13 +1539,7 @@ pub(crate) fn render_nav(
         .collapsed(false)
         // Web `SettingsNav` insets the field inside the panel's own padding;
         // the component's header slot only carries space-3 of its own.
-        .header(
-            div()
-                .w_full()
-                .px_3()
-                .pt_3()
-                .child(Input::new(search).prefix(IconName::Search)),
-        )
+        .header(div().w_full().px_3().pt_3().child(search_edit(search, cx)))
         .children(
             groups
                 .into_iter()
@@ -2266,7 +2262,7 @@ pub(crate) fn update_check_field(
                 ));
             }
             column = column.child(
-                Button::new("update-check")
+                ShellButton::new("update-check")
                     .label(text.settings_check_updates.clone())
                     .small()
                     .with_variant(ButtonVariant::Secondary)
@@ -2285,7 +2281,7 @@ pub(crate) fn update_check_field(
                     false,
                 ))
                 .child(
-                    Button::new("update-install")
+                    ShellButton::new("update-install")
                         .label(text.settings_update_install.clone())
                         .small()
                         .with_variant(ButtonVariant::Primary)
@@ -2306,7 +2302,7 @@ pub(crate) fn update_check_field(
                     false,
                 ))
                 .child(
-                    Button::new("update-restart")
+                    ShellButton::new("update-restart")
                         .label(text.settings_update_restart.clone())
                         .small()
                         .with_variant(ButtonVariant::Primary)
@@ -2332,7 +2328,7 @@ pub(crate) fn update_check_field(
                     true,
                 ))
                 .child(
-                    Button::new("update-retry")
+                    ShellButton::new("update-retry")
                         .label(text.settings_check_updates.clone())
                         .small()
                         .with_variant(ButtonVariant::Secondary)
@@ -2629,7 +2625,7 @@ pub(crate) fn terminal_profiles_field(
                         .gap_1()
                         .flex_shrink_0()
                         .child(
-                            Button::new(SharedString::from(format!(
+                            ShellButton::new(SharedString::from(format!(
                                 "terminal-profile-edit-{}",
                                 profile.id
                             )))
@@ -2646,7 +2642,7 @@ pub(crate) fn terminal_profiles_field(
                             }),
                         )
                         .child(
-                            Button::new(SharedString::from(format!(
+                            ShellButton::new(SharedString::from(format!(
                                 "terminal-profile-delete-{}",
                                 profile.id
                             )))
@@ -2665,7 +2661,7 @@ pub(crate) fn terminal_profiles_field(
 
     column
         .child(
-            Button::new("terminal-profile-add")
+            ShellButton::new("terminal-profile-add")
                 .label(text.terminal_profile_add.clone())
                 .small()
                 .with_variant(ButtonVariant::Secondary)
@@ -2817,7 +2813,7 @@ fn open_profile_dialog(
                                     .text_color(cx.theme().muted_foreground)
                                     .child(text.terminal_profile_name.clone()),
                             )
-                            .child(Input::new(&name_input)),
+                            .child(line_edit(&name_input, cx)),
                     )
                     .child(
                         div()
@@ -2829,7 +2825,7 @@ fn open_profile_dialog(
                                     .text_color(cx.theme().muted_foreground)
                                     .child(text.terminal_profile_working_dir.clone()),
                             )
-                            .child(Input::new(&dir_input)),
+                            .child(line_edit(&dir_input, cx)),
                     )
                     .child(
                         div()
@@ -2841,7 +2837,7 @@ fn open_profile_dialog(
                                     .text_color(cx.theme().muted_foreground)
                                     .child(text.terminal_profile_startup_command.clone()),
                             )
-                            .child(Input::new(&command_input)),
+                            .child(line_edit(&command_input, cx)),
                     ),
             )
             .footer(
@@ -2851,13 +2847,13 @@ fn open_profile_dialog(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("terminal-profile-cancel")
+                        ShellButton::new("terminal-profile-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(cancel.clone()),
                     )
                     .child(
-                        Button::new("terminal-profile-confirm")
+                        ShellButton::new("terminal-profile-confirm")
                             .label(text.session_action_confirm.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(confirm.clone()),
@@ -3382,7 +3378,7 @@ pub(crate) fn memory_advanced_toggle_button(
 ) -> gpui_kit::AnyElement {
     let text = gpui_foundation::i18n::current(cx);
     let open = MemoryPageState::current(cx).advanced_open;
-    Button::new("memory-advanced-toggle")
+    ShellButton::new("memory-advanced-toggle")
         .label(if open {
             text.memory_action_collapse_advanced.clone()
         } else {
@@ -3534,13 +3530,13 @@ fn open_memory_confirm_dialog(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("memory-confirm-cancel")
+                        ShellButton::new("memory-confirm-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(cancel.clone()),
                     )
                     .child(
-                        Button::new("memory-confirm-accept")
+                        ShellButton::new("memory-confirm-accept")
                             .label(confirm_label.clone())
                             .with_variant(match kind {
                                 MemoryResetKind::Settings => ButtonVariant::Primary,
@@ -3801,7 +3797,7 @@ fn permission_rules_readonly_row(text: &ShellText, cx: &App) -> gpui_kit::AnyEle
         }
     }
     column = column.child(
-        Button::new("permission-rules-manage")
+        ShellButton::new("permission-rules-manage")
             .label(text.settings_permission_rules_manage.clone())
             .small()
             .outline()
@@ -3871,7 +3867,7 @@ fn permission_rule_row(
         menu
     });
 
-    let up = Button::new(SharedString::from(format!("permission-rule-{rule_id}-up")))
+    let up = ShellButton::new(SharedString::from(format!("permission-rule-{rule_id}-up")))
         .label("↑")
         .small()
         .with_variant(ButtonVariant::Ghost)
@@ -3884,7 +3880,7 @@ fn permission_rule_row(
             });
             cx.refresh_windows();
         });
-    let down = Button::new(SharedString::from(format!(
+    let down = ShellButton::new(SharedString::from(format!(
         "permission-rule-{rule_id}-down"
     )))
     .label("↓")
@@ -3899,7 +3895,7 @@ fn permission_rule_row(
         });
         cx.refresh_windows();
     });
-    let remove = Button::new(SharedString::from(format!(
+    let remove = ShellButton::new(SharedString::from(format!(
         "permission-rule-{rule_id}-remove"
     )))
     .label("×")
@@ -3971,7 +3967,7 @@ fn permission_rule_input(
             input.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
         }
     });
-    Input::new(&state.read(cx).0).small().into_any_element()
+    line_edit(&state.read(cx).0, cx).into_any_element()
 }
 
 /// Add / Save / Discard under the editor rows.
@@ -3992,7 +3988,7 @@ fn permission_rules_actions_row(text: &ShellText, cx: &App) -> gpui_kit::AnyElem
     }
     row = row
         .child(
-            Button::new("permission-rules-add")
+            ShellButton::new("permission-rules-add")
                 .label(text.settings_permission_rules_add.clone())
                 .small()
                 .outline()
@@ -4011,7 +4007,7 @@ fn permission_rules_actions_row(text: &ShellText, cx: &App) -> gpui_kit::AnyElem
                 }),
         )
         .child(
-            Button::new("permission-rules-save")
+            ShellButton::new("permission-rules-save")
                 .label(text.settings_permission_rules_save.clone())
                 .small()
                 .with_variant(ButtonVariant::Primary)
@@ -4019,7 +4015,7 @@ fn permission_rules_actions_row(text: &ShellText, cx: &App) -> gpui_kit::AnyElem
                 .on_click(move |_, _window, cx| save_permission_rules(cx)),
         )
         .child(
-            Button::new("permission-rules-discard")
+            ShellButton::new("permission-rules-discard")
                 .label(text.settings_permission_rules_discard.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -4389,8 +4385,8 @@ pub(crate) fn websearch_credential_field(
                 }),
         );
         let save_view = view.clone();
-        column = column.child(Input::new(&input)).child(
-            Button::new("websearch-save-credential")
+        column = column.child(line_edit(&input, cx)).child(
+            ShellButton::new("websearch-save-credential")
                 .label(text.websearch_save.clone())
                 .small()
                 .with_variant(ButtonVariant::Secondary)
@@ -4988,7 +4984,7 @@ pub(crate) fn usage_overview_body(
     );
     let refresh_view = view.clone();
     controls = controls.child(
-        Button::new("usage-refresh")
+        ShellButton::new("usage-refresh")
             .label(text.settings_usage_refresh.clone())
             .small()
             .with_variant(ButtonVariant::Ghost)
@@ -5128,7 +5124,7 @@ pub(crate) fn usage_distributions_body(
         .map(|filter| filter.0.trim().to_lowercase())
         .unwrap_or_default();
     let mut column = div().v_flex().gap_2().w_full();
-    column = column.child(div().w(px(260.)).child(Input::new(&filter_entity).small()));
+    column = column.child(div().w(px(260.)).child(line_edit(&filter_entity, cx)));
     column = column.child(usage_distribution(
         &text.usage_models,
         &stats.by_model,
@@ -6536,7 +6532,7 @@ pub(crate) fn archived_sessions_field(
         .justify_end()
         .gap_2()
         .child(
-            Button::new("archived-refresh")
+            ShellButton::new("archived-refresh")
                 .label(text.settings_archived_refresh.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -6550,7 +6546,7 @@ pub(crate) fn archived_sessions_field(
     if has_rows {
         let delete_all_view = view.clone();
         actions = actions.child(
-            Button::new("archived-delete-all")
+            ShellButton::new("archived-delete-all")
                 .label(text.settings_archived_delete_all.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -6770,7 +6766,7 @@ fn archived_row(
                 .gap_1()
                 .flex_shrink_0()
                 .child(
-                    Button::new(SharedString::from(format!(
+                    ShellButton::new(SharedString::from(format!(
                         "archived-restore-{}",
                         row.session_id
                     )))
@@ -6799,7 +6795,7 @@ fn archived_row(
                     }),
                 )
                 .child(
-                    Button::new(SharedString::from(format!(
+                    ShellButton::new(SharedString::from(format!(
                         "archived-delete-{}",
                         row.session_id
                     )))
@@ -6884,13 +6880,13 @@ fn open_archived_delete_dialog(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("archived-delete-cancel")
+                        ShellButton::new("archived-delete-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(cancel.clone()),
                     )
                     .child(
-                        Button::new("archived-delete-confirm")
+                        ShellButton::new("archived-delete-confirm")
                             .label(text.session_delete.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(confirm.clone()),
@@ -6989,13 +6985,13 @@ fn open_archived_delete_all_dialog(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("archived-delete-all-cancel")
+                        ShellButton::new("archived-delete-all-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(cancel.clone()),
                     )
                     .child(
-                        Button::new("archived-delete-all-confirm")
+                        ShellButton::new("archived-delete-all-confirm")
                             .label(text.settings_archived_delete_all.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(confirm.clone()),
@@ -7047,7 +7043,7 @@ pub(crate) fn diagnostics_logs_field(text: &ShellText, cx: &App) -> gpui_kit::An
                 .child(display),
         )
         .child(
-            Button::new("diagnostics-open-logs")
+            ShellButton::new("diagnostics-open-logs")
                 .label(text.settings_logs_open.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -7060,8 +7056,8 @@ pub(crate) fn diagnostics_logs_field(text: &ShellText, cx: &App) -> gpui_kit::An
 
 /// The diagnostics bundle export action, shared by the component and card
 /// pipelines; the destructive step stays behind the confirm dialog.
-pub(crate) fn diagnostics_export_button(text: &ShellText) -> gpui_kit::component::button::Button {
-    Button::new("diagnostics-export")
+pub(crate) fn diagnostics_export_button(text: &ShellText) -> ShellButton {
+    ShellButton::new("diagnostics-export")
         .label(text.settings_diagnostics_export_action.clone())
         .small()
         .with_variant(ButtonVariant::Secondary)
@@ -7210,13 +7206,13 @@ fn open_export_confirm(window: &mut Window, cx: &mut App) {
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("diagnostics-export-cancel")
+                        ShellButton::new("diagnostics-export-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(cancel.clone()),
                     )
                     .child(
-                        Button::new("diagnostics-export-confirm")
+                        ShellButton::new("diagnostics-export-confirm")
                             .label(text.settings_diagnostics_export_confirm.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(confirm.clone()),

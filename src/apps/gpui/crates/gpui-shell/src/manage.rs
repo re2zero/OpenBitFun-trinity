@@ -12,18 +12,17 @@ use std::path::Path;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, StyledExt, WindowExt};
+use gpui_kit::component::{ActiveTheme, Sizable, StyledExt, WindowExt};
 use gpui_kit::{
     Anchor, App, Background, BorderStyle, Bounds, ClipboardItem, Context, Corners, Edges,
     FontWeight, Global, Hsla, PathBuilder, SharedString, WeakEntity, Window, canvas, div, point,
     prelude::*, px, size,
 };
 
-use crate::dtk_controls::{ShellButton, ShellCheckbox, ShellSwitch, line_edit};
+use crate::dtk_controls::{ShellButton, ShellCheckbox, ShellSwitch, line_edit, text_edit};
 use crate::settings_cards::{SettingsCard, SettingsCardRow};
 use crate::shell::ShellWindow;
 use gpui_foundation::i18n::{self, ShellText};
@@ -2002,19 +2001,14 @@ pub(crate) fn agents_controls(
         .min_w_0()
         .pb_1();
     if let Some(input) = input {
-        row = row.child(
-            div()
-                .flex_1()
-                .min_w(px(220.))
-                .child(Input::new(&input).small()),
-        );
+        row = row.child(div().flex_1().min_w(px(220.)).child(line_edit(&input, cx)));
     }
     row = row
         .child(agents_source_menu(text, source))
         .child(agents_kind_menu(text, kind));
     let create_view = view;
     row = row.child(
-        Button::new("agent-create")
+        ShellButton::new("agent-create")
             .label(text.manage_agents_create.clone())
             .small()
             .with_variant(ButtonVariant::Secondary)
@@ -3796,7 +3790,7 @@ fn harness_card(
             let mode_name = row.name.clone();
             card = card.child(
                 div().flex().flex_row().justify_end().child(
-                    Button::new(SharedString::from(format!("harness-skills-{profile}")))
+                    ShellButton::new(SharedString::from(format!("harness-skills-{profile}")))
                         .label(text.mode_skills_open.clone())
                         .small()
                         .with_variant(ButtonVariant::Secondary)
@@ -3868,7 +3862,7 @@ fn agent_row_actions(
     let detail_id = card.id.clone();
     let detail_mode_kind = kind == AgentListKind::Modes;
     badges = badges.child(
-        Button::new(SharedString::from(format!("agent-detail-{}", card.id)))
+        ShellButton::new(SharedString::from(format!("agent-detail-{}", card.id)))
             .label(text.agent_detail_open.clone())
             .small()
             .with_variant(ButtonVariant::Ghost)
@@ -3887,7 +3881,7 @@ fn agent_row_actions(
         let mode_name = card.name.clone();
         let skills_view = view.clone();
         badges = badges.child(
-            Button::new(SharedString::from(format!("agent-skills-{}", card.id)))
+            ShellButton::new(SharedString::from(format!("agent-skills-{}", card.id)))
                 .label(text.mode_skills_open.clone())
                 .small()
                 .with_variant(ButtonVariant::Secondary)
@@ -3916,7 +3910,7 @@ fn agent_row_actions(
         let edit_view = view.clone();
         let edit_id = card.id.clone();
         badges = badges.child(
-            Button::new(SharedString::from(format!("agent-edit-{}", card.id)))
+            ShellButton::new(SharedString::from(format!("agent-edit-{}", card.id)))
                 .label(text.agent_card_edit.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -3928,7 +3922,7 @@ fn agent_row_actions(
         let delete_id = card.id.clone();
         let delete_name = card.name.clone();
         badges = badges.child(
-            Button::new(SharedString::from(format!("agent-delete-{}", card.id)))
+            ShellButton::new(SharedString::from(format!("agent-delete-{}", card.id)))
                 .label(text.manage_agent_delete.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -4507,7 +4501,7 @@ pub(crate) fn open_mcp_import_dialog(
             .child(dialog_field(
                 &text.manage_mcp_import_paste,
                 cx.theme().muted_foreground,
-                Textarea::new(&text_state).h(px(160.)),
+                text_edit(&text_state, cx).h(px(160.)),
             ))
             .child(
                 div()
@@ -4518,10 +4512,10 @@ pub(crate) fn open_mcp_import_dialog(
                     .child(div().flex_1().min_w_0().child(dialog_field(
                         &text.manage_mcp_import_path,
                         cx.theme().muted_foreground,
-                        Input::new(&path_input),
+                        line_edit(&path_input, cx),
                     )))
                     .child(
-                        Button::new("mcp-import-read")
+                        ShellButton::new("mcp-import-read")
                             .label(text.manage_mcp_import_read.clone())
                             .small()
                             .with_variant(ButtonVariant::Secondary)
@@ -4530,7 +4524,7 @@ pub(crate) fn open_mcp_import_dialog(
             )
             .child(
                 div().flex().flex_row().justify_end().child(
-                    Button::new("mcp-import-preview")
+                    ShellButton::new("mcp-import-preview")
                         .label(text.manage_mcp_import_preview.clone())
                         .small()
                         .with_variant(ButtonVariant::Secondary)
@@ -4567,7 +4561,7 @@ pub(crate) fn open_mcp_import_dialog(
                 .rounded(cx.theme().radius)
                 .bg(cx.theme().muted)
                 .child(
-                    Checkbox::new(SharedString::from(format!(
+                    ShellCheckbox::new(SharedString::from(format!(
                         "mcp-import-{}",
                         candidate.source_id
                     )))
@@ -4596,7 +4590,7 @@ pub(crate) fn open_mcp_import_dialog(
                                 .text_color(cx.theme().muted_foreground)
                                 .child(i18n::manage_mcp_import_id(&candidate.source_id, cx)),
                         )
-                        .child(Input::new(input).small()),
+                        .child(line_edit(input, cx)),
                 );
             }
             if let Some(problem) = problem {
@@ -4623,13 +4617,13 @@ pub(crate) fn open_mcp_import_dialog(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("mcp-import-cancel")
+                        ShellButton::new("mcp-import-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(cancel.clone()),
                     )
                     .child(
-                        Button::new("mcp-import-confirm")
+                        ShellButton::new("mcp-import-confirm")
                             .label(text.manage_mcp_import_selected.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(import.clone()),
@@ -4788,7 +4782,7 @@ pub(crate) fn open_mcp_auth_dialog(
             };
             let start_id = server_id.clone();
             content = content.child(
-                Button::new("mcp-auth-oauth-start")
+                ShellButton::new("mcp-auth-oauth-start")
                     .label(label)
                     .small()
                     .with_variant(ButtonVariant::Primary)
@@ -4822,7 +4816,7 @@ pub(crate) fn open_mcp_auth_dialog(
         content = content.child(dialog_field(
             &text.manage_mcp_auth_token_label,
             muted,
-            div().w_full().child(Input::new(&token_input)),
+            div().w_full().child(line_edit(&token_input, cx)),
         ));
         if let Some(error) = &state.error {
             content = content.child(div().text_xs().text_color(danger).child(error.clone()));
@@ -4835,7 +4829,7 @@ pub(crate) fn open_mcp_auth_dialog(
         let mut buttons = div().flex().gap_2().flex_shrink_0();
         if state.auth_configured {
             buttons = buttons.child(
-                Button::new("mcp-auth-clear")
+                ShellButton::new("mcp-auth-clear")
                     .label(text.manage_mcp_auth_clear.clone())
                     .small()
                     .with_variant(ButtonVariant::Ghost)
@@ -4851,7 +4845,7 @@ pub(crate) fn open_mcp_auth_dialog(
                     }),
             );
         }
-        let cancel = Button::new("mcp-auth-cancel")
+        let cancel = ShellButton::new("mcp-auth-cancel")
             .label(if flow_active {
                 text.manage_mcp_auth_cancel_flow.clone()
             } else {
@@ -4869,7 +4863,7 @@ pub(crate) fn open_mcp_auth_dialog(
                 window.close_dialog(cx);
             });
         let token_value_input = token_input.clone();
-        let save = Button::new("mcp-auth-save")
+        let save = ShellButton::new("mcp-auth-save")
             .label(text.manage_mcp_auth_save.clone())
             .small()
             .with_variant(ButtonVariant::Primary)
@@ -4979,7 +4973,7 @@ fn mcp_card_actions(text: &ShellText, view: WeakEntity<ShellWindow>) -> gpui_kit
         .items_center()
         .gap_2()
         .child(
-            Button::new("mcp-import")
+            ShellButton::new("mcp-import")
                 .label(import_label)
                 .small()
                 .outline()
@@ -4988,7 +4982,7 @@ fn mcp_card_actions(text: &ShellText, view: WeakEntity<ShellWindow>) -> gpui_kit
                 }),
         )
         .child(
-            Button::new("mcp-json-edit")
+            ShellButton::new("mcp-json-edit")
                 .label(json_label)
                 .small()
                 .outline()
@@ -5046,7 +5040,7 @@ fn mcp_server_actions(
         let auth_view = view.clone();
         let auth_id = server.id.clone();
         actions = actions.child(
-            Button::new(SharedString::from(format!("mcp-auth-{}", server.id)))
+            ShellButton::new(SharedString::from(format!("mcp-auth-{}", server.id)))
                 .label(text.manage_mcp_auth.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -5058,7 +5052,7 @@ fn mcp_server_actions(
     if !server.state.running() {
         let action_id = server.id.clone();
         actions = actions.child(
-            Button::new(SharedString::from(format!("mcp-start-{}", server.id)))
+            ShellButton::new(SharedString::from(format!("mcp-start-{}", server.id)))
                 .label(text.manage_mcp_start.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -5070,7 +5064,7 @@ fn mcp_server_actions(
     if server.state.running() {
         let stop_id = server.id.clone();
         actions = actions.child(
-            Button::new(SharedString::from(format!("mcp-stop-{}", server.id)))
+            ShellButton::new(SharedString::from(format!("mcp-stop-{}", server.id)))
                 .label(text.manage_mcp_stop.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -5080,7 +5074,7 @@ fn mcp_server_actions(
         );
         let restart_id = server.id.clone();
         actions = actions.child(
-            Button::new(SharedString::from(format!("mcp-restart-{}", server.id)))
+            ShellButton::new(SharedString::from(format!("mcp-restart-{}", server.id)))
                 .label(text.manage_mcp_restart.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -5093,7 +5087,7 @@ fn mcp_server_actions(
         let toggle_id = server.id.clone();
         let enable = !server.enabled;
         actions = actions.child(
-            Button::new(SharedString::from(format!("mcp-toggle-{}", server.id)))
+            ShellButton::new(SharedString::from(format!("mcp-toggle-{}", server.id)))
                 .label(if enable {
                     text.manage_mcp_enable.clone()
                 } else {
@@ -5109,7 +5103,7 @@ fn mcp_server_actions(
         let browse_id = server.id.clone();
         let browse_name = server.name.clone();
         actions = actions.child(
-            Button::new(SharedString::from(format!("mcp-browse-{}", server.id)))
+            ShellButton::new(SharedString::from(format!("mcp-browse-{}", server.id)))
                 .label(text.manage_mcp_browse.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -5126,7 +5120,7 @@ fn mcp_server_actions(
         let delete_view = view.clone();
         let delete_id = server.id.clone();
         actions = actions.child(
-            Button::new(SharedString::from(format!("mcp-delete-{}", server.id)))
+            ShellButton::new(SharedString::from(format!("mcp-delete-{}", server.id)))
                 .label(text.manage_mcp_delete.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -5172,7 +5166,7 @@ fn notice_banner(
                 .child(notice.message.clone()),
         )
         .child(
-            Button::new("manage-notice-dismiss")
+            ShellButton::new("manage-notice-dismiss")
                 .label(text.manage_error_dismiss.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -5212,7 +5206,7 @@ fn agent_kind_button(
     active: bool,
     next_kind: bool,
 ) -> gpui_kit::AnyElement {
-    Button::new(SharedString::from(format!(
+    ShellButton::new(SharedString::from(format!(
         "agent-kind-{}",
         if next_kind { "mode" } else { "subagent" }
     )))
@@ -5241,7 +5235,7 @@ fn agent_level_button(
     active: bool,
     next_level: bool,
 ) -> gpui_kit::AnyElement {
-    Button::new(SharedString::from(format!(
+    ShellButton::new(SharedString::from(format!(
         "agent-level-{}",
         if next_level { "project" } else { "user" }
     )))
@@ -5438,22 +5432,22 @@ pub(crate) fn open_agent_create_dialog(
             .child(dialog_field(
                 &text.manage_agent_id,
                 label_color,
-                Input::new(&id_input).disabled(editing.is_some()),
+                line_edit(&id_input, cx).disabled(editing.is_some()),
             ))
             .child(dialog_field(
                 &text.manage_agent_name,
                 label_color,
-                Input::new(&name_input),
+                line_edit(&name_input, cx),
             ))
             .child(dialog_field(
                 &text.manage_agent_description,
                 label_color,
-                Input::new(&description_input),
+                line_edit(&description_input, cx),
             ))
             .child(dialog_field(
                 &text.manage_agent_prompt,
                 label_color,
-                Textarea::new(&prompt_input),
+                text_edit(&prompt_input, cx),
             ));
         if loading {
             content = content.child(
@@ -5479,13 +5473,13 @@ pub(crate) fn open_agent_create_dialog(
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("agent-create-cancel")
+                    ShellButton::new("agent-create-cancel")
                         .label(text.session_action_cancel.clone())
                         .with_variant(ButtonVariant::Ghost)
                         .on_click(cancel.clone()),
                 )
                 .child(
-                    Button::new("agent-create-confirm")
+                    ShellButton::new("agent-create-confirm")
                         .label(text.session_action_confirm.clone())
                         .with_variant(ButtonVariant::Primary)
                         .on_click(confirm.clone()),
@@ -5602,13 +5596,13 @@ pub(crate) fn open_agent_delete_confirm(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("agent-delete-cancel")
+                        ShellButton::new("agent-delete-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(cancel.clone()),
                     )
                     .child(
-                        Button::new("agent-delete-confirm")
+                        ShellButton::new("agent-delete-confirm")
                             .label(text.manage_agent_delete.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(confirm.clone()),
@@ -5881,20 +5875,22 @@ pub(crate) fn open_agent_detail(
                     for tool in tools {
                         let name = tool.name.clone();
                         let checked = state.pending_tools.contains(&name);
-                        let mut row =
-                            Checkbox::new(SharedString::from(format!("agent-tool-{}", tool.name)))
-                                .label(tool.name.clone())
-                                .checked(checked)
-                                .on_click(move |checked: &bool, _window, cx| {
-                                    let name = name.clone();
-                                    let checked = *checked;
-                                    AgentDetailState::mutate(cx, |state| {
-                                        state.pending_tools.retain(|existing| existing != &name);
-                                        if checked {
-                                            state.pending_tools.push(name);
-                                        }
-                                    });
-                                });
+                        let mut row = ShellCheckbox::new(SharedString::from(format!(
+                            "agent-tool-{}",
+                            tool.name
+                        )))
+                        .label(tool.name.clone())
+                        .checked(checked)
+                        .on_click(move |checked: &bool, _window, cx| {
+                            let name = name.clone();
+                            let checked = *checked;
+                            AgentDetailState::mutate(cx, |state| {
+                                state.pending_tools.retain(|existing| existing != &name);
+                                if checked {
+                                    state.pending_tools.push(name);
+                                }
+                            });
+                        });
                         if let Some(tip) = agent_tooltip_text(&tool.description) {
                             row = row.tooltip(tip);
                         }
@@ -5914,7 +5910,7 @@ pub(crate) fn open_agent_detail(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("agent-tools-reset")
+                        ShellButton::new("agent-tools-reset")
                             .label(text.agent_detail_reset.clone())
                             .small()
                             .with_variant(ButtonVariant::Ghost)
@@ -5941,7 +5937,7 @@ pub(crate) fn open_agent_detail(
                             }),
                     )
                     .child(
-                        Button::new("agent-tools-save")
+                        ShellButton::new("agent-tools-save")
                             .label(text.agent_detail_save.clone())
                             .small()
                             .with_variant(ButtonVariant::Primary)
@@ -6025,7 +6021,7 @@ pub(crate) fn open_agent_detail(
                             subagent.name.clone()
                         };
                         let disabled = subagent.external || state.busy;
-                        let mut row = Checkbox::new(SharedString::from(format!(
+                        let mut row = ShellCheckbox::new(SharedString::from(format!(
                             "agent-subagent-{}",
                             subagent.id
                         )))
@@ -6060,7 +6056,7 @@ pub(crate) fn open_agent_detail(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("agent-subagents-reset")
+                        ShellButton::new("agent-subagents-reset")
                             .label(text.agent_detail_reset.clone())
                             .small()
                             .with_variant(ButtonVariant::Ghost)
@@ -6074,7 +6070,7 @@ pub(crate) fn open_agent_detail(
                             }),
                     )
                     .child(
-                        Button::new("agent-subagents-save")
+                        ShellButton::new("agent-subagents-save")
                             .label(text.agent_detail_save.clone())
                             .small()
                             .with_variant(ButtonVariant::Primary)
@@ -6160,7 +6156,7 @@ fn agent_detail_close_footer(text: ShellText) -> gpui_kit::AnyElement {
         .flex_row()
         .justify_end()
         .child(
-            Button::new("agent-detail-close")
+            ShellButton::new("agent-detail-close")
                 .label(text.agent_detail_close.clone())
                 .with_variant(ButtonVariant::Ghost)
                 .on_click(move |_, window, cx| {
@@ -6325,7 +6321,7 @@ pub(crate) fn open_mode_skills_dialog(
         let cancel_view = builder_view.clone();
         let footer = match state.phase {
             ModeSkillsPhase::Loading => div().flex().flex_row().justify_end().child(
-                Button::new("mode-skills-close")
+                ShellButton::new("mode-skills-close")
                     .label(text.session_action_cancel.clone())
                     .with_variant(ButtonVariant::Ghost)
                     .on_click(move |_, window, cx| {
@@ -6338,7 +6334,7 @@ pub(crate) fn open_mode_skills_dialog(
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("mode-skills-close")
+                    ShellButton::new("mode-skills-close")
                         .label(text.session_action_cancel.clone())
                         .with_variant(ButtonVariant::Ghost)
                         .on_click(move |_, window, cx| {
@@ -6346,7 +6342,7 @@ pub(crate) fn open_mode_skills_dialog(
                         }),
                 )
                 .child(
-                    Button::new("mode-skills-edit")
+                    ShellButton::new("mode-skills-edit")
                         .label(text.mode_skills_edit.clone())
                         .small()
                         .with_variant(ButtonVariant::Primary)
@@ -6369,7 +6365,7 @@ pub(crate) fn open_mode_skills_dialog(
                 .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("mode-skills-reset")
+                    ShellButton::new("mode-skills-reset")
                         .label(text.mode_skills_reset.clone())
                         .small()
                         .with_variant(ButtonVariant::Ghost)
@@ -6405,7 +6401,7 @@ pub(crate) fn open_mode_skills_dialog(
                         }),
                 )
                 .child(
-                    Button::new("mode-skills-cancel")
+                    ShellButton::new("mode-skills-cancel")
                         .label(text.session_action_cancel.clone())
                         .small()
                         .with_variant(ButtonVariant::Ghost)
@@ -6424,7 +6420,7 @@ pub(crate) fn open_mode_skills_dialog(
                         }),
                 )
                 .child(
-                    Button::new("mode-skills-save")
+                    ShellButton::new("mode-skills-save")
                         .label(text.session_action_confirm.clone())
                         .small()
                         .with_variant(ButtonVariant::Primary)
@@ -6479,7 +6475,7 @@ fn mode_skill_row(
             let key = row.key.clone();
             let toggle_view = view.clone();
             head = head.child(
-                Checkbox::new(SharedString::from(format!("mode-skill-{}", row.key)))
+                ShellCheckbox::new(SharedString::from(format!("mode-skill-{}", row.key)))
                     .label(row.name.clone())
                     .checked(state.is_selected(&row.key))
                     .on_click(move |_: &bool, _window, cx| {
@@ -6668,7 +6664,7 @@ pub(crate) fn open_json_editor_dialog(
                     .child(text.manage_mcp_json_loading.clone()),
             );
         }
-        content = content.child(Textarea::new(&state).h(px(320.)));
+        content = content.child(text_edit(&state, cx).h(px(320.)));
         if let Some(error) = error {
             content = content.child(div().text_xs().text_color(cx.theme().danger).child(error));
         }
@@ -6685,13 +6681,13 @@ pub(crate) fn open_json_editor_dialog(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("mcp-json-reload")
+                        ShellButton::new("mcp-json-reload")
                             .label(text.manage_mcp_refresh.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(reload.clone()),
                     )
                     .child(
-                        Button::new("mcp-json-save")
+                        ShellButton::new("mcp-json-save")
                             .label(text.manage_mcp_json_save.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(save.clone()),
@@ -6875,7 +6871,7 @@ pub(crate) fn open_browse_dialog(
                                 .child(read.uri.clone()),
                         )
                         .child(
-                            Button::new("mcp-resource-close")
+                            ShellButton::new("mcp-resource-close")
                                 .icon(IconName::Close)
                                 .small()
                                 .with_variant(ButtonVariant::Ghost)
@@ -6920,7 +6916,7 @@ pub(crate) fn open_browse_dialog(
             content = content.child(resource_panel);
             content = content.child(entries);
             content = content.child(
-                Button::new("mcp-browse-refresh")
+                ShellButton::new("mcp-browse-refresh")
                     .label(text.manage_mcp_refresh.clone())
                     .small()
                     .with_variant(ButtonVariant::Secondary)
@@ -7015,13 +7011,13 @@ pub(crate) fn open_delete_confirm(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("mcp-delete-cancel")
+                        ShellButton::new("mcp-delete-cancel")
                             .label(text.session_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(cancel.clone()),
                     )
                     .child(
-                        Button::new("mcp-delete-confirm")
+                        ShellButton::new("mcp-delete-confirm")
                             .label(text.manage_mcp_delete.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(confirm.clone()),
@@ -7105,7 +7101,7 @@ pub(crate) fn open_interaction_dialog(
             .child(dialog_field(
                 &text.manage_interaction_result_hint,
                 label_color,
-                Textarea::new(&result_input).h(px(160.)),
+                text_edit(&result_input, cx).h(px(160.)),
             ));
         if let Some(error) = error {
             content = content.child(div().text_xs().text_color(cx.theme().danger).child(error));
@@ -7121,13 +7117,13 @@ pub(crate) fn open_interaction_dialog(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("mcp-interaction-reject")
+                        ShellButton::new("mcp-interaction-reject")
                             .label(text.manage_interaction_reject.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(reject.clone()),
                     )
                     .child(
-                        Button::new("mcp-interaction-approve")
+                        ShellButton::new("mcp-interaction-approve")
                             .label(text.manage_interaction_approve.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(approve.clone()),

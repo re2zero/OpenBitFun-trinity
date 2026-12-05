@@ -49,8 +49,10 @@ use gpui_kit::{
 
 /// Re-exported DTK input facades: the kernel is the same gpui-kit `Input`
 /// entity the call sites already own, so input state/events/selectors survive.
+/// `spin_box`/`text_edit` wrap the same `NumberInput`/`Textarea` subjects the
+/// settings cards already hold.
 #[allow(unused_imports)]
-pub(crate) use dtk_gpui::widgets::{line_edit, search_edit};
+pub(crate) use dtk_gpui::widgets::{line_edit, search_edit, spin_box, text_edit};
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -162,6 +164,12 @@ impl ShellButton {
 
     /// See [`Self::small`].
     pub(crate) fn xsmall(self) -> Self {
+        self
+    }
+
+    /// DTK `DPushButton` has no outline branch (mapping doc G-1); the call
+    /// site keeps reading unchanged and renders the plain push button.
+    pub(crate) fn outline(self) -> Self {
         self
     }
 
@@ -294,6 +302,7 @@ dtk_clickable!(IconButton);
 #[derive(Clone, gpui_kit::IntoElement)]
 pub(crate) struct ShellSwitch {
     id: ElementId,
+    label: Option<SharedString>,
     checked: bool,
     disabled: bool,
     on_click: Option<Rc<dyn Fn(&bool, &mut Window, &mut App) + 'static>>,
@@ -304,6 +313,7 @@ impl ShellSwitch {
     pub(crate) fn new(id: impl Into<ElementId>) -> Self {
         Self {
             id: id.into(),
+            label: None,
             checked: false,
             disabled: false,
             on_click: None,
@@ -318,6 +328,13 @@ impl ShellSwitch {
 
     pub(crate) fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Accessible name (DSwitchButton has no visible text; the DTK label is
+    /// the a11y name). Mirrors the gpui-kit `accessibility_label` builder.
+    pub(crate) fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
         self
     }
 
@@ -340,6 +357,7 @@ impl RenderOnce for ShellSwitch {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let ShellSwitch {
             id,
+            label,
             checked,
             disabled,
             on_click,
@@ -348,6 +366,9 @@ impl RenderOnce for ShellSwitch {
         let mut switch = SwitchButton::new(id.clone())
             .checked(checked)
             .disabled(disabled);
+        if let Some(label) = label {
+            switch = switch.label(label);
+        }
         if let Some(cb) = on_click {
             switch = switch.on_change(move |next, window, cx| cb(next, window, cx));
         }
@@ -370,6 +391,7 @@ pub(crate) struct ShellCheckbox {
     label: Option<SharedString>,
     checked: bool,
     disabled: bool,
+    tooltip: Option<SharedString>,
     on_click: Option<Rc<dyn Fn(&bool, &mut Window, &mut App) + 'static>>,
     style: StyleRefinement,
 }
@@ -381,6 +403,7 @@ impl ShellCheckbox {
             label: None,
             checked: false,
             disabled: false,
+            tooltip: None,
             on_click: None,
             style: StyleRefinement::default(),
         }
@@ -401,6 +424,11 @@ impl ShellCheckbox {
         self
     }
 
+    pub(crate) fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+
     pub(crate) fn on_click(
         mut self,
         handler: impl Fn(&bool, &mut Window, &mut App) + 'static,
@@ -417,12 +445,13 @@ impl Styled for ShellCheckbox {
 }
 
 impl RenderOnce for ShellCheckbox {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let ShellCheckbox {
             id,
             label,
             checked,
             disabled,
+            tooltip,
             on_click,
             style,
         } = self;
@@ -435,10 +464,25 @@ impl RenderOnce for ShellCheckbox {
         if let Some(cb) = on_click {
             checkbox = checkbox.on_change(move |next, window, cx| cb(next, window, cx));
         }
-        let wrapper = div()
-            .id(id)
-            .child(checkbox.into_any_element())
-            .refine_style(&style);
+        let inner = checkbox.into_any_element();
+        let inner = match tooltip {
+            Some(text) => {
+                let state = window.use_keyed_state(
+                    ElementId::from((id.clone(), SharedString::from("dtk-tooltip"))),
+                    cx,
+                    |_, _| ToolTipState::new(),
+                );
+                HoverToolTip::new(
+                    ElementId::from((id.clone(), SharedString::from("dtk-tooltip-host"))),
+                    inner,
+                    state,
+                    text,
+                )
+                .into_any_element()
+            }
+            None => inner,
+        };
+        let wrapper = div().id(id).child(inner).refine_style(&style);
         observed(wrapper)
     }
 }
