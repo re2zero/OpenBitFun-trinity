@@ -7,6 +7,9 @@ description = "Leaf foundations of the OpenBitFun GPUI shell: i18n, theming, and
 
 [dependencies]
 gpui-kit = { workspace = true }
+# T2: the DTK component line (theme/icons/widgets) replaces the retired ely
+# bridge as the font/palette/icon truth. Path-sourced per D3 until T10.
+dtk-gpui = { workspace = true }
 openbitfun-core = { path = "../../../../../src/crates/assembly/core", features = [
     "i18n-runtime",
 ] }

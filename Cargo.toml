@@ -341,6 +341,12 @@ rustls = { version = "0.23", default-features = false }
 # of the retired Ely line leave no gap (D8: the font stack belongs to dtk-gpui
 # from T2 on).
 gpui-kit = "=0.11.0"
+# D20: same single dependency line for the DTK component library — dtk-gpui
+# re-exports theme/icons/widgets and pins the same gpui-kit 0.11.0, so the
+# workspace keeps one gpui-pre graph. T2 takes it as a path source (D3: the
+# working tree is the reference until the dtk repo settles); T10 swaps this
+# line for a git rev once that repo is pushed and tagged.
+dtk-gpui = { path = "../../deeprs/dtk-gpui" }
 
 [patch.crates-io]
 # Restore compatibility with Rust's never-type fallback in the Linux D-Bus calls.

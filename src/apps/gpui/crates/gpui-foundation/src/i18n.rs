@@ -1655,6 +1655,10 @@ pub fn load_locale(locale: LocaleId, cx: &mut App) {
     // The component library keeps its own copy (settings page navigation,
     // list search placeholders, dialog defaults); point it at the same locale.
     gpui_kit::component::set_locale(component_locale(locale));
+    // The DTK widget catalogs share that same rust-i18n global (D7); the
+    // explicit seam keeps them on one locale even if the component library
+    // ever stops writing it.
+    crate::dtk_support::set_locale(component_locale(locale));
     cx.refresh_windows();
     tracing::info!("Shell locale loaded: {}", locale.as_str());
     // The tray labels are resolved through the same service; the shell hooks

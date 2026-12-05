@@ -7,7 +7,7 @@
 #![allow(unused_imports)]
 
 use crate::{markdown, runtime, settings};
-use gpui_foundation::{i18n, theme};
+use gpui_foundation::{dtk_support, i18n, theme};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -2952,9 +2952,13 @@ pub fn launch_main_window(tokio_handle: tokio::runtime::Handle) {
     let view_event_tx = event_tx.clone();
 
     gpui_kit::application()
-        .with_assets(ShellAssets)
+        .with_assets(dtk_support::compose_assets(ShellAssets))
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            // T2: DTK theme/icon globals and the font truth land before the
+            // shell preset below, which keeps the current colors until T3
+            // makes the DTK palette the truth.
+            dtk_support::init(cx);
 
             // Global search palette shortcut (R1b), matching the desktop's
             // Ctrl K, plus the sidebar drawer toggle (web Ctrl B). Both come

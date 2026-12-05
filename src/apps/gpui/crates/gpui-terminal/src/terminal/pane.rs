@@ -26,7 +26,6 @@ const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT_RATIO: f32 = 1.31;
 const MIN_COLS: u16 = 20;
 const MIN_ROWS: u16 = 6;
-const MONO_FONT: &str = "DejaVu Sans Mono";
 const DEFAULT_SHELL: &str = "/bin/bash";
 const PANEL_HEIGHT: f32 = 300.;
 
@@ -94,9 +93,13 @@ fn resolve_font_size(configured: u32) -> f32 {
 /// stack written for the Web UI still lands on a real face instead of silently
 /// falling back to a proportional font the grid cannot align. The installed
 /// spelling is what the text system is asked for. A configured stack that
-/// resolves to nothing keeps the default and says so, rather than reporting a
-/// font that is not what is drawn.
-fn resolve_font_family(configured: &str, available: &[String]) -> SharedString {
+/// resolves to nothing keeps `default_family` — the shell's mono truth, which
+/// `dtk_support` installs on the theme from the DTK font config.
+fn resolve_font_family(
+    configured: &str,
+    default_family: &SharedString,
+    available: &[String],
+) -> SharedString {
     let resolved = configured
         .split(',')
         .map(|part| part.trim().trim_matches(['"', '\'']).trim())
@@ -114,10 +117,10 @@ fn resolve_font_family(configured: &str, available: &[String]) -> SharedString {
                 tracing::warn!(
                     "Terminal font family '{}' is not installed; using {}",
                     configured,
-                    MONO_FONT
+                    default_family
                 );
             }
-            SharedString::from(MONO_FONT)
+            default_family.clone()
         }
     }
 }
@@ -160,8 +163,11 @@ impl TerminalPane {
             cx.theme().accent,
         );
         let font_size = resolve_font_size(settings.font_size);
-        let font_family =
-            resolve_font_family(&settings.font_family, &cx.text_system().all_font_names());
+        let font_family = resolve_font_family(
+            &settings.font_family,
+            &cx.theme().mono_font_family,
+            &cx.text_system().all_font_names(),
+        );
         let font_family_configured = settings.font_family.clone();
         let scrollback = resolve_scrollback(settings.scrollback);
         let executable = resolve_shell(&settings.default_shell);
@@ -247,8 +253,11 @@ impl TerminalPane {
         self.font_size = font_size;
         if family_changed {
             self.font_family_configured = settings.font_family.clone();
-            self.font_family =
-                resolve_font_family(&settings.font_family, &cx.text_system().all_font_names());
+            self.font_family = resolve_font_family(
+                &settings.font_family,
+                &cx.theme().mono_font_family,
+                &cx.text_system().all_font_names(),
+            );
         }
         cx.notify();
     }
@@ -1154,11 +1163,10 @@ mod tests {
     use super::{
         grid_point_at, key_to_bytes, line_height, paste_payload, resolve_font_family,
         resolve_font_size, resolve_scrollback, resolve_shell, selection_span, Side, FONT_SIZE,
-        MONO_FONT,
     };
     use crate::terminal::emulator::{TerminalEmulator, DEFAULT_SCROLLBACK_LINES};
     use alacritty_terminal::index::{Line as GridLine, Side as TermSide};
-    use gpui_kit::{point, px, size, Bounds};
+    use gpui_kit::{point, px, size, Bounds, SharedString};
 
     fn bounds() -> Bounds<gpui_kit::Pixels> {
         Bounds {
@@ -1376,29 +1384,43 @@ mod tests {
             "JetBrains Mono".to_string(),
             "DejaVu Sans Mono".to_string(),
         ];
+        // The shell's mono truth comes from the theme (dtk_support installs
+        // the DTK font config on it); the grid falls back to exactly that.
+        let default = SharedString::from("Theme Mono");
         // Web UI style stacks carry quotes and a generic tail.
         assert_eq!(
-            resolve_font_family("\"JetBrains Mono\", \"Fira Code\", monospace", &installed)
-                .as_ref(),
+            resolve_font_family(
+                "\"JetBrains Mono\", \"Fira Code\", monospace",
+                &default,
+                &installed
+            )
+            .as_ref(),
             "JetBrains Mono"
         );
         // Case-insensitive match, first hit wins.
         assert_eq!(
-            resolve_font_family("fira code, jetbrains mono", &installed).as_ref(),
+            resolve_font_family("fira code, jetbrains mono", &default, &installed).as_ref(),
             "JetBrains Mono"
         );
         // Nothing installed or nothing configured: the shell default, never a
         // proportional fallback the grid cannot align.
         assert_eq!(
-            resolve_font_family("monospace", &installed).as_ref(),
-            MONO_FONT
+            resolve_font_family("monospace", &default, &installed).as_ref(),
+            "Theme Mono"
         );
-        assert_eq!(resolve_font_family("", &installed).as_ref(), MONO_FONT);
-        assert_eq!(resolve_font_family("  ", &installed).as_ref(), MONO_FONT);
+        assert_eq!(
+            resolve_font_family("", &default, &installed).as_ref(),
+            "Theme Mono"
+        );
+        assert_eq!(
+            resolve_font_family("  ", &default, &installed).as_ref(),
+            "Theme Mono"
+        );
         // The desktop Web UI default stack, on a machine with none of it.
         assert_eq!(
-            resolve_font_family("Consolas, \"Courier New\", monospace", &installed).as_ref(),
-            MONO_FONT
+            resolve_font_family("Consolas, \"Courier New\", monospace", &default, &installed)
+                .as_ref(),
+            "Theme Mono"
         );
     }
 
