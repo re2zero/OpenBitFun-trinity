@@ -1,3 +1,7 @@
+// T9：gpui-webview 宿主检测（`window.ipc` 由 lb-wry 安装）。不是 Tauri 机制
+// 仿真：宿主用 wry 原生 IPC，本函数只回答「是否在原生 webview 宿主里」。
+import { hasGpuiHost } from '@/platform/gpui-host/runtime';
+
 type TauriInternals = {
   invoke?: unknown;
   metadata?: {
@@ -13,11 +17,13 @@ const getTauriInternals = (): TauriInternals | undefined => {
 };
 
 export const isTauriRuntime = (): boolean => {
+  if (hasGpuiHost()) return true;
   const internals = getTauriInternals();
   return typeof internals?.invoke === 'function';
 };
 
 export const supportsNativeWindowControls = (): boolean => {
+  if (hasGpuiHost()) return true;
   // Tauri window APIs read metadata.currentWindow; browser builds must not call them without it.
   const currentWindow = getTauriInternals()?.metadata?.currentWindow;
   return isTauriRuntime() && typeof currentWindow?.label === 'string';
