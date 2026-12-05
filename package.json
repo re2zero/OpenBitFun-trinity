@@ -100,6 +100,7 @@
     "server:dev": "pnpm run plugin-host:prepare && cargo run --manifest-path src/apps/server/Cargo.toml",
     "server:build": "pnpm run plugin-host:prepare && node scripts/server-build.mjs",
     "frontend:build-all": "node scripts/frontend-build-all.mjs",
+    "build:gpui-host": "pnpm --dir src/web-ui exec vite build --config vite.config.gpui-host.ts",
     "preview": "pnpm --dir src/web-ui preview",
     "desktop:dev": "node scripts/dev.cjs desktop",
     "desktop:preview:debug": "node scripts/dev.cjs desktop-preview",

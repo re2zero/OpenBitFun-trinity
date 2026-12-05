@@ -8,6 +8,11 @@
  *
  * Usage (from src/web-ui):
  *   pnpm exec vite build --config vite.config.gpui-host.ts
+ * or repository-wide via the root script `pnpm run build:gpui-host`
+ * (r7-webview T2). Like `build:web`, it runs the stock production mode and
+ * assumes the root prebuild generation (copy-assets/generate-all) has run in
+ * this checkout; the output lands in the repository root dist-gpui-host/ for
+ * the dtkasset:// custom protocol to serve.
  */
 import path from 'node:path';
 import { defineConfig, type ConfigEnv, type UserConfig } from 'vite';
