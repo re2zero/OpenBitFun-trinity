@@ -17,7 +17,18 @@ chrono = { workspace = true }
 dirs = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
-tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
+regex = { workspace = true }
+url = { workspace = true }
+tokio = { workspace = true, features = [
+    "sync",
+    "rt",
+    "macros",
+    "time",
+    "process",
+    "io-util",
+    "fs",
+    "net",
+] }
 openbitfun-agent-runtime = { path = "../../execution/agent-runtime", features = [
     "agent-runtime",
 ] }
@@ -45,6 +56,8 @@ openbitfun-events = { path = "../../contracts/events" }
 openbitfun-services-core = { path = "../../services/services-core" }
 openbitfun-services-integrations = { path = "../../services/services-integrations", features = [
     "speech",
+    "skillhub",
+    "skill-market",
 ] }
 
 [dev-dependencies]

@@ -4559,6 +4559,14 @@ struct ShellBackendEmitter {
 #[async_trait::async_trait]
 impl openbitfun_events::EventEmitter for ShellBackendEmitter {
     async fn emit(&self, event_name: &str, payload: serde_json::Value) -> anyhow::Result<()> {
+        // r7-webview T15: the web page consumes the same backend-event bus the
+        // desktop webview receives (ACP permission requests, tool execution
+        // progress, user-question notices). Forward every event onto the face
+        // hop; the page's `event.listen` filter decides what it renders.
+        #[cfg(feature = "webview")]
+        {
+            crate::web_host::event_pump::push_frontend_event(event_name, payload.clone());
+        }
         if event_name == crate::manage::MCP_INTERACTION_EVENT {
             match serde_json::from_value::<crate::manage::McpInteractionRequest>(payload) {
                 Ok(request) => {
@@ -6148,6 +6156,27 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
         // loop below forwards PTY events onto the same face hop.
         let terminal_state =
             openbitfun_product_commands::commands::terminal::TerminalCommandState::new();
+        // T15: the agent domains read the same registry/tool/config services
+        // the shell runtime runs on. The Skills domain's remote file service
+        // slot stays empty (this host owns no SSH surface).
+        let agent_tool_registry = {
+            let registry = openbitfun_core::agentic::tools::registry::get_global_tool_registry();
+            let lock = registry.read().await;
+            Arc::new(lock.get_all_tools())
+        };
+        let agent_services =
+            openbitfun_product_commands::commands::agents::AgentsCommandServices::new(
+                openbitfun_core::agentic::agents::get_agent_registry(),
+                workspace_service.clone(),
+                agent_tool_registry,
+                config_service.clone(),
+            )
+            .with_external_sources(crate::web_host::commands::web_external_sources_hook);
+        let skills_services =
+            openbitfun_product_commands::commands::skills::SkillsCommandServices::web_face(
+                config_service.clone(),
+                workspace_service.clone(),
+            );
         if !crate::web_host::commands::install(crate::web_host::commands::WebCommandContext {
             runtime: Arc::new(desktop_runtime),
             config_service,
@@ -6158,6 +6187,8 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
                 filesystem_service.clone(),
             ),
             terminal: terminal_state.clone(),
+            skills: skills_services,
+            agents: agent_services,
             initial_workspace: workspace.clone(),
             tokio: tokio::runtime::Handle::current(),
         }) {

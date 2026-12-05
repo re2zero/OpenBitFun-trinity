@@ -115,5 +115,7 @@ unsafe extern "system" {}
 #[cfg(feature = "account-identity")]
 pub mod account_identity;
 
+#[cfg(feature = "skill-market")]
+pub mod skill_market;
 #[cfg(feature = "skillhub")]
 pub mod skillhub;

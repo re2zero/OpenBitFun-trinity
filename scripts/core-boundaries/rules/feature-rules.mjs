@@ -10,6 +10,7 @@ export const servicesReqwestOwnerFeatures = [
   'remote-connect',
   'review-platform',
   'speech',
+  'skill-market',
   'skillhub',
   'web-tools',
 ];
@@ -313,6 +314,7 @@ export const optionalDependencyFeatureOwnerRules = [
           'remote-ssh',
           'remote-ssh-concrete',
           'review-platform',
+          'skill-market',
           'speech',
           'skillhub',
           'web-tools',

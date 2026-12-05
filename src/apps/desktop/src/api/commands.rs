@@ -5154,22 +5154,10 @@ pub async fn get_global_config_status() -> Result<bool, String> {
 pub async fn get_model_configs(
     state: State<'_, AppState>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let config_service = &state.config_service;
-
-    match config_service.get_ai_models().await {
-        Ok(models) => {
-            let model_configs: Vec<serde_json::Value> = models
-                .into_iter()
-                .map(|model| serde_json::to_value(model).unwrap_or_default())
-                .collect();
-
-            Ok(model_configs)
-        }
-        Err(e) => {
-            error!("Failed to get AI model configs: {}", e);
-            Err(format!("Failed to get model configurations: {}", e))
-        }
-    }
+    openbitfun_product_commands::commands::agents::get_model_configs(
+        &crate::api::subagent_api::agents_services(&state),
+    )
+    .await
 }
 
 /// Model catalog of the host that renders the current surface.

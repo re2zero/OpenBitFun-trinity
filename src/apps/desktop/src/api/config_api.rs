@@ -1,11 +1,12 @@
 //! Configuration API
 
 use crate::api::app_state::AppState;
+use crate::api::subagent_api::agents_services;
 use crate::startup_trace::DesktopStartupTrace;
 use log::{error, info};
 use openbitfun_core::service::config::{SaveCloudSpeechConfigRequest, SaveCloudSpeechConfigResult};
 use openbitfun_core::util::errors::OpenBitFunError;
-use openbitfun_product_commands::commands::settings;
+use openbitfun_product_commands::commands::{agents, settings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -421,12 +422,7 @@ pub async fn append_flow_chat_diagnostics(
 
 #[tauri::command]
 pub async fn get_agent_profile_configs(_state: State<'_, AppState>) -> Result<Value, String> {
-    let agent_profiles =
-        openbitfun_core::service::config::mode_config_canonicalizer::get_agent_profile_views()
-            .await
-            .map_err(|e| format!("Failed to get agent profile configs: {}", e))?;
-
-    to_json_value(agent_profiles, "agent profile configs")
+    agents::get_agent_profile_configs(&agents_services(&_state)).await
 }
 
 #[tauri::command]
@@ -434,14 +430,7 @@ pub async fn get_agent_profile_config(
     _state: State<'_, AppState>,
     agent_id: String,
 ) -> Result<Value, String> {
-    let config =
-        openbitfun_core::service::config::mode_config_canonicalizer::get_agent_profile_view(
-            &agent_id,
-        )
-        .await
-        .map_err(|e| format!("Failed to get agent profile config: {}", e))?;
-
-    to_json_value(config, "agent profile config")
+    agents::get_agent_profile_config(&agents_services(&_state), &agent_id).await
 }
 
 #[tauri::command]
@@ -450,22 +439,7 @@ pub async fn set_agent_profile_config(
     agent_id: String,
     config: Value,
 ) -> Result<String, String> {
-    let _ = state;
-
-    match openbitfun_core::service::config::mode_config_canonicalizer::persist_agent_profile_from_value(
-        &agent_id, config,
-    )
-    .await
-    {
-        Ok(_) => Ok(format!("Agent profile for '{}' set successfully", agent_id)),
-        Err(e) => {
-            error!(
-                "Failed to set agent profile config: agent_id={}, error={}",
-                agent_id, e
-            );
-            Err(format!("Failed to set agent profile config: {}", e))
-        }
-    }
+    agents::set_agent_profile_config(&agents_services(&state), &agent_id, config).await
 }
 
 #[tauri::command]
@@ -473,46 +447,12 @@ pub async fn reset_agent_profile_config(
     _state: State<'_, AppState>,
     agent_id: String,
 ) -> Result<String, String> {
-    match openbitfun_core::service::config::mode_config_canonicalizer::reset_agent_profile_to_default(
-        &agent_id,
-    )
-    .await
-    {
-        Ok(_) => Ok(format!(
-            "Agent profile for '{}' reset successfully",
-            agent_id
-        )),
-        Err(e) => {
-            error!(
-                "Failed to reset agent profile config: agent_id={}, error={}",
-                agent_id, e
-            );
-            Err(format!("Failed to reset agent profile config: {}", e))
-        }
-    }
+    agents::reset_agent_profile_config(&agents_services(&_state), &agent_id).await
 }
 
 #[tauri::command]
 pub async fn canonicalize_agent_profile_configs(
     _state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    match openbitfun_core::service::config::mode_config_canonicalizer::canonicalize_agent_profile_configs(
-    )
-    .await {
-        Ok(report) => {
-            info!(
-                "Agent profile configs canonicalized: removed_profiles={}, updated_profiles={}",
-                report.removed_profile_configs.len(),
-                report.updated_profiles.len()
-            );
-            Ok(to_json_value(
-                report,
-                "agent profile config canonicalization report",
-            )?)
-        }
-        Err(e) => {
-            error!("Failed to canonicalize agent profile configs: {}", e);
-            Err(format!("Failed to canonicalize agent profile configs: {}", e))
-        }
-    }
+    agents::canonicalize_agent_profile_configs(&agents_services(&_state)).await
 }

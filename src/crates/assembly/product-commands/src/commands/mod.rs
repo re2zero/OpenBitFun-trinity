@@ -7,13 +7,16 @@
 //! host-only side effects (window/reload notifications, desktop control
 //! channel events, ACP cancellation); the behavior below is the shared part.
 
+pub mod agents;
 pub mod appearance;
 pub mod config;
 pub mod files;
 pub mod git;
 pub mod i18n;
+pub mod mcp;
 pub mod permissions;
 pub mod session;
 pub mod settings;
+pub mod skills;
 pub mod terminal;
 pub mod workspace;

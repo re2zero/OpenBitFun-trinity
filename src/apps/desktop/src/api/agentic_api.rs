@@ -12,6 +12,7 @@ use crate::api::app_state::AppState;
 use crate::api::session_storage_path::{
     desktop_effective_session_storage_path, desktop_session_storage_root,
 };
+use crate::api::subagent_api::agents_services;
 use crate::runtime::{
     DesktopRuntimeContext, DesktopSessionApplicationError, DesktopSessionScopeRequest,
     TauriPermissionEventSink,
@@ -68,6 +69,8 @@ use openbitfun_core_types::{
     SessionExecutionTarget, SessionExecutionTargetKind, SessionExecutionTargetRequest,
     WorktreeError, WorktreeErrorCode,
 };
+use openbitfun_product_commands::commands::agents;
+pub use openbitfun_product_commands::commands::agents::{GetAvailableModesRequest, ModeInfoDTO};
 use openbitfun_product_domains::tool_permissions::PermissionRule;
 use openbitfun_runtime_ports::{PermissionMode, PortErrorKind, SessionTurnWindowRequest};
 
@@ -4224,155 +4227,27 @@ pub async fn get_available_modes(
     request: Option<GetAvailableModesRequest>,
 ) -> Result<Vec<ModeInfoDTO>, String> {
     let trace_started = Instant::now();
-    let request = request.unwrap_or_default();
-    let workspace = if request.workspace_id.is_some() || request.workspace_path.is_some() {
-        state
-            .workspace_service
-            .resolve_legacy_workspace_reference(
-                request.workspace_id.as_deref(),
-                request.workspace_path.as_deref().unwrap_or_default(),
-                request.remote_connection_id.as_deref(),
-                request.remote_ssh_host.as_deref(),
-            )
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or("Unknown workspace reference")
-            .map(Some)?
-    } else {
-        None
-    };
-    let external_sources_supported = workspace.as_ref().is_some_and(|record| {
-        record.workspace_kind != openbitfun_core::service::workspace::WorkspaceKind::Remote
-    });
-    let local_scope = workspace.as_ref().and_then(local_mode_catalog_scope);
-    if let Some(scope) = local_scope {
-        if let Err(error) = runtime
-            .session_application()
-            .ensure_configured_plugin_instance(scope)
-            .await
-        {
-            openbitfun_core::plugin_host::report_configured_plugin_activation_failure(
-                "Desktop mode catalog",
-                workspace.as_ref().map(|record| record.id.as_str()),
-                error,
-            )
-            .await;
-        }
-        if let Err(error) =
-            openbitfun_core::external_sources::ensure_external_source_workspace_snapshot(
-                workspace.as_ref().map(|record| record.id.as_str()),
-            )
-            .await
-        {
-            warn!("Failed to initialize external agent sources for mode selector: {error}");
-        }
-    }
-    let mode_infos = state
-        .agent_registry
-        .get_modes_info_for_workspace(
-            workspace.as_ref().map(|record| record.id.as_str()),
-            external_sources_supported,
-        )
-        .await;
-
-    let counts = if request.include_subagent_counts == Some(true) {
-        Some(
-            state
-                .agent_registry
-                .mode_manageable_subagent_counts(
-                    &mode_infos,
-                    workspace.as_ref().map(|record| record.id.as_str()),
-                    external_sources_supported,
-                )
-                .await,
-        )
-    } else {
-        None
-    };
-    let dtos: Vec<ModeInfoDTO> = mode_infos
-        .into_iter()
-        .map(|info| {
-            let config_profile_id = info
-                .config_profile_id
-                .clone()
-                .unwrap_or_else(|| info.id.clone());
-            ModeInfoDTO {
-                manageable_subagent_count: counts
-                    .as_ref()
-                    .and_then(|counts| counts.get(&config_profile_id))
-                    .copied(),
-                id: info.id,
-                name: info.name,
-                description: info.description,
-                is_readonly: info.is_readonly,
-                tool_count: info.tool_count,
-                default_tools: info.default_tools,
-                prompt_cache_scope_key: info.prompt_cache_scope_key,
-                config_profile_id,
-                config_profile_label: info.config_profile_label,
-                config_profile_member_mode_ids: info.config_profile_member_mode_ids,
-                source: info.source,
-                path: info.path,
-                model: info.model,
-            }
-        })
-        .collect();
-
+    let services = crate::api::subagent_api::agents_services(&state)
+        .with_external_sources(desktop_mode_catalog_external_sources);
+    let result = agents::get_available_modes(&services, Some(runtime.inner()), request).await;
     startup_trace.record_tauri_command_elapsed("get_available_modes", None, trace_started);
-    Ok(dtos)
+    result
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GetAvailableModesRequest {
-    pub include_subagent_counts: Option<bool>,
-    pub workspace_id: Option<String>,
-    pub workspace_path: Option<String>,
-    pub remote_connection_id: Option<String>,
-    pub remote_ssh_host: Option<String>,
-}
-
-fn local_mode_catalog_scope(
-    record: &openbitfun_core::service::workspace::WorkspaceInfo,
-) -> Option<DesktopSessionScopeRequest> {
-    if record.workspace_kind == openbitfun_core::service::workspace::WorkspaceKind::Remote {
-        return None;
-    }
-    Some(DesktopSessionScopeRequest {
-        workspace_id: Some(record.id.clone()),
-        workspace_path: record.root_path.to_string_lossy().into_owned(),
-        remote_connection_id: None,
-        remote_ssh_host: None,
+fn desktop_mode_catalog_external_sources(
+    workspace_id: Option<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>> {
+    Box::pin(async move {
+        openbitfun_core::external_sources::ensure_external_source_workspace_snapshot(
+            workspace_id.as_deref(),
+        )
+        .await
     })
 }
 
 #[tauri::command]
 pub async fn get_default_review_team_definition() -> Result<ReviewTeamDefinition, String> {
-    Ok(default_review_team_definition())
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModeInfoDTO {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub manageable_subagent_count: Option<usize>,
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub is_readonly: bool,
-    pub tool_count: usize,
-    pub default_tools: Vec<String>,
-    pub prompt_cache_scope_key: String,
-    pub config_profile_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub config_profile_label: Option<String>,
-    #[serde(default)]
-    pub config_profile_member_mode_ids: Vec<String>,
-    pub source: AgentSource,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
+    Ok(agents::get_default_review_team_definition())
 }
 
 fn assistant_bootstrap_outcome_to_response(
@@ -4478,46 +4353,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(new.include_subagent_counts, Some(true));
-    }
-
-    #[tokio::test]
-    async fn mode_catalog_uses_record_kind_even_when_local_and_remote_paths_are_identical() {
-        use openbitfun_core::service::workspace::{
-            WorkspaceInfo, WorkspaceInfoRuntimeExt, WorkspaceKind, WorkspaceOpenOptions,
-        };
-        let folder = tempfile::tempdir().unwrap();
-        let local = WorkspaceInfo::new_without_worktree(
-            folder.path().to_owned(),
-            WorkspaceOpenOptions::default(),
-        )
-        .await
-        .unwrap();
-        let scope = local_mode_catalog_scope(&local).unwrap();
-        assert_eq!(scope.workspace_id.as_deref(), Some(local.id.as_str()));
-        let mut remote = local.clone();
-        remote.workspace_kind = WorkspaceKind::Remote;
-        remote.id = "remote-record".into();
-        assert!(local_mode_catalog_scope(&remote).is_none());
-    }
-
-    #[test]
-    fn desktop_mode_catalog_activates_plugins_before_reading_the_registry() {
-        let source = include_str!("agentic_api.rs").replace("\r\n", "\n");
-        let command = source
-            .split_once("pub async fn get_available_modes(")
-            .expect("mode catalog command")
-            .1
-            .split_once("pub struct GetAvailableModesRequest")
-            .expect("mode catalog command boundary")
-            .0;
-
-        let activation = command
-            .find(".ensure_configured_plugin_instance(")
-            .expect("configured plugin activation");
-        let catalog_read = command
-            .find(".get_modes_info_for_workspace(")
-            .expect("registry mode catalog read");
-        assert!(activation < catalog_read);
     }
 
     #[test]

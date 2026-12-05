@@ -20,6 +20,7 @@
 //! clear it). Probe evidence and the three fix rounds live in the lane git
 //! history (dd5c71378 / 0ca149348 / b18f673fe) and `.relay/findings.md`.
 
+pub mod acp_commands;
 pub mod assets;
 pub mod bootstrap;
 pub mod commands;

@@ -405,7 +405,7 @@
       "visibility": "documented",
       "rustPath": "add_skill",
       "sourceFile": "src/apps/desktop/src/api/skill_api.rs",
-      "signature": "fn add_skill( _state: State<'_, AppState>, source_path: String, level: String, workspace_id: Option<String>, workspace_path: Option<String>, source_key: Option<String>, target_name: Option<String>, expected_source_fingerprint: Option<String>, ) -> Result<String, String>",
+      "signature": "fn add_skill( state: State<'_, AppState>, source_path: String, level: String, workspace_id: Option<String>, workspace_path: Option<String>, source_key: Option<String>, target_name: Option<String>, expected_source_fingerprint: Option<String>, ) -> Result<String, String>",
       "remoteWorkspacePolicy": "LegacyUnaudited"
     },
     {
@@ -3408,7 +3408,7 @@
       "visibility": "documented",
       "rustPath": "get_global_skill_settings",
       "sourceFile": "src/apps/desktop/src/api/skill_api.rs",
-      "signature": "fn get_global_skill_settings( request: Option<GetGlobalSkillSettingsRequest>, ) -> Result<GlobalSkillSettingsResponse, String>",
+      "signature": "fn get_global_skill_settings( state: State<'_, AppState>, request: Option<GetGlobalSkillSettingsRequest>, ) -> Result<GlobalSkillSettingsResponse, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {
@@ -3551,7 +3551,7 @@
       "visibility": "documented",
       "rustPath": "get_mcp_tool_ui_uri",
       "sourceFile": "src/apps/desktop/src/api/mcp_api.rs",
-      "signature": "fn get_mcp_tool_ui_uri( _state: State<'_, AppState>, tool_name: String, ) -> Result<Option<String>, String>",
+      "signature": "fn get_mcp_tool_ui_uri( state: State<'_, AppState>, tool_name: String, ) -> Result<Option<String>, String>",
       "remoteWorkspacePolicy": "LegacyUnaudited"
     },
     {
@@ -3649,7 +3649,7 @@
       "visibility": "documented",
       "rustPath": "get_mode_skill_configs",
       "sourceFile": "src/apps/desktop/src/api/skill_api.rs",
-      "signature": "fn get_mode_skill_configs( state: State<'_, AppState>, mode_id: String, force_refresh: Option<bool>, include_diagnostics: Option<bool>, workspace_id: Option<String>, workspace_path: Option<String>, summary_mode_ids: Option<Vec<String>>, ) -> Result<Value, String>",
+      "signature": "fn get_mode_skill_configs( state: State<'_, AppState>, mode_id: String, force_refresh: Option<bool>, include_diagnostics: Option<bool>, workspace_id: Option<String>, workspace_path: Option<String>, summary_mode_ids: Option<Vec<String>>, ) -> Result<serde_json::Value, String>",
       "remoteWorkspacePolicy": "LegacyUnaudited"
     },
     {
@@ -4111,7 +4111,7 @@
       "visibility": "documented",
       "rustPath": "get_skill_configs",
       "sourceFile": "src/apps/desktop/src/api/skill_api.rs",
-      "signature": "fn get_skill_configs( state: State<'_, AppState>, force_refresh: Option<bool>, include_diagnostics: Option<bool>, workspace_id: Option<String>, workspace_path: Option<String>, ) -> Result<Value, String>",
+      "signature": "fn get_skill_configs( state: State<'_, AppState>, force_refresh: Option<bool>, include_diagnostics: Option<bool>, workspace_id: Option<String>, workspace_path: Option<String>, ) -> Result<serde_json::Value, String>",
       "remoteWorkspacePolicy": "LegacyUnaudited"
     },
     {
@@ -9269,7 +9269,7 @@
       "visibility": "documented",
       "rustPath": "set_global_skill_disabled",
       "sourceFile": "src/apps/desktop/src/api/skill_api.rs",
-      "signature": "fn set_global_skill_disabled( request: SetGlobalSkillDisabledRequest, ) -> Result<GlobalSkillSettingsResponse, String>",
+      "signature": "fn set_global_skill_disabled( state: State<'_, AppState>, request: SetGlobalSkillDisabledRequest, ) -> Result<GlobalSkillSettingsResponse, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {
@@ -11033,7 +11033,7 @@
       "visibility": "documented",
       "rustPath": "validate_skill_path",
       "sourceFile": "src/apps/desktop/src/api/skill_api.rs",
-      "signature": "fn validate_skill_path( path: String, source_key: Option<String>, workspace_id: Option<String>, workspace_path: Option<String>, ) -> Result<SkillValidationResult, String>",
+      "signature": "fn validate_skill_path( state: State<'_, AppState>, path: String, source_key: Option<String>, workspace_id: Option<String>, workspace_path: Option<String>, ) -> Result<SkillValidationResult, String>",
       "remoteWorkspacePolicy": "LegacyUnaudited"
     },
     {

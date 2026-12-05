@@ -171,6 +171,9 @@ const SERVICES_INTEGRATIONS_TOKIO_FEATURES = new Map([
   ['remote-ssh-concrete', ['fs', 'io-util', 'macros', 'net', 'process', 'rt', 'sync', 'time']],
   ['review-platform', ['fs', 'io-util', 'sync']],
   ['speech', ['fs', 'io-util', 'macros', 'rt', 'sync']],
+  // Marketplace discovery is bounded HTTPS JSON with a read timeout; no
+  // filesystem, process or socket-server capability.
+  ['skill-market', ['time']],
   ['speech-realtime', ['fs', 'io-util', 'macros', 'net', 'rt', 'sync', 'time']],
   ['workspace-search', ['io-util', 'rt', 'sync', 'time']],
   ['script-tool-runtime', ['io-util', 'process', 'rt', 'sync', 'time']],
@@ -1111,6 +1114,7 @@ export function findServicesIntegrationsReqwestFeatureViolations(pkg) {
     ['browser-control', ['reqwest/json']],
     ['mcp', ['reqwest/json', 'reqwest/stream']],
     ['miniapp-market', ['reqwest/json', 'reqwest/query', 'reqwest/stream']],
+    ['skill-market', ['reqwest/json', 'reqwest/query']],
     ['skillhub', ['reqwest/json', 'reqwest/query', 'reqwest/stream']],
     ['miniapp-runtime', ['reqwest/stream']],
     ['models-dev', ['reqwest/system-proxy']],
