@@ -55,6 +55,8 @@ function repositoryPath(root, path) {
 // Resolved feature checks still include them and their full dependency closure.
 const VENDORED_EXTERNAL_PACKAGES = new Map([
   ['third_party/eioc/Cargo.toml', { name: 'eioc', version: '0.5.0' }],
+  // r7-webview T1: webkit pin relaxation, see third_party/lb-wry/OPENBITFUN-PATCH.md.
+  ['third_party/lb-wry/Cargo.toml', { name: 'lb-wry', version: '0.53.3' }],
   ['third_party/screenshots/Cargo.toml', { name: 'screenshots', version: '0.8.10' }],
   ['third_party/tao/Cargo.toml', { name: 'tao', version: '0.36.0' }],
   ['third_party/wry/Cargo.toml', { name: 'wry', version: '0.56.0' }],

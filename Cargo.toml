@@ -64,6 +64,7 @@ members = [
 exclude = [
     "OpenBitFun-Installer/src-tauri",
     "third_party/eioc",
+    "third_party/lb-wry",
     "third_party/tao",
     "third_party/wry",
 ]
@@ -347,6 +348,14 @@ gpui-kit = "=0.11.0"
 # working tree is the reference until the dtk repo settles); T10 swaps this
 # line for a git rev once that repo is pushed and tagged.
 dtk-gpui = { path = "../../deeprs/dtk-gpui" }
+# r7-webview T1: the web-host train dtk-gpui's webview crate rides (its
+# workspace.dependencies pin the same gpui-webview 0.11.0 / lb-wry 0.53.3
+# resolved versions), so the workspace keeps one gpui-pre/wry graph;
+# exact-pinned like gpui-kit. Only the gpui-shell lane `webview` feature
+# activates them. T23 (r7) swaps the dtk-gpui line above for a git rev once
+# that repo settles.
+gpui-webview = "=0.11.0"
+lb-wry = "=0.53.3"
 
 [patch.crates-io]
 # Restore compatibility with Rust's never-type fallback in the Linux D-Bus calls.
@@ -359,6 +368,11 @@ tao = { path = "third_party/tao" }
 # Keep macOS HTML drags in WebKit while preserving native file-drop paths.
 # See third_party/wry/OPENBITFUN-PATCH.md for source and removal conditions.
 wry = { path = "third_party/wry" }
+# r7-webview T1: relax lb-wry 0.53.3's exact webkit2gtk =2.0.1 pin so the
+# gpui webview train and the desktop Tauri train (webkit2gtk =2.0.2) resolve
+# one webkit2gtk 2.0.2 in a single workspace lock. See
+# third_party/lb-wry/OPENBITFUN-PATCH.md for source and removal conditions.
+lb-wry = { path = "third_party/lb-wry" }
 # Tauri 2.11 loses keyboard focus for child webviews after Windows reactivates
 # an `unstable` multi-webview window. Use the upstream fix until released;
 # this revision also adopts tao 0.36, which includes the Windows input deadlock fix.

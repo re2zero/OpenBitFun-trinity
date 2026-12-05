@@ -6,19 +6,16 @@
 // The subtree therefore opts out of unused-import noise here.
 #![allow(unused_imports)]
 
-use crate::dtk_controls::{ShellButton, line_edit, text_edit};
+use crate::dtk_controls::{line_edit, text_edit, ShellButton};
 use crate::{markdown, runtime, settings};
 use gpui_foundation::{dtk_support, i18n, theme};
 
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use gpui_kit::InteractiveElement as _;
-use gpui_kit::StatefulInteractiveElement as _;
+use base64::Engine as _;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
 use gpui_kit::component::InteractiveElementExt as _;
-use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::{
-    ActiveTheme, Collapsible, Disableable, Icon, Sizable, StyledExt, TitleBar, WindowExt,
     bubble::{Bubble, BubbleContent, BubbleVariant},
     button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariant, ButtonVariants},
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
@@ -29,12 +26,15 @@ use gpui_kit::component::{
     shimmer::ShimmerText,
     sidebar::{Sidebar, SidebarFooter, SidebarItem},
     text::TextView,
+    ActiveTheme, Collapsible, Disableable, Icon, Sizable, StyledExt, TitleBar, WindowExt,
 };
+use gpui_kit::InteractiveElement as _;
+use gpui_kit::StatefulInteractiveElement as _;
 use gpui_kit::{
-    Anchor, App, Bounds, ClipboardEntry, ClipboardItem, Context, ElementId, Entity, ExternalPaths,
-    FontWeight, Image, ImageFormat, Pixels, SharedString, StyleRefinement, SystemNotification,
-    TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowOptions, div, img, point, prelude::*, px, size,
+    div, img, point, prelude::*, px, size, Anchor, App, Bounds, ClipboardEntry, ClipboardItem,
+    Context, ElementId, Entity, ExternalPaths, FontWeight, Image, ImageFormat, Pixels,
+    SharedString, StyleRefinement, SystemNotification, TitlebarOptions, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowOptions,
 };
 use openbitfun_agent_runtime::sdk::{PendingUserQuestion, PermissionReply, PermissionRequest};
 use openbitfun_runtime_ports::{AgentInputAttachment, AgentSessionLineageSnapshot};
@@ -51,7 +51,7 @@ use crate::transcript::{self, ToolKind};
 use gpui_foundation::assets::ShellAssets;
 use gpui_foundation::i18n::ShellText;
 use gpui_foundation::subagent_identity;
-use gpui_foundation::theme::{DEFAULT_PRESET_ID, ShellState};
+use gpui_foundation::theme::{ShellState, DEFAULT_PRESET_ID};
 use gpui_terminal::terminal::pane::TerminalPane;
 
 /// Which surface the main content area shows. The shell's main area is a tab
@@ -91,9 +91,9 @@ pub(crate) use chat_view::ChildContext;
 pub(crate) use chat_view::ChildKind;
 pub(crate) use chat_view::ReviewActivityKind;
 pub(crate) use chat_view::SubagentLink;
+pub(crate) use composer::resolve_quick_action_text;
 pub(crate) use composer::QUICK_ACTION_COMMIT_DEFAULTS;
 pub(crate) use composer::QUICK_ACTION_CREATE_PR_DEFAULTS;
-pub(crate) use composer::resolve_quick_action_text;
 pub(crate) use dialogs::open_the_host_case_dialog;
 pub(crate) use nav::brand_empty;
 pub(crate) use nav::brand_empty_card;
@@ -2701,25 +2701,23 @@ impl Render for ShellWindow {
                         // `ResizablePanelGroup::children` *replaces* the panel
                         // list, so mixing it with `child` silently drops every
                         // panel added before it (upstream 0.7.1).
-                        let mut panels = vec![
-                            resizable_panel().child(
-                                div()
-                                    .size_full()
-                                    .flex()
-                                    .flex_row()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_h_0()
-                                            .min_w_0()
-                                            .flex()
-                                            .bg(cx.theme().background)
-                                            .child(main_area),
-                                    ),
-                            ),
-                        ];
+                        let mut panels = vec![resizable_panel().child(
+                            div()
+                                .size_full()
+                                .flex()
+                                .flex_row()
+                                .min_w_0()
+                                .min_h_0()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .min_w_0()
+                                        .flex()
+                                        .bg(cx.theme().background)
+                                        .child(main_area),
+                                ),
+                        )];
                         let dock = self.terminal_dock(cx);
                         if self.terminal_open {
                             let panel = match dock {
@@ -2857,30 +2855,28 @@ fn receive_runtime_events(
 /// equivalent of the web panel's `SCHEDULED_JOBS_CHANGED` subscription.
 fn spawn_tasks_tick(window: &Window, cx: &mut Context<ShellWindow>) {
     use std::time::Duration;
-    cx.spawn_in(window, async move |this, cx| {
-        loop {
-            cx.background_executor()
-                .timer(Duration::from_secs(30))
-                .await;
-            let alive = cx
-                .update(|_, cx| {
-                    this.update(cx, |shell, cx| {
-                        let tasks_active =
-                            shell.tabs.active_kind() == Some(&TabKind::Scene(SceneId::Tasks));
-                        if tasks_active && shell.tasks.loaded {
-                            shell.tasks.now_ms = chrono::Utc::now().timestamp_millis();
-                            if let Some(handle) = runtime::runtime_handle() {
-                                handle.reload_cron_jobs(shell.event_tx.clone());
-                            }
-                            cx.notify();
+    cx.spawn_in(window, async move |this, cx| loop {
+        cx.background_executor()
+            .timer(Duration::from_secs(30))
+            .await;
+        let alive = cx
+            .update(|_, cx| {
+                this.update(cx, |shell, cx| {
+                    let tasks_active =
+                        shell.tabs.active_kind() == Some(&TabKind::Scene(SceneId::Tasks));
+                    if tasks_active && shell.tasks.loaded {
+                        shell.tasks.now_ms = chrono::Utc::now().timestamp_millis();
+                        if let Some(handle) = runtime::runtime_handle() {
+                            handle.reload_cron_jobs(shell.event_tx.clone());
                         }
-                    })
-                    .is_ok()
+                        cx.notify();
+                    }
                 })
-                .unwrap_or(false);
-            if !alive {
-                break;
-            }
+                .is_ok()
+            })
+            .unwrap_or(false);
+        if !alive {
+            break;
         }
     })
     .detach();
@@ -2964,93 +2960,100 @@ pub fn launch_main_window(tokio_handle: tokio::runtime::Handle) {
     // The view keeps its own sender for the session reload action.
     let view_event_tx = event_tx.clone();
 
-    gpui_kit::application()
-        .with_assets(dtk_support::compose_assets(ShellAssets))
-        .run(move |cx: &mut App| {
-            gpui_kit::init(cx);
-            // DTK theme/icon globals and the font truth land before the shell
-            // preset; the preset itself is built from the same DTK palette
-            // (theme.rs), so colors, fonts, and DTK widgets share one truth.
-            dtk_support::init(cx);
+    // r7-webview T1: upstream hard rule 4 — the webview face only runs on
+    // X11/XWayland, so the lane feature locks the Linux backend to X11 and
+    // Wayland sessions ride XWayland. Default builds keep the adaptive
+    // application entry unchanged.
+    #[cfg(all(feature = "webview", target_os = "linux"))]
+    let app = gpui_kit::platform::linux(gpui_kit::WindowingModes::X11)
+        .with_assets(dtk_support::compose_assets(ShellAssets));
+    #[cfg(not(all(feature = "webview", target_os = "linux")))]
+    let app = gpui_kit::application().with_assets(dtk_support::compose_assets(ShellAssets));
+    app.run(move |cx: &mut App| {
+        gpui_kit::init(cx);
+        // DTK theme/icon globals and the font truth land before the shell
+        // preset; the preset itself is built from the same DTK palette
+        // (theme.rs), so colors, fonts, and DTK widgets share one truth.
+        dtk_support::init(cx);
 
-            // Global search palette shortcut (R1b), matching the desktop's
-            // Ctrl K, plus the sidebar drawer toggle (web Ctrl B). Both come
-            // from the settings table that the shortcuts page (G-SE7)
-            // documents, so the two cannot drift. No key context: the
-            // bindings match wherever no focused view consumes the keystroke
-            // first.
-            settings::install_global_shortcuts(cx);
+        // Global search palette shortcut (R1b), matching the desktop's
+        // Ctrl K, plus the sidebar drawer toggle (web Ctrl B). Both come
+        // from the settings table that the shortcuts page (G-SE7)
+        // documents, so the two cannot drift. No key context: the
+        // bindings match wherever no focused view consumes the keystroke
+        // first.
+        settings::install_global_shortcuts(cx);
 
-            let presets = theme::load_presets();
-            let active_preset = presets
-                .iter()
-                .position(|preset| preset.id == DEFAULT_PRESET_ID)
-                .unwrap_or(0);
-            if let Some(preset) = presets.get(active_preset) {
-                preset.apply(cx);
-            }
-            cx.set_global(ShellState {
-                presets,
-                active_preset,
-            });
-
-            // The tray menu follows locale switches; the shell owns the
-            // refresh because the tray itself is shell-side (M22).
-            gpui_foundation::i18n::set_locale_loaded_hook(crate::tray::apply_locale);
-            i18n::init(cx);
-
-            // Mirror the shell defaults until the bootstrap snapshot arrives;
-            // the settings page renders against this global from the first
-            // frame.
-            let locale = i18n::current(cx).locale;
-            cx.set_global(settings::ShellConfig::startup_default(locale));
-
-            runtime::spawn_bootstrap(tokio_handle, event_tx);
-
-            let open_result = gpui_kit::open_window(
-                WindowOptions {
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(SharedString::from("OpenBitFun")),
-                        ..TitleBar::title_bar_options()
-                    }),
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: point(px(80.), px(80.)),
-                        size: size(px(1180.), px(760.)),
-                    })),
-                    window_min_size: Some(size(px(960.), px(640.))),
-                    // Window surface: the DTK palettes paint the shell chrome
-                    // opaque (window/base roles), so the compositor blur has
-                    // nothing to show through. Only Wayland has a per-window
-                    // blur protocol (KDE's blur manager) and the shell still
-                    // opts into it there. On X11 `Blurred` switches the wgpu
-                    // surface to the transparent pipeline with no blur behind
-                    // it and visibly shifts the whole window's color rendition
-                    // (measured on the pre-DTK palette: #0e0e10 rendered as
-                    // rgb(18,19,41), reproduced on Xvfb, absent with Opaque),
-                    // so X11 stays opaque. Override with
-                    // OPENBITFUN_GPUI_FORCE_BLUR for X11 blur experiments.
-                    window_background: if std::env::var("WAYLAND_DISPLAY").is_ok()
-                        || std::env::var("WAYLAND_SOCKET").is_ok()
-                        || std::env::var("OPENBITFUN_GPUI_FORCE_BLUR").is_ok()
-                    {
-                        WindowBackgroundAppearance::Blurred
-                    } else {
-                        WindowBackgroundAppearance::Opaque
-                    },
-                    ..TitleBar::window_options()
-                },
-                cx,
-                |window, cx| cx.new(|cx| ShellWindow::new(view_event_tx, event_rx, window, cx)),
-            );
-
-            match open_result {
-                Ok(_) => {
-                    tracing::info!("Main window opened");
-                    cx.activate(true);
-                }
-                Err(err) => {
-                    tracing::error!("Failed to open main window: {}", err);
-                }
-            }
+        let presets = theme::load_presets();
+        let active_preset = presets
+            .iter()
+            .position(|preset| preset.id == DEFAULT_PRESET_ID)
+            .unwrap_or(0);
+        if let Some(preset) = presets.get(active_preset) {
+            preset.apply(cx);
+        }
+        cx.set_global(ShellState {
+            presets,
+            active_preset,
         });
+
+        // The tray menu follows locale switches; the shell owns the
+        // refresh because the tray itself is shell-side (M22).
+        gpui_foundation::i18n::set_locale_loaded_hook(crate::tray::apply_locale);
+        i18n::init(cx);
+
+        // Mirror the shell defaults until the bootstrap snapshot arrives;
+        // the settings page renders against this global from the first
+        // frame.
+        let locale = i18n::current(cx).locale;
+        cx.set_global(settings::ShellConfig::startup_default(locale));
+
+        runtime::spawn_bootstrap(tokio_handle, event_tx);
+
+        let open_result = gpui_kit::open_window(
+            WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from("OpenBitFun")),
+                    ..TitleBar::title_bar_options()
+                }),
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(80.), px(80.)),
+                    size: size(px(1180.), px(760.)),
+                })),
+                window_min_size: Some(size(px(960.), px(640.))),
+                // Window surface: the DTK palettes paint the shell chrome
+                // opaque (window/base roles), so the compositor blur has
+                // nothing to show through. Only Wayland has a per-window
+                // blur protocol (KDE's blur manager) and the shell still
+                // opts into it there. On X11 `Blurred` switches the wgpu
+                // surface to the transparent pipeline with no blur behind
+                // it and visibly shifts the whole window's color rendition
+                // (measured on the pre-DTK palette: #0e0e10 rendered as
+                // rgb(18,19,41), reproduced on Xvfb, absent with Opaque),
+                // so X11 stays opaque. Override with
+                // OPENBITFUN_GPUI_FORCE_BLUR for X11 blur experiments.
+                window_background: if std::env::var("WAYLAND_DISPLAY").is_ok()
+                    || std::env::var("WAYLAND_SOCKET").is_ok()
+                    || std::env::var("OPENBITFUN_GPUI_FORCE_BLUR").is_ok()
+                {
+                    WindowBackgroundAppearance::Blurred
+                } else {
+                    WindowBackgroundAppearance::Opaque
+                },
+                ..TitleBar::window_options()
+            },
+            cx,
+            |window, cx| cx.new(|cx| ShellWindow::new(view_event_tx, event_rx, window, cx)),
+        );
+
+        match open_result {
+            Ok(_) => {
+                tracing::info!("Main window opened");
+                cx.activate(true);
+            }
+            Err(err) => {
+                tracing::error!("Failed to open main window: {}", err);
+            }
+        }
+    });
 }

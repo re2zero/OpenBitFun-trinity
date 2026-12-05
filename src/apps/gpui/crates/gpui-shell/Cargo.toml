@@ -69,6 +69,13 @@ gpui-kit = { workspace = true }
 # r6 T4: the DTK control line the adapted pages render through (path-sourced
 # per D3 until T10). Only the lane crates reference dtk-gpui.
 dtk-gpui = { workspace = true }
+# r7-webview T1: the web-host face. DtkWebView's public API re-exposes the
+# upstream wry types (WebViewBuilder in, Entity<WebView> out), so the shell
+# lists gpui-webview/lb-wry directly at the same exact-pinned train versions.
+# Both are optional: default builds stay webview-free and keep compiling on
+# hosts without the GTK/webkit dev packages.
+gpui-webview = { workspace = true, optional = true }
+lb-wry = { workspace = true, optional = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
@@ -99,6 +106,13 @@ uuid = { workspace = true }
 # G-SE1: the OS sleep inhibitor behind the prevent-sleep toggle; the same
 # workspace version and backend the desktop host uses (logind D-Bus on Linux).
 keepawake = { workspace = true }
+
+[features]
+# r7-webview T1: opt-in web hosting face (Linux X11/XWayland only — upstream
+# hard rule 4). Pulls dtk-gpui's webview crate (DtkWebView + the dtkasset
+# bridge) plus the upstream wry types its API re-exposes. Default builds keep
+# the adaptive Wayland/X11 entry and never touch the webkit stack.
+webview = ["dtk-gpui/webview", "dep:gpui-webview", "dep:lb-wry"]
 
 [dev-dependencies]
 # gpui-kit's test-support forwards to gpui/gpui-platform/gpui-base/
