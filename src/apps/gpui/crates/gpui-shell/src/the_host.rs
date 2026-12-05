@@ -19,26 +19,26 @@
 use std::collections::BTreeMap;
 
 use gpui_foundation::i18n::ShellText;
-use gpui_kit::InteractiveElement as _;
-use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::InteractiveElement as _;
 // `test_support()` registers the plain-div actions (case entry, back) with the
 // UI test observation layer; the wrapper exists only in test builds, so the
 // production shell links no observation machinery.
 use gpui_kit::assets::IconName;
 #[cfg(test)]
 use gpui_kit::test::TestSupportExt as _;
-use gpui_kit::{App, FontWeight, IntoElement, SharedString, WeakEntity, div, prelude::*, px};
+use gpui_kit::{div, prelude::*, px, App, FontWeight, IntoElement, SharedString, WeakEntity};
 use openbitfun_product_domains::the_host::{
-    BlacklistEntry, BlacklistKind, CASE_BUDGET_DEFAULT_WARN_AT_PCT, CaseBudgetStatus,
-    KnowledgeClaim, KnowledgeReviewState, KnowledgeSourceKind, MainCiSignal, MainCiState,
-    SkillEnvelope, SkillEval, SkillKind, SkillSlot, SkillTrust, StandingOrder, WorkCase,
-    WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItemState,
-    WorkboardSnapshot, default_blacklist_entries,
+    default_blacklist_entries, BlacklistEntry, BlacklistKind, CaseBudgetStatus, KnowledgeClaim,
+    KnowledgeReviewState, KnowledgeSourceKind, MainCiSignal, MainCiState, SkillEnvelope, SkillEval,
+    SkillKind, SkillSlot, SkillTrust, StandingOrder, WorkCase, WorkCaseActor, WorkCaseEvent,
+    WorkCaseEventKind, WorkCaseState, WorkItemState, WorkboardSnapshot,
+    CASE_BUDGET_DEFAULT_WARN_AT_PCT,
 };
 
 use crate::dtk_controls::{ShellButton, ShellSwitch};
-use crate::shell::{ShellWindow, scene_card, scene_card_head, scene_card_row};
+use crate::shell::{scene_card, scene_card_head, scene_card_row, ShellWindow};
 
 /// Fixture snapshot in the T3 `workboard_snapshot` wire shape (`camelCase`).
 /// Cases are ordered newest-updated first, like the read model's own sort.
@@ -226,7 +226,7 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "kind": "pull_request_linked",
       "atMs": 1764413600000,
       "runId": "run-32",
-      "detail": "https://github.com/example/bitfun/pull/3820",
+      "detail": "https://github.com/example/upstream-archive/pull/3820",
       "identity": { "version": 1, "focusHash": "unhashed" }
     },
     {
@@ -288,7 +288,7 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "kind": "pull_request_linked",
       "atMs": 1764340200000,
       "runId": "run-30",
-      "detail": "https://github.com/example/bitfun/pull/3811",
+      "detail": "https://github.com/example/upstream-archive/pull/3811",
       "identity": { "version": 1, "focusHash": "unhashed" }
     },
     {
@@ -304,7 +304,7 @@ const FIXTURE_SNAPSHOT: &str = r#"{
       "kind": "pull_request_linked",
       "atMs": 1764150000000,
       "runId": "run-24",
-      "detail": "https://github.com/example/bitfun/pull/3790",
+      "detail": "https://github.com/example/upstream-archive/pull/3790",
       "identity": { "version": 1, "focusHash": "unhashed" }
     }
   ],
@@ -5076,13 +5076,11 @@ mod tests {
             WorkItemState::NeedsVerification
         );
         // Every case carries the updated-time source the meta column renders.
-        assert!(
-            state
-                .snapshot
-                .cases
-                .iter()
-                .all(|case| case.updated_at_ms > 0)
-        );
+        assert!(state
+            .snapshot
+            .cases
+            .iter()
+            .all(|case| case.updated_at_ms > 0));
         // The standing-order chip reads the contract's own linkage field.
         assert_eq!(
             state.snapshot.cases[0].standing_order_id.as_deref(),
@@ -5160,13 +5158,11 @@ mod tests {
                 .as_ref()
                 .is_some_and(|identity| identity.version == 1 && identity.focus_hash == "unhashed")
         }));
-        assert!(
-            state
-                .snapshot
-                .recent_events
-                .iter()
-                .any(|event| event.detail.as_deref() == Some("proposed -> active (by host)"))
-        );
+        assert!(state
+            .snapshot
+            .recent_events
+            .iter()
+            .any(|event| event.detail.as_deref() == Some("proposed -> active (by host)")));
     }
 
     #[test]
@@ -5204,8 +5200,8 @@ mod tests {
 
     #[test]
     fn work_item_badges_cover_the_five_contract_states() {
-        use WorkItemState::{Failed, InProgress, NeedsVerification, Pending, Verified};
         use openbitfun_core::service::i18n::LocaleId;
+        use WorkItemState::{Failed, InProgress, NeedsVerification, Pending, Verified};
 
         assert_eq!(work_item_state_tone(Pending), CaseStateTone::Muted);
         assert_eq!(work_item_state_tone(InProgress), CaseStateTone::Info);
@@ -5229,11 +5225,11 @@ mod tests {
 
     #[test]
     fn event_kind_badges_cover_the_eight_contract_kinds() {
+        use openbitfun_core::service::i18n::LocaleId;
         use WorkCaseEventKind::{
             BlacklistHit, Created, ItemFailed, ItemVerified, Note, PullRequestLinked, RunLinked,
             StateChanged,
         };
-        use openbitfun_core::service::i18n::LocaleId;
 
         let text = gpui_foundation::i18n::fallback_text(LocaleId::EnUS);
         for (kind, label) in [
@@ -5519,12 +5515,10 @@ mod tests {
         assert_eq!(approved.sources.len(), 2);
         assert_eq!(approved.confidence_pct(), Some(60));
         assert_eq!(approved.review_state, KnowledgeReviewState::Approved);
-        assert!(
-            approved
-                .sources
-                .iter()
-                .any(|source| source.kind == KnowledgeSourceKind::Session)
-        );
+        assert!(approved
+            .sources
+            .iter()
+            .any(|source| source.kind == KnowledgeSourceKind::Session));
 
         let proposed = state
             .knowledge_claims
