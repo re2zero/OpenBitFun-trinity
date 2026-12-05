@@ -1422,7 +1422,10 @@ mod tests {
                 b"MIT",
             ),
             (
-                "openbitfun-gpui-9.9.9-x86_64-unknown-linux-gnu/openbitfun-gpui",
+                // The archive folder keeps the historical name; extraction
+                // must find the binary by BIN_NAME, which the package rename
+                // (openbitfun-app) moved away from the folder.
+                "openbitfun-gpui-9.9.9-x86_64-unknown-linux-gnu/openbitfun-app",
                 b"binary",
             ),
         ]);

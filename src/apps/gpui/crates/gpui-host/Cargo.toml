@@ -37,5 +37,10 @@ uuid = { workspace = true }
 # desktop support bundles use.
 zip = { workspace = true }
 
+[dev-dependencies]
+# `update.rs` drives the async check path from `#[tokio::test]`; the runtime
+# feature comes from the dependency edge above, only the macro is test-only.
+tokio = { workspace = true, features = ["macros"] }
+
 [lints]
 workspace = true
