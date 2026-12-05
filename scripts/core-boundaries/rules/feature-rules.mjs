@@ -479,6 +479,10 @@ export const capabilityContractDependencyRules = [
       ['openbitfun-desktop', capabilityConsumer([
         capabilityEdge(['agent-api', 'permission', 'workspace-ports']),
       ])],
+      // r7 T6: the neutral command projection carries the session surface.
+      ['openbitfun-product-commands', capabilityConsumer([
+        capabilityEdge(['agent-api', 'permission', 'workspace-ports']),
+      ])],
       ['gpui-shell', capabilityConsumer([
         // `git-port`: the shell's changes view reads the workspace diff
         // snapshot (M8).
@@ -711,6 +715,10 @@ export const capabilityContractDependencyRules = [
         capabilityEdge(['agent-runtime']),
       ])],
       ['gpui-shell', capabilityConsumer([
+        capabilityEdge(['agent-runtime']),
+      ])],
+      // r7 T6: the neutral command projection hosts the session application.
+      ['openbitfun-product-commands', capabilityConsumer([
         capabilityEdge(['agent-runtime']),
       ])],
       ['openbitfun-product-capabilities', capabilityConsumer([

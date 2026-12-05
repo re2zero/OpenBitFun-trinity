@@ -1,8 +1,9 @@
-//! Framework-neutral Desktop session use cases.
+//! Product session use cases shared by every delivery host.
 //!
-//! Tauri commands map their transport DTOs into this application boundary.
-//! Rich Desktop persistence views remain on Core's compatibility facade while
-//! stable lifecycle operations use the Agent Runtime SDK.
+//! Host commands (desktop Tauri, GPUI web host) map their transport DTOs into
+//! this application boundary. Rich persistence views remain on Core's
+//! compatibility facade while stable lifecycle operations use the Agent
+//! Runtime SDK.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,7 +52,7 @@ pub enum UiSessionMetadataField {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct DesktopSessionScopeRequest {
+pub struct DesktopSessionScopeRequest {
     pub workspace_id: Option<String>,
     pub workspace_path: String,
     pub remote_connection_id: Option<String>,
@@ -59,7 +60,7 @@ pub(crate) struct DesktopSessionScopeRequest {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum DesktopSessionApplicationError {
+pub enum DesktopSessionApplicationError {
     #[error("{0}")]
     Validation(String),
     #[error("{0}")]
@@ -74,7 +75,7 @@ pub(crate) enum DesktopSessionApplicationError {
     SessionInUse(String),
 }
 
-pub(crate) type DesktopSessionApplicationResult<T> = Result<T, DesktopSessionApplicationError>;
+pub type DesktopSessionApplicationResult<T> = Result<T, DesktopSessionApplicationError>;
 
 fn desktop_core_session_error(error: OpenBitFunError) -> DesktopSessionApplicationError {
     match error {
@@ -124,7 +125,7 @@ fn local_command_turn_record_request(
 }
 
 #[derive(Debug)]
-pub(crate) struct DesktopSessionViewRestore {
+pub struct DesktopSessionViewRestore {
     pub execution_projection: Option<&'static str>,
     pub session: Session,
     pub turns: Vec<DialogTurnData>,
@@ -137,7 +138,7 @@ pub(crate) struct DesktopSessionViewRestore {
 }
 
 #[derive(Debug)]
-pub(crate) struct DesktopSessionWithTurnsRestore {
+pub struct DesktopSessionWithTurnsRestore {
     pub session: Session,
     pub turns: Vec<DialogTurnData>,
 }
@@ -229,13 +230,13 @@ impl DesktopSessionScopeResolver {
     }
 }
 
-pub(crate) struct DesktopSessionExecutionSnapshot {
+pub struct DesktopSessionExecutionSnapshot {
     pub running: bool,
     pub projection: SessionEventProjectionSnapshot,
 }
 
 #[async_trait]
-pub(crate) trait DesktopSessionHostEffects: Send + Sync {
+pub trait DesktopSessionHostEffects: Send + Sync {
     async fn release_session(&self, session_id: &str);
     fn forget_session_recovery(&self, _session_id: &str) {}
     async fn recover_acp_history(&self, _path: &Path, _session: &str) -> Result<(), String> {
@@ -250,7 +251,7 @@ pub(crate) trait DesktopSessionHostEffects: Send + Sync {
 }
 
 #[derive(Clone)]
-pub(crate) struct DesktopSessionApplication {
+pub struct DesktopSessionApplication {
     coordinator: Arc<ConversationCoordinator>,
     agent_runtime: AgentRuntime,
     compatibility: CoreAgentRuntimeCompatibility,
@@ -259,7 +260,7 @@ pub(crate) struct DesktopSessionApplication {
 }
 
 impl DesktopSessionApplication {
-    pub(crate) fn build(
+    pub fn build(
         coordinator: Arc<ConversationCoordinator>,
         scheduler: Arc<DialogScheduler>,
         token_usage_service: Arc<TokenUsageService>,
@@ -285,15 +286,15 @@ impl DesktopSessionApplication {
         })
     }
 
-    pub(crate) fn agent_runtime(&self) -> &AgentRuntime {
+    pub fn agent_runtime(&self) -> &AgentRuntime {
         &self.agent_runtime
     }
 
-    pub(crate) fn compatibility(&self) -> &CoreAgentRuntimeCompatibility {
+    pub fn compatibility(&self) -> &CoreAgentRuntimeCompatibility {
         &self.compatibility
     }
 
-    pub(crate) async fn reload_session_context(
+    pub async fn reload_session_context(
         &self,
         request: AgentContextReloadRequest,
     ) -> DesktopSessionApplicationResult<()> {
@@ -303,7 +304,7 @@ impl DesktopSessionApplication {
             .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))
     }
 
-    pub(crate) async fn rollback_session_to_turn(
+    pub async fn rollback_session_to_turn(
         &self,
         request: openbitfun_runtime_ports::AgentSessionRollbackToTurnRequest,
     ) -> DesktopSessionApplicationResult<openbitfun_runtime_ports::AgentSessionRollbackToTurnOutcome>
@@ -349,7 +350,7 @@ impl DesktopSessionApplication {
         result.map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))
     }
 
-    pub(crate) async fn ensure_workspace_runtime_ownership(
+    pub async fn ensure_workspace_runtime_ownership(
         &self,
         request: DesktopSessionScopeRequest,
     ) -> DesktopSessionApplicationResult<()> {
@@ -357,7 +358,7 @@ impl DesktopSessionApplication {
         self.ensure_runtime_ownership(&scope)
     }
 
-    pub(crate) async fn ensure_configured_plugin_instance(
+    pub async fn ensure_configured_plugin_instance(
         &self,
         request: DesktopSessionScopeRequest,
     ) -> DesktopSessionApplicationResult<()> {
@@ -383,7 +384,7 @@ impl DesktopSessionApplication {
         .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))
     }
 
-    pub(crate) async fn list_persisted_sessions(
+    pub async fn list_persisted_sessions(
         &self,
         request: DesktopSessionScopeRequest,
     ) -> DesktopSessionApplicationResult<Vec<SessionMetadata>> {
@@ -402,7 +403,7 @@ impl DesktopSessionApplication {
         Ok(records)
     }
 
-    pub(crate) async fn list_persisted_sessions_page(
+    pub async fn list_persisted_sessions_page(
         &self,
         request: DesktopSessionScopeRequest,
         cursor: Option<&str>,
@@ -434,7 +435,7 @@ impl DesktopSessionApplication {
         Ok(page)
     }
 
-    pub(crate) async fn search_session_content(
+    pub async fn search_session_content(
         &self,
         request: DesktopSessionScopeRequest,
         query: &str,
@@ -453,7 +454,7 @@ impl DesktopSessionApplication {
             .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))
     }
 
-    pub(crate) async fn get_session_lineage(
+    pub async fn get_session_lineage(
         &self,
         request: DesktopSessionScopeRequest,
         anchor_session_id: &str,
@@ -471,7 +472,7 @@ impl DesktopSessionApplication {
             .map_err(|error| DesktopSessionApplicationError::Runtime(error.into_message()))
     }
 
-    pub(crate) async fn list_archived_sessions(
+    pub async fn list_archived_sessions(
         &self,
         request: DesktopSessionScopeRequest,
     ) -> DesktopSessionApplicationResult<Vec<SessionMetadata>> {
@@ -482,7 +483,7 @@ impl DesktopSessionApplication {
             .collect())
     }
 
-    pub(crate) async fn export_session_transcript(
+    pub async fn export_session_transcript(
         &self,
         request: DesktopSessionScopeRequest,
         session_id: &str,
@@ -496,7 +497,7 @@ impl DesktopSessionApplication {
             .map_err(desktop_core_session_error)
     }
 
-    pub(crate) async fn load_session_turns(
+    pub async fn load_session_turns(
         &self,
         request: DesktopSessionScopeRequest,
         session_id: &str,
@@ -510,7 +511,7 @@ impl DesktopSessionApplication {
             .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))
     }
 
-    pub(crate) async fn load_session_turn_window(
+    pub async fn load_session_turn_window(
         &self,
         scope_request: DesktopSessionScopeRequest,
         mut request: SessionTurnWindowRequest,
@@ -524,7 +525,7 @@ impl DesktopSessionApplication {
             .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))
     }
 
-    pub(crate) async fn load_session_metadata(
+    pub async fn load_session_metadata(
         &self,
         request: DesktopSessionScopeRequest,
         session_id: &str,
@@ -537,7 +538,7 @@ impl DesktopSessionApplication {
             .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))
     }
 
-    pub(crate) async fn save_session_turn(
+    pub async fn save_session_turn(
         &self,
         request: DesktopSessionScopeRequest,
         turn: &DialogTurnData,
@@ -577,7 +578,7 @@ impl DesktopSessionApplication {
             .map_err(desktop_core_session_error)
     }
 
-    pub(crate) async fn touch_session(
+    pub async fn touch_session(
         &self,
         request: DesktopSessionScopeRequest,
         session_id: &str,
@@ -591,7 +592,7 @@ impl DesktopSessionApplication {
             .map_err(|error| DesktopSessionApplicationError::Core(error.to_string()))
     }
 
-    pub(crate) async fn save_ui_metadata(
+    pub async fn save_ui_metadata(
         &self,
         request: DesktopSessionScopeRequest,
         incoming: SessionMetadata,
@@ -615,7 +616,7 @@ impl DesktopSessionApplication {
         Ok(())
     }
 
-    pub(crate) async fn generate_usage_report(
+    pub async fn generate_usage_report(
         &self,
         request: DesktopSessionScopeRequest,
         session_id: String,
@@ -648,7 +649,7 @@ impl DesktopSessionApplication {
     }
 
     /// Forks a session through the caller's selected persisted turn.
-    pub(crate) async fn fork_session(
+    pub async fn fork_session(
         &self,
         request: DesktopSessionScopeRequest,
         source_session_id: String,
@@ -666,7 +667,7 @@ impl DesktopSessionApplication {
     }
 
     /// Copies the whole session using the existing runtime-owned fork algorithm.
-    pub(crate) async fn copy_session(
+    pub async fn copy_session(
         &self,
         request: DesktopSessionScopeRequest,
         source_session_id: String,
@@ -676,7 +677,7 @@ impl DesktopSessionApplication {
         fork_session_in_scope(&self.agent_runtime, scope, source_session_id, None).await
     }
 
-    pub(crate) async fn set_session_archived(
+    pub async fn set_session_archived(
         &self,
         request: DesktopSessionScopeRequest,
         session_id: String,
@@ -697,7 +698,7 @@ impl DesktopSessionApplication {
             .map_err(|error| DesktopSessionApplicationError::Runtime(error.into_message()))
     }
 
-    pub(crate) async fn delete_session(
+    pub async fn delete_session(
         &self,
         request: DesktopSessionScopeRequest,
         session_id: String,
@@ -713,7 +714,7 @@ impl DesktopSessionApplication {
         .await
     }
 
-    pub(crate) async fn rename_session(
+    pub async fn rename_session(
         &self,
         request: Option<DesktopSessionScopeRequest>,
         session_id: String,
@@ -767,7 +768,7 @@ impl DesktopSessionApplication {
         Ok(updated_title)
     }
 
-    pub(crate) async fn update_unloaded_session_model(
+    pub async fn update_unloaded_session_model(
         &self,
         request: DesktopSessionScopeRequest,
         session_id: &str,
@@ -799,7 +800,7 @@ impl DesktopSessionApplication {
         Ok(true)
     }
 
-    pub(crate) async fn read_session_header(
+    pub async fn read_session_header(
         &self,
         request: DesktopSessionScopeRequest,
         session_id: &str,
@@ -819,7 +820,7 @@ impl DesktopSessionApplication {
             .map_err(desktop_core_session_error)
     }
 
-    pub(crate) async fn ensure_session_loaded(
+    pub async fn ensure_session_loaded(
         &self,
         request: DesktopSessionScopeRequest,
         session_id: &str,
@@ -846,7 +847,7 @@ impl DesktopSessionApplication {
             .map_err(desktop_core_session_error)
     }
 
-    pub(crate) async fn restore_session(
+    pub async fn restore_session(
         &self,
         request: DesktopSessionScopeRequest,
         session_id: &str,
@@ -861,10 +862,7 @@ impl DesktopSessionApplication {
             .map_err(desktop_core_session_error)
     }
 
-    pub(crate) fn session_interaction_snapshot(
-        &self,
-        session_id: &str,
-    ) -> SessionInteractionSnapshot {
+    pub fn session_interaction_snapshot(&self, session_id: &str) -> SessionInteractionSnapshot {
         self.agent_runtime.session_interaction_snapshot(session_id)
     }
 
@@ -872,7 +870,7 @@ impl DesktopSessionApplication {
     ///
     /// Workspace-agnostic: the journal belongs to this Runtime Host, not to any
     /// workspace filesystem, so no session scope is resolved here.
-    pub(crate) fn session_events_since(
+    pub fn session_events_since(
         &self,
         session_id: &str,
         stream_id: &str,
@@ -910,13 +908,13 @@ impl DesktopSessionApplication {
         Some(backfill)
     }
 
-    pub(crate) fn has_acp_execution(&self, session_id: &str) -> bool {
+    pub fn has_acp_execution(&self, session_id: &str) -> bool {
         self.host_effects
             .acp_execution_snapshot(session_id)
             .is_some()
     }
 
-    pub(crate) async fn restore_session_view<F>(
+    pub async fn restore_session_view<F>(
         &self,
         request: DesktopSessionScopeRequest,
         session_id: &str,
@@ -1020,7 +1018,7 @@ impl DesktopSessionApplication {
         })
     }
 
-    pub(crate) async fn restore_session_with_turns<F>(
+    pub async fn restore_session_with_turns<F>(
         &self,
         request: DesktopSessionScopeRequest,
         session_id: &str,

@@ -13,8 +13,18 @@ use openbitfun_core::service::workspace::WorkspaceInfo;
 use openbitfun_runtime_ports::SessionStorePort;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, State};
+
+/// Desktop-hosted ACP client service state (r7 T6).
+///
+/// `AcpClientService` is an interface-layer client (`openbitfun-acp`), so it
+/// cannot ride on the neutral `AppState`; the desktop host manages it as a
+/// second Tauri state and passes it into these commands alongside `AppState`.
+pub struct AcpClientState {
+    pub service: Option<Arc<openbitfun_acp::AcpClientService>>,
+}
 
 /// Workspace facts an ACP session command executes against, derived from the
 /// authoritative workspace record rather than from caller-supplied paths.
@@ -283,13 +293,13 @@ fn emit_acp_model_round_completed(
 
 #[tauri::command]
 pub async fn initialize_acp_clients(
-    state: State<'_, AppState>,
+    acp: State<'_, AcpClientState>,
     startup_trace: State<'_, DesktopStartupTrace>,
 ) -> Result<(), String> {
     let trace_started = Instant::now();
     let result = async {
-        let service = state
-            .acp_client_service
+        let service = acp
+            .service
             .as_ref()
             .ok_or_else(|| "ACP client service not initialized".to_string())?;
         service.initialize_all().await.map_err(|e| e.to_string())
@@ -300,9 +310,9 @@ pub async fn initialize_acp_clients(
 }
 
 #[tauri::command]
-pub async fn get_acp_clients(state: State<'_, AppState>) -> Result<Vec<AcpClientInfo>, String> {
-    let service = state
-        .acp_client_service
+pub async fn get_acp_clients(acp: State<'_, AcpClientState>) -> Result<Vec<AcpClientInfo>, String> {
+    let service = acp
+        .service
         .as_ref()
         .ok_or_else(|| "ACP client service not initialized".to_string())?;
     service.list_clients().await.map_err(|e| e.to_string())
@@ -310,14 +320,14 @@ pub async fn get_acp_clients(state: State<'_, AppState>) -> Result<Vec<AcpClient
 
 #[tauri::command]
 pub async fn probe_acp_client_requirements(
-    state: State<'_, AppState>,
+    acp: State<'_, AcpClientState>,
     startup_trace: State<'_, DesktopStartupTrace>,
     request: ProbeAcpClientRequirementsRequest,
 ) -> Result<Vec<AcpClientRequirementProbe>, String> {
     let trace_started = Instant::now();
     let result = async {
-        let service = state
-            .acp_client_service
+        let service = acp
+            .service
             .as_ref()
             .ok_or_else(|| "ACP client service not initialized".to_string())?;
         service
@@ -339,11 +349,11 @@ pub async fn probe_acp_client_requirements(
 
 #[tauri::command]
 pub async fn predownload_acp_client_adapter(
-    state: State<'_, AppState>,
+    acp: State<'_, AcpClientState>,
     request: AcpClientIdRequest,
 ) -> Result<(), String> {
-    let service = state
-        .acp_client_service
+    let service = acp
+        .service
         .as_ref()
         .ok_or_else(|| "ACP client service not initialized".to_string())?;
     service
@@ -354,11 +364,11 @@ pub async fn predownload_acp_client_adapter(
 
 #[tauri::command]
 pub async fn install_acp_client_cli(
-    state: State<'_, AppState>,
+    acp: State<'_, AcpClientState>,
     request: AcpClientIdRequest,
 ) -> Result<(), String> {
-    let service = state
-        .acp_client_service
+    let service = acp
+        .service
         .as_ref()
         .ok_or_else(|| "ACP client service not initialized".to_string())?;
     service
@@ -370,11 +380,12 @@ pub async fn install_acp_client_cli(
 #[tauri::command]
 pub async fn create_acp_flow_session(
     state: State<'_, AppState>,
+    acp: State<'_, AcpClientState>,
     app_handle: AppHandle,
     request: CreateAcpFlowSessionRequest,
 ) -> Result<CreateAcpFlowSessionResponse, String> {
-    let service = state
-        .acp_client_service
+    let service = acp
+        .service
         .as_ref()
         .ok_or_else(|| "ACP client service not initialized".to_string())?;
 
@@ -437,11 +448,12 @@ pub async fn create_acp_flow_session(
 #[tauri::command]
 pub async fn start_acp_dialog_turn(
     state: State<'_, AppState>,
+    acp: State<'_, AcpClientState>,
     app_handle: AppHandle,
     request: StartAcpDialogTurnRequest,
 ) -> Result<(), String> {
-    let service = state
-        .acp_client_service
+    let service = acp
+        .service
         .as_ref()
         .ok_or_else(|| "ACP client service not initialized".to_string())?
         .clone();
@@ -801,10 +813,11 @@ pub async fn start_acp_dialog_turn(
 #[tauri::command]
 pub async fn cancel_acp_dialog_turn(
     state: State<'_, AppState>,
+    acp: State<'_, AcpClientState>,
     request: CancelAcpDialogTurnRequest,
 ) -> Result<(), String> {
-    let service = state
-        .acp_client_service
+    let service = acp
+        .service
         .as_ref()
         .ok_or_else(|| "ACP client service not initialized".to_string())?;
     let scope = resolve_optional_acp_workspace_scope(
@@ -829,10 +842,11 @@ pub async fn cancel_acp_dialog_turn(
 #[tauri::command]
 pub async fn get_acp_session_options(
     state: State<'_, AppState>,
+    acp: State<'_, AcpClientState>,
     request: GetAcpSessionOptionsRequest,
 ) -> Result<AcpSessionOptions, String> {
-    let service = state
-        .acp_client_service
+    let service = acp
+        .service
         .as_ref()
         .ok_or_else(|| "ACP client service not initialized".to_string())?;
     let scope = resolve_optional_acp_workspace_scope(
@@ -877,10 +891,11 @@ pub async fn get_acp_session_options(
 #[tauri::command]
 pub async fn get_acp_session_commands(
     state: State<'_, AppState>,
+    acp: State<'_, AcpClientState>,
     request: GetAcpSessionOptionsRequest,
 ) -> Result<Vec<AcpAvailableCommand>, String> {
-    let service = state
-        .acp_client_service
+    let service = acp
+        .service
         .as_ref()
         .ok_or_else(|| "ACP client service not initialized".to_string())?;
     let scope = resolve_optional_acp_workspace_scope(
@@ -926,10 +941,11 @@ pub async fn get_acp_session_commands(
 #[tauri::command]
 pub async fn set_acp_session_model(
     state: State<'_, AppState>,
+    acp: State<'_, AcpClientState>,
     request: SetAcpSessionModelRequest,
 ) -> Result<AcpSessionOptions, String> {
-    let service = state
-        .acp_client_service
+    let service = acp
+        .service
         .as_ref()
         .ok_or_else(|| "ACP client service not initialized".to_string())?;
     let scope = resolve_optional_acp_workspace_scope(
@@ -955,10 +971,11 @@ pub async fn set_acp_session_model(
 #[tauri::command]
 pub async fn set_acp_session_config_option(
     state: State<'_, AppState>,
+    acp: State<'_, AcpClientState>,
     request: SetAcpSessionConfigOptionRequest,
 ) -> Result<AcpSessionOptions, String> {
-    let service = state
-        .acp_client_service
+    let service = acp
+        .service
         .as_ref()
         .ok_or_else(|| "ACP client service not initialized".to_string())?;
     let scope = resolve_optional_acp_workspace_scope(
@@ -983,11 +1000,11 @@ pub async fn set_acp_session_config_option(
 
 #[tauri::command]
 pub async fn stop_acp_client(
-    state: State<'_, AppState>,
+    acp: State<'_, AcpClientState>,
     request: AcpClientIdRequest,
 ) -> Result<(), String> {
-    let service = state
-        .acp_client_service
+    let service = acp
+        .service
         .as_ref()
         .ok_or_else(|| "ACP client service not initialized".to_string())?;
     service
@@ -997,9 +1014,9 @@ pub async fn stop_acp_client(
 }
 
 #[tauri::command]
-pub async fn load_acp_json_config(state: State<'_, AppState>) -> Result<String, String> {
-    let service = state
-        .acp_client_service
+pub async fn load_acp_json_config(acp: State<'_, AcpClientState>) -> Result<String, String> {
+    let service = acp
+        .service
         .as_ref()
         .ok_or_else(|| "ACP client service not initialized".to_string())?;
     service.load_json_config().await.map_err(|e| e.to_string())
@@ -1007,11 +1024,11 @@ pub async fn load_acp_json_config(state: State<'_, AppState>) -> Result<String, 
 
 #[tauri::command]
 pub async fn save_acp_json_config(
-    state: State<'_, AppState>,
+    acp: State<'_, AcpClientState>,
     json_config: String,
 ) -> Result<(), String> {
-    let service = state
-        .acp_client_service
+    let service = acp
+        .service
         .as_ref()
         .ok_or_else(|| "ACP client service not initialized".to_string())?;
     service
@@ -1022,11 +1039,11 @@ pub async fn save_acp_json_config(
 
 #[tauri::command]
 pub async fn submit_acp_permission_response(
-    state: State<'_, AppState>,
+    acp: State<'_, AcpClientState>,
     request: SubmitAcpPermissionResponseRequest,
 ) -> Result<AcpClientPermissionResponse, String> {
-    let service = state
-        .acp_client_service
+    let service = acp
+        .service
         .as_ref()
         .ok_or_else(|| "ACP client service not initialized".to_string())?;
     service

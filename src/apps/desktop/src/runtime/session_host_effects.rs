@@ -3,9 +3,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use openbitfun_agent_runtime::sdk::{SessionEventJournal, SessionEventProjectionSnapshot};
 
-use super::session_application::{DesktopSessionExecutionSnapshot, DesktopSessionHostEffects};
+use openbitfun_product_commands::runtime::{
+    DesktopSessionExecutionSnapshot, DesktopSessionHostEffects,
+};
 
-pub(super) struct AcpJournalAdapter(pub Arc<SessionEventJournal>);
+pub(crate) struct AcpJournalAdapter(pub Arc<SessionEventJournal>);
 
 impl openbitfun_acp::client::AcpProjectionJournal for AcpJournalAdapter {
     fn record(
@@ -43,12 +45,12 @@ impl openbitfun_acp::client::AcpProjectionJournal for AcpJournalAdapter {
     }
 }
 
-pub(super) struct ProductionDesktopSessionHostEffects {
+pub(crate) struct ProductionDesktopSessionHostEffects {
     acp_client_service: Option<Arc<openbitfun_acp::AcpClientService>>,
 }
 
 impl ProductionDesktopSessionHostEffects {
-    pub(super) fn new(acp_client_service: Option<Arc<openbitfun_acp::AcpClientService>>) -> Self {
+    pub(crate) fn new(acp_client_service: Option<Arc<openbitfun_acp::AcpClientService>>) -> Self {
         Self { acp_client_service }
     }
 }

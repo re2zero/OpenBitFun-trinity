@@ -48,7 +48,7 @@ pub fn resolve() -> Option<WebUiSource> {
     match &source {
         Some(WebUiSource::DevUrl(url)) => tracing::info!("web face dev url: {url}"),
         Some(WebUiSource::Dist(dir)) => tracing::info!("web face dist: {}", dir.display()),
-        None => tracing::info!("no web-ui source resolved; web face unavailable"),
+        None => tracing::info!("no web face source resolved; web face unavailable"),
     }
     source
 }

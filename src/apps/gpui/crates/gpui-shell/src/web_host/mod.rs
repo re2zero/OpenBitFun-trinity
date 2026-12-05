@@ -70,7 +70,7 @@ impl WebFace {
         let (web, failure) = match outcome {
             Some(Ok(web)) => (Some(web), None),
             Some(Err(error)) => (None, Some(format!("{error:#}"))),
-            None => (None, Some("no web-ui source resolved".to_string())),
+            None => (None, Some("no web face source resolved".to_string())),
         };
         Self {
             web,

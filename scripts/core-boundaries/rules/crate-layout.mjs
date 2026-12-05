@@ -21,6 +21,7 @@ export const crateLayoutRules = [
   { crateName: 'agent-content', layer: 'assembly', path: 'src/crates/assembly/agent-content' },
   { crateName: 'product-capabilities', layer: 'assembly', path: 'src/crates/assembly/product-capabilities' },
   { crateName: 'external-sources', layer: 'assembly', path: 'src/crates/assembly/external-sources' },
+  { crateName: 'product-commands', layer: 'assembly', path: 'src/crates/assembly/product-commands' },
 
   { crateName: 'computer-use', layer: 'services', path: 'src/crates/services/computer-use' },
   { crateName: 'services-core', layer: 'services', path: 'src/crates/services/services-core' },

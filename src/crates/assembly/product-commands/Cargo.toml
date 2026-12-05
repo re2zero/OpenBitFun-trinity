@@ -1,0 +1,46 @@
+[package]
+name = "openbitfun-product-commands"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Neutral product command projection shared by desktop and web hosts"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+dirs = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt", "macros"] }
+openbitfun-agent-runtime = { path = "../../execution/agent-runtime", features = [
+    "agent-runtime",
+] }
+openbitfun-core = { path = "../core", features = [
+    "agent-runtime",
+    "product-search",
+    "workspace-search",
+    "workspace-watch",
+    "ssh-remote",
+    "mcp-runtime",
+    "tools-miniapp",
+    "opencode-plugin-host",
+] }
+openbitfun-core-types = { path = "../../contracts/core-types" }
+openbitfun-product-domains = { path = "../../contracts/product-domains" }
+openbitfun-runtime-ports = { path = "../../contracts/runtime-ports", features = [
+    "agent-api",
+    "permission",
+    "workspace-ports",
+] }
+openbitfun-events = { path = "../../contracts/events" }
+openbitfun-services-core = { path = "../../services/services-core" }
+openbitfun-services-integrations = { path = "../../services/services-integrations", features = [
+    "speech",
+] }
+
+[dev-dependencies]
+uuid = { workspace = true }

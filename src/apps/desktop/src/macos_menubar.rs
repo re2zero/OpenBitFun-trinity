@@ -9,12 +9,9 @@ pub enum MenubarMode {
     Workspace,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EditMenuMode {
-    System,
-    Renderer,
-}
+// The mode value is neutral product state (r7 T6); the menu bar wiring stays
+// host-owned. Re-exported so `crate::macos_menubar::EditMenuMode` paths hold.
+pub use openbitfun_product_commands::state::EditMenuMode;
 
 pub const MENU_ID_EDIT_UNDO: &str = "openbitfun.edit.undo";
 pub const MENU_ID_EDIT_REDO: &str = "openbitfun.edit.redo";

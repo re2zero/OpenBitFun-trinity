@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tauri::{Emitter, State};
 
-use crate::api::app_state::SSHServiceError;
 use crate::startup_trace::DesktopStartupTrace;
 use crate::AppState;
 use openbitfun_core::service::remote_ssh::{
@@ -20,11 +19,9 @@ use openbitfun_core::service::remote_ssh::{
     SavedConnection, ServerInfo,
 };
 
-impl From<SSHServiceError> for String {
-    fn from(e: SSHServiceError) -> Self {
-        e.to_string()
-    }
-}
+// The `From<SSHServiceError> for String` projection lives with the type in
+// openbitfun-product-commands (orphan rule: the error type moved to the
+// neutral crate in r7 T6).
 
 // === SSH Connection Management ===
 

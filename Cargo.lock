@@ -2854,7 +2854,7 @@ checksum = "fd8e701084c37e7ef62d3f9e453b618130cbc0ef3573847785952a3ac3f746bf"
 
 [[package]]
 name = "dtk-gpui"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "icons",
@@ -5871,7 +5871,7 @@ dependencies = [
 
 [[package]]
 name = "icons"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "image 0.25.10",
@@ -9197,6 +9197,7 @@ dependencies = [
  "openbitfun-core-types",
  "openbitfun-events",
  "openbitfun-miniapp-ipc",
+ "openbitfun-product-commands",
  "openbitfun-product-domains",
  "openbitfun-relay-service",
  "openbitfun-runtime-ports",
@@ -9524,6 +9525,28 @@ dependencies = [
  "openbitfun-runtime-services",
  "openbitfun-tool-packs",
  "tokio",
+]
+
+[[package]]
+name = "openbitfun-product-commands"
+version = "1.0.12"
+dependencies = [
+ "async-trait",
+ "dirs 6.0.0",
+ "log",
+ "openbitfun-agent-runtime",
+ "openbitfun-core",
+ "openbitfun-core-types",
+ "openbitfun-events",
+ "openbitfun-product-domains",
+ "openbitfun-runtime-ports",
+ "openbitfun-services-core",
+ "openbitfun-services-integrations",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -14675,7 +14698,7 @@ dependencies = [
 
 [[package]]
 name = "theme"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "log",
@@ -16306,15 +16329,19 @@ dependencies = [
 
 [[package]]
 name = "webview"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
+ "gdkx11",
  "gpui-kit",
  "gpui-webview",
+ "gtk",
  "lb-wry",
  "log",
  "serde_json",
  "theme",
+ "webkit2gtk",
  "widgets",
+ "x11",
 ]
 
 [[package]]
@@ -16559,7 +16586,7 @@ checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
 name = "widgets"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "dirs 6.0.0",
  "gpui-kit",

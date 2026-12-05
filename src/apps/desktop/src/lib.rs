@@ -116,8 +116,9 @@ use api::system_api::*;
 use api::tool_api::*;
 use startup_trace::{DesktopStartupTrace, DesktopStartupTraceSnapshot};
 
-pub(crate) const PLUGIN_HOST_LAUNCH_POLICY: openbitfun_core::plugin_host::PluginHostLaunchPolicy =
-    openbitfun_core::plugin_host::PluginHostLaunchPolicy::Enabled;
+// Neutral product facts projected from openbitfun-product-commands (r7 T6);
+// the const lives there so the session application boundary can share it.
+pub(crate) use openbitfun_product_commands::PLUGIN_HOST_LAUNCH_POLICY;
 
 pub(crate) fn ensure_rustls_crypto_provider() {
     openbitfun_core::service::remote_connect::ensure_rustls_crypto_provider();
@@ -362,11 +363,7 @@ fn handle_secondary_launch(app: &tauri::AppHandle) {
     }
 }
 
-pub(crate) fn e2e_storage_guard_enabled() -> bool {
-    std::env::var("OPENBITFUN_E2E_STORAGE_GUARD")
-        .ok()
-        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-}
+pub(crate) use openbitfun_product_commands::state::e2e_storage_guard_enabled;
 
 fn persist_main_window_state(app: &tauri::AppHandle, reason: &str) -> Result<(), String> {
     window_state_support::save(app, reason)
@@ -696,7 +693,14 @@ pub async fn run() {
     );
 
     let step_started = Instant::now();
-    let app_state = match AppState::new_async(token_usage_service).await {
+    // Dev-mode worker_host.js lives in this manifest's resources; bundled
+    // layouts resolve through the shared candidates in the projection crate.
+    let dev_worker_host_path = Some(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("worker_host.js"),
+    );
+    let app_state = match AppState::new_async(token_usage_service, dev_worker_host_path).await {
         Ok(state) => state,
         Err(e) => {
             log::error!("Failed to initialize AppState: {}", e);
@@ -724,13 +728,44 @@ pub async fn run() {
         }
     });
     let step_started = Instant::now();
+    // ACP is an interface-layer client (openbitfun-acp): the desktop host owns
+    // the concrete service and adapts it into the neutral host-effects port
+    // (r7 T6). The shared journal bridges ACP projection replay.
+    let acp_client_service = {
+        let path_manager = get_path_manager_arc();
+        match openbitfun_acp::AcpClientService::new(
+            app_state.config_service.clone(),
+            path_manager.clone(),
+        ) {
+            // `AcpClientService::new` already returns the shared handle.
+            Ok(service) => Some(service),
+            Err(e) => {
+                log::error!("Failed to initialize ACP client service: {}", e);
+                show_fatal_startup_error(&format!(
+                    "OpenBitFun could not initialize its ACP client service and cannot continue.\n\n{e}\n\nSee {} for details.",
+                    logging::early_startup_log_path(&session_log_dir).display()
+                ));
+                return;
+            }
+        }
+    };
+    if let Some(service) = acp_client_service.as_ref() {
+        if let Err(error) = service.configure_execution_journal(Arc::new(
+            runtime::AcpJournalAdapter(session_event_journal.clone()),
+        )) {
+            log::error!("Failed to attach the ACP execution journal: {}", error);
+            return;
+        }
+    }
     let desktop_runtime = match runtime::DesktopRuntimeContext::build(
         coordinator.clone(),
         scheduler.clone(),
         app_state.token_usage_service.clone(),
         app_state.workspace_service.clone(),
         app_state.ssh_manager.clone(),
-        app_state.acp_client_service.clone(),
+        Arc::new(runtime::ProductionDesktopSessionHostEffects::new(
+            acp_client_service.clone(),
+        )),
         session_event_journal.clone(),
     ) {
         Ok(runtime) => runtime,
@@ -738,6 +773,9 @@ pub async fn run() {
             log::error!("Failed to initialize Desktop Agent Runtime: {}", error);
             return;
         }
+    };
+    let acp_client_state = api::acp_client_api::AcpClientState {
+        service: acp_client_service,
     };
     startup_timings.record_elapsed("initialize_desktop_agent_runtime", step_started);
     startup_trace.record_elapsed_step(
@@ -824,6 +862,7 @@ pub async fn run() {
         // window-state: its exit hook can overwrite repairs with stale cached data.
         .manage(window_state_support::MainWindowState::default())
         .manage(app_state)
+        .manage(acp_client_state)
         .manage(miniapp_desktop::DesktopMiniApps::new(miniapp_host_channel))
         .manage(sleep_prevention::SleepPreventionState::default())
         .manage(desktop_runtime)
@@ -2299,8 +2338,8 @@ fn init_mcp_servers(app_handle: tauri::AppHandle) {
 
 fn init_acp_clients(app_handle: tauri::AppHandle) {
     tokio::spawn(async move {
-        let state: tauri::State<'_, api::AppState> = app_handle.state();
-        if let Some(service) = state.acp_client_service.as_ref() {
+        let state: tauri::State<'_, api::acp_client_api::AcpClientState> = app_handle.state();
+        if let Some(service) = state.service.as_ref() {
             if let Err(error) = service.initialize_all().await {
                 log::warn!("Failed to initialize ACP clients: {}", error);
             }

@@ -14,6 +14,7 @@ use crate::api::session_storage_path::{
 };
 use crate::runtime::{
     DesktopRuntimeContext, DesktopSessionApplicationError, DesktopSessionScopeRequest,
+    TauriPermissionEventSink,
 };
 use crate::startup_trace::DesktopStartupTrace;
 use openbitfun_agent_runtime::deep_review::sanitize_focused_review_public_metadata;
@@ -1560,8 +1561,9 @@ pub fn subscribe_permission_requests(
     app: AppHandle,
     runtime: State<'_, DesktopRuntimeContext>,
 ) -> Result<(), String> {
+    let pump = tauri::async_runtime::handle().inner().clone();
     runtime
-        .start_permission_event_forwarding(app)
+        .start_permission_event_forwarding(pump, Arc::new(TauriPermissionEventSink::new(app)))
         .map_err(|error| error.into_message())
 }
 
@@ -3274,10 +3276,10 @@ fn resolve_missing_image_payloads(
 #[tauri::command]
 pub async fn cancel_dialog_turn(
     runtime: State<'_, DesktopRuntimeContext>,
-    app_state: State<'_, AppState>,
+    acp: State<'_, crate::api::acp_client_api::AcpClientState>,
     request: CancelDialogTurnRequest,
 ) -> Result<(), String> {
-    if let Some(acp_client_service) = app_state.acp_client_service.as_ref() {
+    if let Some(acp_client_service) = acp.service.as_ref() {
         match acp_client_service
             .cancel_openbitfun_session(&request.session_id)
             .await
