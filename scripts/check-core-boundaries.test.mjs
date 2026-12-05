@@ -667,7 +667,7 @@ test('Core feature-free dependencies stay attached to their exact runtime owners
   assert.deepEqual(ownersByDependency.get('regex'), new Set(['agent-runtime']));
   assert.deepEqual(
     ownersByDependency.get('openbitfun-agent-tools'),
-    new Set(['agent-runtime', 'local-storage', 'mcp-runtime']),
+    new Set(['agent-runtime', 'local-storage', 'mcp-runtime', 'the-host']),
   );
   assert.deepEqual(ownersByDependency.get('fluent-bundle'), new Set(['i18n-runtime']));
   assert.deepEqual(ownersByDependency.get('unic-langid'), new Set(['i18n-runtime']));
@@ -3409,7 +3409,12 @@ test('resolved third-party feature unions reject global capability regressions',
     {
       name: 'image',
       version: '0.25.10',
-      features: ['bmp', 'gif', 'jpeg', 'png', 'tiff', 'webp'],
+      // gpui-base's test-support enables image with upstream defaults, so the
+      // union carries the alias features and the encoder-only avif slice.
+      features: [
+        'avif', 'bmp', 'default', 'default-formats', 'gif', 'jpeg', 'png',
+        'tiff', 'webp',
+      ],
     },
     {
       name: 'libgit2-sys',

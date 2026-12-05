@@ -879,9 +879,18 @@ const RESOLVED_THIRD_PARTY_CAPABILITY_POLICIES = new Map([
     // set — including dds, exr, ff, hdr, ico, pnm, qoi, rayon, tga — for
     // canvas asset decoding; they are external dependencies, not OpenBitFun
     // owner surfaces.
+    //
+    // gpui-base's `test-support` enables image with upstream defaults, unlike
+    // gpui-fast which pins explicit codecs, so the resolved feature union also
+    // carries the `default`/`default-formats` aliases and `avif`. The aliases
+    // are not capabilities and only expand to the reviewed formats above; the
+    // `avif` slice is the encoder-only codec (`ravif`, no dav1d decoder) and is
+    // test-only in this graph: `cargo tree -e features,no-dev` shows no
+    // `default`/`avif` edge on the shipped path.
     allowedFeatures: new Set([
-      'bmp', 'dds', 'exr', 'ff', 'gif', 'hdr', 'ico', 'jpeg',
-      'pnm', 'png', 'qoi', 'rayon', 'tga', 'tiff', 'webp',
+      'avif', 'bmp', 'dds', 'default', 'default-formats', 'exr', 'ff',
+      'gif', 'hdr', 'ico', 'jpeg', 'pnm', 'png', 'qoi', 'rayon', 'tga',
+      'tiff', 'webp',
     ]),
   }],
 ]);
