@@ -78,6 +78,8 @@ impl WebFace {
                 // to the input method and typing passes raw letters even when
                 // the desktop IME is switched to Chinese (公子 T4 finding).
                 let _ = web.read(cx).webview().read(cx).focus();
+                #[cfg(target_os = "linux")]
+                probe_native_view(web.read(cx).webview().read(cx).raw());
                 let wry = web.read(cx).webview().read(cx).handle();
                 (Some(web), Some(wry), None)
             }
@@ -135,6 +137,48 @@ impl Render for WebFace {
             _ => div().size_full().into_any_element(),
         }
     }
+}
+
+/// T4 probe (temporary, removed once the IME hard gate closes): one-line
+/// facts about the native view's focus chain and input-method context plus
+/// focus-transition logging, straight to stderr (`2>/tmp/ime2.log`).
+#[cfg(target_os = "linux")]
+fn probe_native_view(raw: &lb_wry::WebView) {
+    use gtk::prelude::*;
+    use lb_wry::WebViewExtUnix as _;
+    use webkit2gtk::WebViewExt as _;
+
+    let widget = raw.webview();
+    eprintln!(
+        "web-host probe: view has_focus={} can_focus={} sensitive={} visible={}",
+        widget.has_focus(),
+        widget.can_focus(),
+        widget.is_sensitive(),
+        widget.is_visible(),
+    );
+    match widget
+        .toplevel()
+        .and_then(|w| w.downcast::<gtk::Window>().ok())
+    {
+        Some(toplevel) => eprintln!(
+            "web-host probe: toplevel present active={}",
+            toplevel.is_active()
+        ),
+        None => eprintln!("web-host probe: no GTK toplevel"),
+    }
+    eprintln!(
+        "web-host probe: im_context={}",
+        widget.input_method_context().is_some()
+    );
+    eprintln!(
+        "web-host probe: WAYLAND_DISPLAY={:?} GTK_IM_MODULE={:?} XDG_SESSION_TYPE={:?}",
+        std::env::var("WAYLAND_DISPLAY").ok(),
+        std::env::var("GTK_IM_MODULE").ok(),
+        std::env::var("XDG_SESSION_TYPE").ok(),
+    );
+    widget.connect_state_flags_changed(|_widget, flags| {
+        eprintln!("web-host probe: state-flags changed -> {flags:?}");
+    });
 }
 
 /// Honest unsupported state (degrade loudly): no web-ui bundle, no webview

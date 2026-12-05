@@ -3054,7 +3054,15 @@ pub fn launch_main_window(tokio_handle: tokio::runtime::Handle) {
         #[cfg(all(feature = "webview", target_os = "linux"))]
         if crate::web_host::assets::resolve().is_some() {
             use crate::web_host::WebFace;
-            let open_result = gpui_kit::open_window(main_window_options(), cx, |window, cx| {
+            // r7-webview T4: the face runs on the locked X11 backend, where
+            // GPUI has no per-window blur protocol — a "blurred" surface there
+            // is plain transparent. Paint the DTK window base opaquely behind
+            // the page instead; the page's own translucent layers (overlays,
+            // rounded margins) then read against a real backdrop instead of
+            // the desktop.
+            let mut options = main_window_options();
+            options.window_background = WindowBackgroundAppearance::Opaque;
+            let open_result = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| WebFace::new(view_event_tx, event_rx, window, cx))
             });
             match open_result {
