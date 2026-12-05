@@ -19,26 +19,26 @@
 use std::collections::BTreeMap;
 
 use gpui_foundation::i18n::ShellText;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
 use gpui_kit::InteractiveElement as _;
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::button::ButtonVariant;
 // `test_support()` registers the plain-div actions (case entry, back) with the
 // UI test observation layer; the wrapper exists only in test builds, so the
 // production shell links no observation machinery.
 use gpui_kit::assets::IconName;
 #[cfg(test)]
 use gpui_kit::test::TestSupportExt as _;
-use gpui_kit::{div, prelude::*, px, App, FontWeight, IntoElement, SharedString, WeakEntity};
+use gpui_kit::{App, FontWeight, IntoElement, SharedString, WeakEntity, div, prelude::*, px};
 use openbitfun_product_domains::the_host::{
-    default_blacklist_entries, BlacklistEntry, BlacklistKind, CaseBudgetStatus, KnowledgeClaim,
-    KnowledgeReviewState, KnowledgeSourceKind, MainCiSignal, MainCiState, SkillEnvelope, SkillEval,
-    SkillKind, SkillSlot, SkillTrust, StandingOrder, WorkCase, WorkCaseActor, WorkCaseEvent,
-    WorkCaseEventKind, WorkCaseState, WorkItemState, WorkboardSnapshot,
-    CASE_BUDGET_DEFAULT_WARN_AT_PCT,
+    BlacklistEntry, BlacklistKind, CASE_BUDGET_DEFAULT_WARN_AT_PCT, CaseBudgetStatus,
+    KnowledgeClaim, KnowledgeReviewState, KnowledgeSourceKind, MainCiSignal, MainCiState,
+    SkillEnvelope, SkillEval, SkillKind, SkillSlot, SkillTrust, StandingOrder, WorkCase,
+    WorkCaseActor, WorkCaseEvent, WorkCaseEventKind, WorkCaseState, WorkItemState,
+    WorkboardSnapshot, default_blacklist_entries,
 };
 
-use crate::shell::{scene_card, scene_card_head, scene_card_row, ShellWindow};
+use crate::dtk_controls::{ShellButton, ShellSwitch};
+use crate::shell::{ShellWindow, scene_card, scene_card_head, scene_card_row};
 
 /// Fixture snapshot in the T3 `workboard_snapshot` wire shape (`camelCase`).
 /// Cases are ordered newest-updated first, like the read model's own sort.
@@ -1211,8 +1211,8 @@ fn duty_switch(
     view: WeakEntity<ShellWindow>,
     checked: bool,
     element_id: SharedString,
-) -> gpui_kit::component::switch::Switch {
-    Switch::new(element_id)
+) -> ShellSwitch {
+    ShellSwitch::new(element_id)
         .checked(checked)
         .on_click(move |checked: &bool, _window, cx| {
             let Some(shell) = view.upgrade() else {
@@ -1348,7 +1348,7 @@ fn render_header(
             // approve/veto answer. Demo data cannot be written, so the button
             // is disabled until the first live snapshot lands.
             let open_view = view.clone();
-            let open_case = Button::new("the-host-open-case")
+            let open_case = ShellButton::new("the-host-open-case")
                 .debug_selector(|| "the-host-open-case".to_string())
                 .label(text.the_host_open_case.clone())
                 .small()
@@ -1385,7 +1385,7 @@ fn boundary_duty_control(
     cx: &App,
 ) -> gpui_kit::Div {
     let pause_view = view.clone();
-    let pause = Button::new("the-host-boundary-pause")
+    let pause = ShellButton::new("the-host-boundary-pause")
         .label(text.the_host_boundary_pause.clone())
         .small()
         .with_variant(ButtonVariant::Danger)
@@ -1791,7 +1791,7 @@ fn render_now_card(
                 let veto_view = view.clone();
                 let live = state.live;
                 meta = meta.child(
-                    Button::new(SharedString::from(format!("the-host-now-veto-{}", case.id)))
+                    ShellButton::new(SharedString::from(format!("the-host-now-veto-{}", case.id)))
                         .debug_selector(move || veto_selector.clone())
                         .label(text.the_host_need_veto.clone())
                         .small()
@@ -1975,7 +1975,7 @@ fn render_needs_card(
                     .gap_2()
                     .flex_shrink_0()
                     .child(
-                        Button::new(SharedString::from(format!(
+                        ShellButton::new(SharedString::from(format!(
                             "the-host-need-approve-{}",
                             case.id
                         )))
@@ -2005,7 +2005,7 @@ fn render_needs_card(
                         }),
                     )
                     .child(
-                        Button::new(SharedString::from(format!(
+                        ShellButton::new(SharedString::from(format!(
                             "the-host-need-veto-{}",
                             case.id
                         )))
@@ -2666,8 +2666,8 @@ fn render_capability(
 
 /// The skills-settings destination: the one real write surface the
 /// capability page has always pointed at, kept from the route-card days.
-fn open_skills_action(view: WeakEntity<ShellWindow>, text: &ShellText) -> Button {
-    Button::new("the-host-capability-open-skills")
+fn open_skills_action(view: WeakEntity<ShellWindow>, text: &ShellText) -> ShellButton {
+    ShellButton::new("the-host-capability-open-skills")
         .debug_selector(|| "the-host-capability-open-skills".to_string())
         .label(text.the_host_capability_open_skills.clone())
         .small()
@@ -3955,7 +3955,7 @@ fn render_standing_orders(
                         )
                         .child(
                             div().debug_selector(move || toggle_selector.clone()).child(
-                                Switch::new(SharedString::from(format!(
+                                ShellSwitch::new(SharedString::from(format!(
                                     "the-host-order-toggle-{}",
                                     order.cron_job_id
                                 )))
@@ -4339,7 +4339,7 @@ fn render_audit_stream(
         .take(AUDIT_STREAM_LIMIT)
         .collect();
     let export_view = view.clone();
-    let export_button = Button::new("the-host-audit-export")
+    let export_button = ShellButton::new("the-host-audit-export")
         .debug_selector(|| "the-host-audit-export".to_string())
         .label(text.the_host_audit_export.clone())
         .small()
@@ -4634,26 +4634,25 @@ fn render_quiet_row(
     let switch_view = view.clone();
     // The quiet switch has its own write path (settings.json + snapshot
     // republish), unlike the duty switch which only pauses loop ticks.
-    let switch =
-        gpui_kit::component::switch::Switch::new(SharedString::from("the-host-quiet-switch"))
-            .checked(effective.enabled)
-            .on_click(move |checked: &bool, _window, cx| {
-                let Some(shell) = switch_view.upgrade() else {
-                    return;
-                };
-                let next = *checked;
-                shell.update(cx, |shell, cx| {
-                    // Before the first live snapshot the fixture banner owns
-                    // the page; the switch stays inert instead of writing
-                    // demo settings anywhere.
-                    if shell.the_host.live {
-                        if let Some(handle) = crate::runtime::runtime_handle() {
-                            handle.the_host_set_quiet_window(next, shell.event_tx.clone());
-                        }
+    let switch = ShellSwitch::new(SharedString::from("the-host-quiet-switch"))
+        .checked(effective.enabled)
+        .on_click(move |checked: &bool, _window, cx| {
+            let Some(shell) = switch_view.upgrade() else {
+                return;
+            };
+            let next = *checked;
+            shell.update(cx, |shell, cx| {
+                // Before the first live snapshot the fixture banner owns
+                // the page; the switch stays inert instead of writing
+                // demo settings anywhere.
+                if shell.the_host.live {
+                    if let Some(handle) = crate::runtime::runtime_handle() {
+                        handle.the_host_set_quiet_window(next, shell.event_tx.clone());
                     }
-                    cx.notify();
-                });
+                }
+                cx.notify();
             });
+        });
     scene_card_row(true, cx)
         .debug_selector(|| "the-host-quiet-row".to_string())
         .child(
@@ -4806,30 +4805,29 @@ fn render_budget_card(
         let switch_view = view.clone();
         let switch_case_id = fact.case_id.to_string();
         let (switch_max_turns, switch_warn_at_pct) = (fact.max_turns, fact.warn_at_pct);
-        let enforce_switch =
-            gpui_kit::component::switch::Switch::new(SharedString::from(switch_selector.clone()))
-                .checked(fact.enforce)
-                .on_click(move |checked: &bool, _window, cx| {
-                    let Some(shell) = switch_view.upgrade() else {
-                        return;
-                    };
-                    let next = *checked;
-                    let case_id = switch_case_id.clone();
-                    shell.update(cx, |shell, cx| {
-                        if shell.the_host.live {
-                            if let Some(handle) = crate::runtime::runtime_handle() {
-                                handle.the_host_set_case_budget(
-                                    case_id,
-                                    switch_max_turns,
-                                    switch_warn_at_pct,
-                                    next,
-                                    shell.event_tx.clone(),
-                                );
-                            }
+        let enforce_switch = ShellSwitch::new(SharedString::from(switch_selector.clone()))
+            .checked(fact.enforce)
+            .on_click(move |checked: &bool, _window, cx| {
+                let Some(shell) = switch_view.upgrade() else {
+                    return;
+                };
+                let next = *checked;
+                let case_id = switch_case_id.clone();
+                shell.update(cx, |shell, cx| {
+                    if shell.the_host.live {
+                        if let Some(handle) = crate::runtime::runtime_handle() {
+                            handle.the_host_set_case_budget(
+                                case_id,
+                                switch_max_turns,
+                                switch_warn_at_pct,
+                                next,
+                                shell.event_tx.clone(),
+                            );
                         }
-                        cx.notify();
-                    });
+                    }
+                    cx.notify();
                 });
+            });
         let (status_label, status_tone) = match fact.status {
             CaseBudgetStatus::Within => (
                 text.the_host_budget_status_within.clone(),
@@ -5078,11 +5076,13 @@ mod tests {
             WorkItemState::NeedsVerification
         );
         // Every case carries the updated-time source the meta column renders.
-        assert!(state
-            .snapshot
-            .cases
-            .iter()
-            .all(|case| case.updated_at_ms > 0));
+        assert!(
+            state
+                .snapshot
+                .cases
+                .iter()
+                .all(|case| case.updated_at_ms > 0)
+        );
         // The standing-order chip reads the contract's own linkage field.
         assert_eq!(
             state.snapshot.cases[0].standing_order_id.as_deref(),
@@ -5160,11 +5160,13 @@ mod tests {
                 .as_ref()
                 .is_some_and(|identity| identity.version == 1 && identity.focus_hash == "unhashed")
         }));
-        assert!(state
-            .snapshot
-            .recent_events
-            .iter()
-            .any(|event| event.detail.as_deref() == Some("proposed -> active (by host)")));
+        assert!(
+            state
+                .snapshot
+                .recent_events
+                .iter()
+                .any(|event| event.detail.as_deref() == Some("proposed -> active (by host)"))
+        );
     }
 
     #[test]
@@ -5202,8 +5204,8 @@ mod tests {
 
     #[test]
     fn work_item_badges_cover_the_five_contract_states() {
-        use openbitfun_core::service::i18n::LocaleId;
         use WorkItemState::{Failed, InProgress, NeedsVerification, Pending, Verified};
+        use openbitfun_core::service::i18n::LocaleId;
 
         assert_eq!(work_item_state_tone(Pending), CaseStateTone::Muted);
         assert_eq!(work_item_state_tone(InProgress), CaseStateTone::Info);
@@ -5227,11 +5229,11 @@ mod tests {
 
     #[test]
     fn event_kind_badges_cover_the_eight_contract_kinds() {
-        use openbitfun_core::service::i18n::LocaleId;
         use WorkCaseEventKind::{
             BlacklistHit, Created, ItemFailed, ItemVerified, Note, PullRequestLinked, RunLinked,
             StateChanged,
         };
+        use openbitfun_core::service::i18n::LocaleId;
 
         let text = gpui_foundation::i18n::fallback_text(LocaleId::EnUS);
         for (kind, label) in [
@@ -5517,10 +5519,12 @@ mod tests {
         assert_eq!(approved.sources.len(), 2);
         assert_eq!(approved.confidence_pct(), Some(60));
         assert_eq!(approved.review_state, KnowledgeReviewState::Approved);
-        assert!(approved
-            .sources
-            .iter()
-            .any(|source| source.kind == KnowledgeSourceKind::Session));
+        assert!(
+            approved
+                .sources
+                .iter()
+                .any(|source| source.kind == KnowledgeSourceKind::Session)
+        );
 
         let proposed = state
             .knowledge_claims

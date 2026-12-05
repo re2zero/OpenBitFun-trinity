@@ -1945,6 +1945,7 @@ fn welcome_face_lays_out_when_no_tab_is_active(cx: &mut gpui_kit::TestAppContext
 fn git_panel_renders_without_a_runtime(cx: &mut gpui_kit::TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
+        gpui_foundation::dtk_support::init(cx);
         cx.set_global(sample_shell_text());
     });
     let window = cx.add_empty_window();

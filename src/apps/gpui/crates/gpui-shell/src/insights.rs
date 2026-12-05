@@ -5,14 +5,15 @@
 //! writes stays a desktop-web concern.
 
 use chrono::TimeZone as _;
+use gpui_kit::InteractiveElement as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Sizable, StyledExt as _};
-use gpui_kit::InteractiveElement as _;
-use gpui_kit::{div, prelude::*, Anchor, App, ClipboardItem, SharedString};
+use gpui_kit::{Anchor, App, ClipboardItem, SharedString, div, prelude::*};
 use openbitfun_core::agentic::insights::{InsightsReport, InsightsReportMeta, InsightsSuggestions};
 use tokio::sync::mpsc;
 
+use crate::dtk_controls::ShellButton;
 use crate::runtime::{self, ModelCatalog, RuntimeEvent};
 use gpui_foundation::i18n::ShellText;
 
@@ -168,7 +169,7 @@ pub(crate) fn render_page(
         );
         let cancel_tx = tx.clone();
         actions = actions.child(
-            Button::new("insights-cancel")
+            ShellButton::new("insights-cancel")
                 .label(text.session_action_cancel.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -191,7 +192,7 @@ pub(crate) fn render_page(
             let selected = state.selected_days == range;
             let set_view = view.clone();
             ranges = ranges.child(
-                Button::new(SharedString::from(format!("insights-range-{range}")))
+                ShellButton::new(SharedString::from(format!("insights-range-{range}")))
                     .label(gpui_foundation::i18n::insights_range_days(range, cx))
                     .small()
                     .with_variant(if selected {
@@ -254,7 +255,7 @@ pub(crate) fn render_page(
         let days = state.selected_days;
         let model = state.selected_model.clone();
         actions = actions.child(
-            Button::new("insights-generate")
+            ShellButton::new("insights-generate")
                 .label(text.insights_generate.clone())
                 .small()
                 .with_variant(ButtonVariant::Primary)
@@ -668,7 +669,7 @@ fn suggestion_row_maybe(
     );
     if let Some(copy_text) = copy_text {
         head = head.child(
-            Button::new(SharedString::from(format!(
+            ShellButton::new(SharedString::from(format!(
                 "insights-copy-{}",
                 markdown_id_key(&copy_text)
             )))

@@ -16,10 +16,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, StyledExt};
+use gpui_kit::component::{ActiveTheme, Icon, StyledExt};
 use gpui_kit::{
     App, ClipboardItem, Context, Entity, IntoElement, ListAlignment, ListState, Pixels, Render,
     SharedString, TextRun, WeakEntity, Window, div, list, prelude::*, px,
@@ -40,6 +40,7 @@ use openbitfun_runtime_ports::{
 };
 use unicode_width::UnicodeWidthStr;
 
+use crate::dtk_controls::{ShellButton, line_edit};
 use gpui_foundation::i18n::{self, ShellText};
 
 /// Width of the changed-file column inside the panel.
@@ -1841,7 +1842,7 @@ fn render_header(panel: &GitPanel, text: &ShellText, cx: &mut Context<GitPanel>)
                     )
                 })
                 .child(
-                    Button::new("git-view-files")
+                    ShellButton::new("git-view-files")
                         .label(text.git_files_view.clone())
                         .small()
                         .with_variant(active_variant(GitView::Files))
@@ -1852,7 +1853,7 @@ fn render_header(panel: &GitPanel, text: &ShellText, cx: &mut Context<GitPanel>)
                         })),
                 )
                 .child(
-                    Button::new("git-view-history")
+                    ShellButton::new("git-view-history")
                         .label(text.git_history.clone())
                         .small()
                         .with_variant(active_variant(GitView::History))
@@ -1863,7 +1864,7 @@ fn render_header(panel: &GitPanel, text: &ShellText, cx: &mut Context<GitPanel>)
                         })),
                 )
                 .child(
-                    Button::new("git-view-worktrees")
+                    ShellButton::new("git-view-worktrees")
                         .label(text.git_worktrees_view.clone())
                         .small()
                         .with_variant(active_variant(GitView::Worktrees))
@@ -1874,7 +1875,7 @@ fn render_header(panel: &GitPanel, text: &ShellText, cx: &mut Context<GitPanel>)
                         })),
                 )
                 .child(
-                    Button::new("git-view-snapshots")
+                    ShellButton::new("git-view-snapshots")
                         .label(text.git_snapshots_view.clone())
                         .small()
                         .with_variant(active_variant(GitView::Snapshots))
@@ -1885,7 +1886,7 @@ fn render_header(panel: &GitPanel, text: &ShellText, cx: &mut Context<GitPanel>)
                         })),
                 )
                 .child(
-                    Button::new("git-view-branches")
+                    ShellButton::new("git-view-branches")
                         .label(text.git_branches_view.clone())
                         .small()
                         .with_variant(active_variant(GitView::Branches))
@@ -1896,7 +1897,7 @@ fn render_header(panel: &GitPanel, text: &ShellText, cx: &mut Context<GitPanel>)
                         })),
                 )
                 .child(
-                    Button::new("git-view-graph")
+                    ShellButton::new("git-view-graph")
                         .label(text.git_graph_view.clone())
                         .small()
                         .with_variant(active_variant(GitView::Graph))
@@ -1910,7 +1911,7 @@ fn render_header(panel: &GitPanel, text: &ShellText, cx: &mut Context<GitPanel>)
                 // hide outside the files view where they have no meaning.
                 .when(panel.view == GitView::Files, |this| {
                     this.child(
-                        Button::new("git-stage-all")
+                        ShellButton::new("git-stage-all")
                             .icon(IconName::ListTodo)
                             .small()
                             .with_variant(ButtonVariant::Ghost)
@@ -1919,7 +1920,7 @@ fn render_header(panel: &GitPanel, text: &ShellText, cx: &mut Context<GitPanel>)
                             .on_click(cx.listener(|this, _, _, cx| this.stage_all(cx))),
                     )
                     .child(
-                        Button::new("git-pull")
+                        ShellButton::new("git-pull")
                             .icon(IconName::ArrowDown)
                             .small()
                             .with_variant(ButtonVariant::Ghost)
@@ -1928,7 +1929,7 @@ fn render_header(panel: &GitPanel, text: &ShellText, cx: &mut Context<GitPanel>)
                             .on_click(cx.listener(|this, _, _, cx| this.pull(cx))),
                     )
                     .child(
-                        Button::new("git-push")
+                        ShellButton::new("git-push")
                             .icon(IconName::Upload)
                             .small()
                             .with_variant(ButtonVariant::Ghost)
@@ -1938,7 +1939,7 @@ fn render_header(panel: &GitPanel, text: &ShellText, cx: &mut Context<GitPanel>)
                     )
                 })
                 .child(
-                    Button::new("git-refresh")
+                    ShellButton::new("git-refresh")
                         .icon(IconName::RefreshCw)
                         .small()
                         .with_variant(ButtonVariant::Ghost)
@@ -1984,7 +1985,7 @@ fn render_not_a_repository(text: &ShellText, cx: &mut Context<GitPanel>) -> gpui
                 ),
         )
         .child(
-            Button::new("git-init-repository")
+            ShellButton::new("git-init-repository")
                 .icon(IconName::Plus)
                 .label(text.git_init_button.clone())
                 .small()
@@ -2042,7 +2043,7 @@ fn render_trust_banner(
                 }),
         )
         .child(
-            Button::new("git-trust-confirm")
+            ShellButton::new("git-trust-confirm")
                 .label(text.git_untrusted_action.clone())
                 .small()
                 .with_variant(ButtonVariant::Primary)
@@ -2050,7 +2051,7 @@ fn render_trust_banner(
                 .on_click(cx.listener(|this, _, _, cx| this.grant_trust(cx))),
         )
         .child(
-            Button::new("git-trust-dismiss")
+            ShellButton::new("git-trust-dismiss")
                 .icon(IconName::X)
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -2081,7 +2082,7 @@ fn render_action_error(error: &str, cx: &mut Context<GitPanel>) -> gpui_kit::Div
                 .child(error.to_string()),
         )
         .child(
-            Button::new("git-action-error-dismiss")
+            ShellButton::new("git-action-error-dismiss")
                 .icon(IconName::X)
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -2190,7 +2191,7 @@ fn render_file_row(
                         .child(format!("-{}", file.deletions)),
                 )
                 .child(
-                    Button::new(gpui_kit::SharedString::from(format!(
+                    ShellButton::new(gpui_kit::SharedString::from(format!(
                         "git-stage-action-{}",
                         index
                     )))
@@ -2207,7 +2208,7 @@ fn render_file_row(
                     }),
                 )
                 .child({
-                    let mut button = Button::new(gpui_kit::SharedString::from(format!(
+                    let mut button = ShellButton::new(gpui_kit::SharedString::from(format!(
                         "git-row-action-{}",
                         index
                     )))
@@ -2431,7 +2432,7 @@ impl Render for GitPanel {
                 // Wrap toggle: on = rows flow at the viewport width, off = one
                 // line per row with horizontal scrolling.
                 .child(
-                    Button::new("git-diff-wrap")
+                    ShellButton::new("git-diff-wrap")
                         .icon(IconName::TextWrap)
                         .small()
                         .with_variant(if wrap_lines {
@@ -2642,10 +2643,10 @@ fn render_commit_box(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&panel.commit_input)),
+                        .child(line_edit(&panel.commit_input, cx)),
                 )
                 .child(if generating {
-                    Button::new("git-generate-cancel")
+                    ShellButton::new("git-generate-cancel")
                         .label(text.git_generate_cancel.clone())
                         .small()
                         .with_variant(ButtonVariant::Ghost)
@@ -2654,7 +2655,7 @@ fn render_commit_box(
                             this.cancel_commit_generation(cx);
                         }))
                 } else {
-                    Button::new("git-generate-message")
+                    ShellButton::new("git-generate-message")
                         .label(text.git_generate_message.clone())
                         .small()
                         .with_variant(ButtonVariant::Ghost)
@@ -2666,7 +2667,7 @@ fn render_commit_box(
                 }),
         )
         .child(
-            Button::new("git-commit")
+            ShellButton::new("git-commit")
                 .label(text.git_commit.clone())
                 .small()
                 .with_variant(ButtonVariant::Primary)
@@ -2708,13 +2709,13 @@ fn render_worktrees(
             .any(|row| row.sessions.iter().any(|s| &s.session_id == session_id))
     });
     let isolation_button = match (&panel.active_session, isolated) {
-        (None, _) => Button::new("git-worktree-isolate")
+        (None, _) => ShellButton::new("git-worktree-isolate")
             .icon(IconName::GitBranch)
             .small()
             .with_variant(ButtonVariant::Ghost)
             .tooltip(text.git_worktree_no_session.clone())
             .disabled(true),
-        (Some(_), false) => Button::new("git-worktree-isolate")
+        (Some(_), false) => ShellButton::new("git-worktree-isolate")
             .icon(IconName::GitBranch)
             .label(text.git_worktree_isolate.clone())
             .small()
@@ -2722,7 +2723,7 @@ fn render_worktrees(
             .tooltip(text.git_worktree_isolate.clone())
             .disabled(panel.busy)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_session_isolation(true, cx))),
-        (Some(_), true) => Button::new("git-worktree-isolate")
+        (Some(_), true) => ShellButton::new("git-worktree-isolate")
             .icon(IconName::GitBranch)
             .label(text.git_worktree_release.clone())
             .small()
@@ -2743,16 +2744,16 @@ fn render_worktrees(
             div()
                 .w(px(180.))
                 .min_w_0()
-                .child(Input::new(&panel.worktree_branch_input)),
+                .child(line_edit(&panel.worktree_branch_input, cx)),
         )
         .child(
             div()
                 .w(px(180.))
                 .min_w_0()
-                .child(Input::new(&panel.worktree_base_input)),
+                .child(line_edit(&panel.worktree_base_input, cx)),
         )
         .child(
-            Button::new("git-worktree-create")
+            ShellButton::new("git-worktree-create")
                 .icon(IconName::Plus)
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -2868,7 +2869,7 @@ fn render_worktree_row(
                 )
                 .when(view.promotable, |this| {
                     this.child(
-                        Button::new(gpui_kit::SharedString::from(format!(
+                        ShellButton::new(gpui_kit::SharedString::from(format!(
                             "git-worktree-promote-{}",
                             index
                         )))
@@ -2884,7 +2885,7 @@ fn render_worktree_row(
                 })
                 .when(view.removable, |this| {
                     this.child(
-                        Button::new(gpui_kit::SharedString::from(format!(
+                        ShellButton::new(gpui_kit::SharedString::from(format!(
                             "git-worktree-remove-{}",
                             index
                         )))
@@ -2994,7 +2995,7 @@ fn render_snapshots(
                     ),
             )
             .child(
-                Button::new(gpui_kit::SharedString::from(format!(
+                ShellButton::new(gpui_kit::SharedString::from(format!(
                     "git-snapshot-restore-{}",
                     index
                 )))
@@ -3037,16 +3038,16 @@ fn render_branches(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&panel.new_branch_input)),
+                    .child(line_edit(&panel.new_branch_input, cx)),
             )
             .child(
                 div()
                     .w(px(160.))
                     .flex_shrink_0()
-                    .child(Input::new(&panel.branch_base_input)),
+                    .child(line_edit(&panel.branch_base_input, cx)),
             )
             .child(
-                Button::new("git-branch-create")
+                ShellButton::new("git-branch-create")
                     .label(text.git_branch_create.clone())
                     .small()
                     .with_variant(ButtonVariant::Secondary)
@@ -3166,7 +3167,7 @@ fn render_branches(
         if branch.last_commit.is_some() {
             let hash = branch.last_commit.clone();
             actions = actions.child(
-                Button::new(SharedString::from(format!("git-branch-copy-{index}")))
+                ShellButton::new(SharedString::from(format!("git-branch-copy-{index}")))
                     .label(label_copy.clone())
                     .small()
                     .with_variant(ButtonVariant::Ghost)
@@ -3179,7 +3180,7 @@ fn render_branches(
         }
         if !branch.current && !branch.remote {
             actions = actions.child(
-                Button::new(SharedString::from(format!("git-branch-switch-{index}")))
+                ShellButton::new(SharedString::from(format!("git-branch-switch-{index}")))
                     .label(label_switch.clone())
                     .small()
                     .with_variant(ButtonVariant::Ghost)
@@ -3196,7 +3197,7 @@ fn render_branches(
             );
             let armed = confirm_delete.as_deref() == Some(branch.name.as_str());
             actions = actions.child(
-                Button::new(SharedString::from(format!("git-branch-delete-{index}")))
+                ShellButton::new(SharedString::from(format!("git-branch-delete-{index}")))
                     .label(if armed {
                         label_delete_confirm.clone()
                     } else {
@@ -3357,7 +3358,7 @@ fn render_graph(
             );
         let mut actions = div().flex().items_center().gap_1().flex_shrink_0();
         actions = actions.child(
-            Button::new(SharedString::from(format!("git-graph-copy-{index}")))
+            ShellButton::new(SharedString::from(format!("git-graph-copy-{index}")))
                 .label(label_copy.clone())
                 .small()
                 .with_variant(ButtonVariant::Ghost)
@@ -3368,7 +3369,7 @@ fn render_graph(
         );
         let armed = confirm_reset.as_deref() == Some(node.hash.as_str());
         actions = actions.child(
-            Button::new(SharedString::from(format!("git-graph-reset-{index}")))
+            ShellButton::new(SharedString::from(format!("git-graph-reset-{index}")))
                 .label(if armed {
                     label_reset_confirm.clone()
                 } else {
@@ -3608,6 +3609,7 @@ mod tests {
     fn diff_renders_wrapped_and_unwrapped(cx: &mut gpui_kit::TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
+            gpui_foundation::dtk_support::init(cx);
             cx.set_global(gpui_foundation::i18n::fallback_text(
                 openbitfun_core::service::i18n::LocaleId::EnUS,
             ));
@@ -3659,6 +3661,7 @@ mod tests {
     fn history_trust_banner_and_commit_box_render(cx: &mut gpui_kit::TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
+            gpui_foundation::dtk_support::init(cx);
             cx.set_global(gpui_foundation::i18n::fallback_text(
                 openbitfun_core::service::i18n::LocaleId::EnUS,
             ));
@@ -3797,6 +3800,7 @@ mod tests {
     fn worktree_and_snapshot_views_render(cx: &mut gpui_kit::TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
+            gpui_foundation::dtk_support::init(cx);
             cx.set_global(gpui_foundation::i18n::fallback_text(
                 openbitfun_core::service::i18n::LocaleId::EnUS,
             ));
@@ -3853,6 +3857,7 @@ mod tests {
     fn not_a_repository_card_and_row_actions(cx: &mut gpui_kit::TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
+            gpui_foundation::dtk_support::init(cx);
             cx.set_global(gpui_foundation::i18n::fallback_text(
                 openbitfun_core::service::i18n::LocaleId::EnUS,
             ));

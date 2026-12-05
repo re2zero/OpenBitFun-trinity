@@ -803,16 +803,17 @@ mod tests {
 // ── rendering ─────────────────────────────────────────────────────────────
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, WindowExt};
+use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::input::{InputEvent, TextareaState};
+use gpui_kit::component::{ActiveTheme, WindowExt};
 use gpui_kit::{
-    div, prelude::*, px, AnyElement, Entity, IntoElement, ParentElement, SharedString, Styled,
-    Subscription, Window,
+    AnyElement, Entity, IntoElement, ParentElement, SharedString, Styled, Subscription, Window,
+    div, prelude::*, px,
 };
 
+use crate::dtk_controls::{ShellButton, text_edit};
 use crate::settings_cards::{
-    dropdown_control, search_input_control, DeferredControl, SettingsCard, SettingsCardRow,
+    DeferredControl, SettingsCard, SettingsCardRow, dropdown_control, search_input_control,
 };
 use gpui_foundation::i18n::ShellText;
 
@@ -853,7 +854,7 @@ fn acp_view_switcher(text: &ShellText, active: AcpView) -> AnyElement {
         (AcpView::Json, text.acp_view_json.clone(), "acp-view-json"),
     ] {
         let is_active = view == active;
-        let button = Button::new(id)
+        let button = ShellButton::new(id)
             .label(label)
             .small()
             .with_variant(if is_active {
@@ -918,7 +919,7 @@ const ACP_DOCS_URL: &str = "https://agentclientprotocol.com/get-started/introduc
 /// D7 also covers the placement.
 fn acp_docs_button(text: &ShellText) -> AnyElement {
     let open_failed = text.acp_notice_open_link_failed.clone();
-    Button::new("acp-docs")
+    ShellButton::new("acp-docs")
         .debug_selector(|| "acp-docs-button".to_string())
         .label(text.acp_docs.clone())
         .small()
@@ -976,7 +977,7 @@ fn acp_legacy_warning(text: &ShellText, cx: &App) -> AnyElement {
         )
         .child(
             div().flex_shrink_0().child(
-                Button::new("acp-legacy-save")
+                ShellButton::new("acp-legacy-save")
                     .label(save_label)
                     .small()
                     .with_variant(ButtonVariant::Primary)
@@ -1027,13 +1028,13 @@ fn open_install_confirm(
                     .justify_end()
                     .gap_2()
                     .child(
-                        Button::new("acp-install-cancel")
+                        ShellButton::new("acp-install-cancel")
                             .label(text.acp_action_cancel.clone())
                             .with_variant(ButtonVariant::Ghost)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("acp-install-confirm")
+                        ShellButton::new("acp-install-confirm")
                             .label(text.acp_install_confirm_confirm.clone())
                             .with_variant(ButtonVariant::Primary)
                             .on_click(move |_, window, cx| {
@@ -1095,7 +1096,7 @@ fn acp_local_card(text: &ShellText, cx: &mut App) -> AnyElement {
 
 /// The card head's re-check action (web `ConfigRefreshButton`).
 fn acp_refresh_button(text: &ShellText) -> AnyElement {
-    Button::new("acp-refresh")
+    ShellButton::new("acp-refresh")
         .label(text.acp_action_refresh.clone())
         .small()
         .with_variant(ButtonVariant::Secondary)
@@ -1236,7 +1237,7 @@ fn acp_action_control(text: &ShellText, row: &AcpAgentRow, action: AcpRowAction)
             let id = row.id.clone();
             let name = row.display_name.clone();
             let package_unknown = text.acp_install_confirm_package_unknown.clone();
-            Button::new(format!("acp-install-{}", row.id))
+            ShellButton::new(format!("acp-install-{}", row.id))
                 .label(text.acp_action_install_cli.clone())
                 .small()
                 .with_variant(ButtonVariant::Secondary)
@@ -1266,7 +1267,7 @@ fn acp_action_control(text: &ShellText, row: &AcpAgentRow, action: AcpRowAction)
         }
         AcpRowAction::ConfigureAcp => {
             let id = row.id.clone();
-            Button::new(format!("acp-configure-{}", row.id))
+            ShellButton::new(format!("acp-configure-{}", row.id))
                 .label(text.acp_action_configure.clone())
                 .small()
                 .with_variant(ButtonVariant::Secondary)
@@ -1279,7 +1280,7 @@ fn acp_action_control(text: &ShellText, row: &AcpAgentRow, action: AcpRowAction)
         }
         AcpRowAction::ViewInstructions => {
             let message = text.acp_cli_missing_detail.clone();
-            Button::new(format!("acp-instructions-{}", row.id))
+            ShellButton::new(format!("acp-instructions-{}", row.id))
                 .label(text.acp_action_view_instructions.clone())
                 .small()
                 .with_variant(ButtonVariant::Secondary)
@@ -1296,7 +1297,7 @@ fn acp_action_control(text: &ShellText, row: &AcpAgentRow, action: AcpRowAction)
         }
         AcpRowAction::ViewError => {
             let message = row.detail.join("\n");
-            Button::new(format!("acp-error-{}", row.id))
+            ShellButton::new(format!("acp-error-{}", row.id))
                 .label(text.acp_action_view_error.clone())
                 .small()
                 .with_variant(ButtonVariant::Secondary)
@@ -1318,7 +1319,7 @@ fn acp_action_control(text: &ShellText, row: &AcpAgentRow, action: AcpRowAction)
             } else {
                 text.acp_action_add.clone()
             };
-            Button::new(format!("acp-add-{}", row.id))
+            ShellButton::new(format!("acp-add-{}", row.id))
                 .label(label)
                 .small()
                 .with_variant(ButtonVariant::Secondary)
@@ -1426,7 +1427,7 @@ fn acp_json_editor(
                 }
             });
             let state = state_entity.read(cx);
-            Textarea::new(&state.area)
+            text_edit(&state.area, cx)
                 .h(px(240.))
                 .w_full()
                 .into_any_element()
@@ -1442,7 +1443,7 @@ struct AcpTextareaState {
 
 /// The editor's actions (web's revert and save buttons).
 fn acp_json_actions(text: &ShellText, dirty: bool) -> AnyElement {
-    let revert = Button::new("acp-json-revert")
+    let revert = ShellButton::new("acp-json-revert")
         .label(text.acp_action_revert.clone())
         .small()
         .with_variant(ButtonVariant::Secondary)
@@ -1453,7 +1454,7 @@ fn acp_json_actions(text: &ShellText, dirty: bool) -> AnyElement {
             });
             cx.refresh_windows();
         });
-    let save = Button::new("acp-json-save")
+    let save = ShellButton::new("acp-json-save")
         .label(text.acp_action_save_json.clone())
         .small()
         .with_variant(ButtonVariant::Primary)
