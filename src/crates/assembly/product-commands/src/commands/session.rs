@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::runtime::session_application::{
     DesktopSessionApplication, DesktopSessionCreateConfig, DesktopSessionCreateRequest,
-    DesktopSessionScopeRequest,
+    DesktopSessionScopeRequest, UiSessionMetadataField,
 };
 
 fn runtime_error(error: RuntimeError) -> String {
@@ -246,6 +246,179 @@ pub async fn create_session(
         .create_session(request.into_application_request())
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Load one persisted session into the coordinator when it is not in memory
+/// (`ensure_coordinator_session`). Same remote→local scope mapping as the
+/// desktop `restore_session` path.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnsureCoordinatorSessionRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_path: String,
+    #[serde(default)]
+    pub remote_connection_id: Option<String>,
+    #[serde(default)]
+    pub remote_ssh_host: Option<String>,
+    #[serde(default)]
+    pub include_internal: bool,
+}
+
+pub async fn ensure_coordinator_session(
+    application: &DesktopSessionApplication,
+    request: EnsureCoordinatorSessionRequest,
+) -> Result<(), String> {
+    let session_id = request.session_id.trim();
+    if session_id.is_empty() {
+        return Err("session_id is required".to_string());
+    }
+    application
+        .ensure_session_loaded(
+            scope(SessionScopeFields {
+                workspace_id: request.workspace_id,
+                workspace_path: request.workspace_path,
+                remote_connection_id: request.remote_connection_id,
+                remote_ssh_host: request.remote_ssh_host,
+            }),
+            session_id,
+            request.include_internal,
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Persist one completed dialog turn (`save_session_turn`). The page sends the
+/// turn payload in snake_case (the desktop wire shape for this command).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveSessionTurnRequest {
+    pub turn_data: DialogTurnData,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_path: String,
+    #[serde(default)]
+    pub remote_connection_id: Option<String>,
+    #[serde(default)]
+    pub remote_ssh_host: Option<String>,
+}
+
+pub async fn save_session_turn(
+    application: &DesktopSessionApplication,
+    request: SaveSessionTurnRequest,
+) -> Result<(), String> {
+    application
+        .save_session_turn(
+            scope(SessionScopeFields {
+                workspace_id: request.workspace_id,
+                workspace_path: request.workspace_path,
+                remote_connection_id: request.remote_connection_id,
+                remote_ssh_host: request.remote_ssh_host,
+            }),
+            &request.turn_data,
+        )
+        .await
+        .map_err(|error| format!("Failed to save session turn: {error}"))
+}
+
+/// Persist selected UI metadata fields for one session (`save_session_metadata`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SaveSessionMetadataRequest {
+    pub metadata: SessionMetadata,
+    pub fields: Vec<UiSessionMetadataField>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_path: String,
+    #[serde(default)]
+    pub remote_connection_id: Option<String>,
+    #[serde(default)]
+    pub remote_ssh_host: Option<String>,
+}
+
+pub async fn save_session_metadata(
+    application: &DesktopSessionApplication,
+    request: SaveSessionMetadataRequest,
+) -> Result<(), String> {
+    application
+        .save_ui_metadata(
+            scope(SessionScopeFields {
+                workspace_id: request.workspace_id,
+                workspace_path: request.workspace_path,
+                remote_connection_id: request.remote_connection_id,
+                remote_ssh_host: request.remote_ssh_host,
+            }),
+            request.metadata,
+            request.fields,
+        )
+        .await
+        .map_err(|error| format!("Failed to save session metadata: {error}"))
+}
+
+/// Bump one session's persisted activity timestamp (`touch_session_activity`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct TouchSessionActivityRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_path: String,
+    #[serde(default)]
+    pub remote_connection_id: Option<String>,
+    #[serde(default)]
+    pub remote_ssh_host: Option<String>,
+}
+
+pub async fn touch_session_activity(
+    application: &DesktopSessionApplication,
+    request: TouchSessionActivityRequest,
+) -> Result<(), String> {
+    application
+        .touch_session(
+            scope(SessionScopeFields {
+                workspace_id: request.workspace_id,
+                workspace_path: request.workspace_path,
+                remote_connection_id: request.remote_connection_id,
+                remote_ssh_host: request.remote_ssh_host,
+            }),
+            &request.session_id,
+        )
+        .await
+        .map_err(|error| format!("Failed to update session activity: {error}"))
+}
+
+/// Read one persisted session's metadata (`load_persisted_session_metadata`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct LoadPersistedSessionMetadataRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_path: String,
+    #[serde(default)]
+    pub remote_connection_id: Option<String>,
+    #[serde(default)]
+    pub remote_ssh_host: Option<String>,
+}
+
+pub async fn load_persisted_session_metadata(
+    application: &DesktopSessionApplication,
+    request: LoadPersistedSessionMetadataRequest,
+) -> Result<Option<SessionMetadata>, String> {
+    application
+        .load_session_metadata(
+            scope(SessionScopeFields {
+                workspace_id: request.workspace_id,
+                workspace_path: request.workspace_path,
+                remote_connection_id: request.remote_connection_id,
+                remote_ssh_host: request.remote_ssh_host,
+            }),
+            &request.session_id,
+        )
+        .await
+        .map_err(|error| format!("Failed to load persisted session metadata: {error}"))
 }
 
 /// Submit one dialog turn (`start_dialog_turn`). The reply streams through the

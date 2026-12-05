@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GetConfigRequest {
     pub path: Option<String>,
     #[serde(default)]
@@ -109,6 +110,21 @@ mod tests {
         let single: GetConfigRequest =
             serde_json::from_value(json!({ "path": "appearance.selection" })).unwrap();
         assert_eq!(single.path.as_deref(), Some("appearance.selection"));
+        assert!(!single.skip_retry_on_not_found);
+
+        // The page sends the optional-read flag as camelCase; a missing alias
+        // silently turns every optional read into a hard error on hosts whose
+        // bridge cannot forward the error text (the r7 web host).
+        let single_optional: GetConfigRequest = serde_json::from_value(json!({
+            "path": "app.flow_chat.send_during_turn",
+            "skipRetryOnNotFound": true
+        }))
+        .unwrap();
+        assert_eq!(
+            single_optional.path.as_deref(),
+            Some("app.flow_chat.send_during_turn")
+        );
+        assert!(single_optional.skip_retry_on_not_found);
 
         let many: GetConfigsRequest = serde_json::from_value(json!({
             "paths": ["app.language", "ai.providers"],

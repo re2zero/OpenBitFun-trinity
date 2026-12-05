@@ -159,6 +159,11 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         "reset_config" => Some(reset_config(args)),
         // Session main loop.
         "create_session" => Some(create_session(args)),
+        "ensure_coordinator_session" => Some(ensure_coordinator_session(args)),
+        "save_session_turn" => Some(save_session_turn(args)),
+        "save_session_metadata" => Some(save_session_metadata(args)),
+        "touch_session_activity" => Some(touch_session_activity(args)),
+        "load_persisted_session_metadata" => Some(load_persisted_session_metadata(args)),
         "list_persisted_sessions_page" => Some(list_persisted_sessions_page(args)),
         "list_persisted_sessions" => Some(list_persisted_sessions(args)),
         "load_session_turns" => Some(load_session_turns(args)),
@@ -242,17 +247,78 @@ fn set_active_workspace(args: &Value) -> Result<Value, String> {
     to_json("set_active_workspace", active)
 }
 
+/// Whether a config error is the expected "path is not persisted" result.
+///
+/// The Tauri desktop returns the error text and the page's optional-config
+/// reads match it (`ConfigAPI.isMissingConfigPath`); this host answers `null`
+/// instead, because the dtk bridge can only carry a command failure as the
+/// fixed `unhandled by host hook` text (the message itself stays in the host
+/// log). The read is still optional by contract: the page normalizes a
+/// missing value to the documented default.
+fn optional_config_missing(error: &str, path: Option<&str>) -> bool {
+    match path {
+        Some(path) => error.contains(&format!("Config path '{path}' not found")),
+        None => false,
+    }
+}
+
 fn get_config(args: &Value) -> Result<Value, String> {
     let context = require_context()?;
     let request: config::GetConfigRequest = parse("get_config", request(args))?;
-    block_on(config::get_config(&context.config_service, request))?
+    let path = request.path.clone();
+    let skip_retry_on_not_found = request.skip_retry_on_not_found;
+    match block_on(config::get_config(&context.config_service, request))? {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            if skip_retry_on_not_found && optional_config_missing(&error, path.as_deref()) {
+                tracing::debug!(
+                    target: "web_host",
+                    "optional config path not persisted: {path:?}"
+                );
+                Ok(Value::Null)
+            } else {
+                Err(error)
+            }
+        }
+    }
 }
 
 fn get_configs(args: &Value) -> Result<Value, String> {
     let context = require_context()?;
     let request: config::GetConfigsRequest = parse("get_configs", request(args))?;
-    let configs = block_on(config::get_configs(&context.config_service, request))??;
-    to_json("get_configs", configs)
+    let skip_retry_on_not_found = request.skip_retry_on_not_found;
+    let paths = request.paths.clone();
+    match block_on(config::get_configs(&context.config_service, request))? {
+        Ok(configs) => to_json("get_configs", configs),
+        Err(batch_error) if skip_retry_on_not_found => {
+            tracing::debug!(
+                target: "web_host",
+                "optional config batch read split: {batch_error}"
+            );
+            // Older hosts fail the whole batch for one absent optional key.
+            // The page splits the batch itself, but its splitter keys on the
+            // same error text the bridge cannot forward, so resolve each path
+            // here under the same optional-read contract.
+            let mut configs = serde_json::Map::new();
+            for path in paths {
+                let single = config::GetConfigRequest {
+                    path: Some(path.clone()),
+                    skip_retry_on_not_found: true,
+                };
+                match block_on(config::get_config(&context.config_service, single))? {
+                    Ok(value) => {
+                        configs.insert(path, value);
+                    }
+                    Err(single_error) if optional_config_missing(&single_error, Some(&path)) => {
+                        configs.insert(path, Value::Null);
+                    }
+                    Err(single_error) => return Err(single_error),
+                }
+            }
+            Ok(Value::Object(configs))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn set_config(args: &Value) -> Result<Value, String> {
@@ -277,6 +343,60 @@ fn create_session(args: &Value) -> Result<Value, String> {
         request,
     ))??;
     to_json("create_session", created)
+}
+
+fn ensure_coordinator_session(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: session::EnsureCoordinatorSessionRequest =
+        parse("ensure_coordinator_session", request(args))?;
+    block_on(session::ensure_coordinator_session(
+        context.runtime.session_application(),
+        request,
+    ))??;
+    Ok(Value::Null)
+}
+
+fn save_session_turn(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: session::SaveSessionTurnRequest = parse("save_session_turn", request(args))?;
+    block_on(session::save_session_turn(
+        context.runtime.session_application(),
+        request,
+    ))??;
+    Ok(Value::Null)
+}
+
+fn save_session_metadata(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: session::SaveSessionMetadataRequest =
+        parse("save_session_metadata", request(args))?;
+    block_on(session::save_session_metadata(
+        context.runtime.session_application(),
+        request,
+    ))??;
+    Ok(Value::Null)
+}
+
+fn touch_session_activity(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: session::TouchSessionActivityRequest =
+        parse("touch_session_activity", request(args))?;
+    block_on(session::touch_session_activity(
+        context.runtime.session_application(),
+        request,
+    ))??;
+    Ok(Value::Null)
+}
+
+fn load_persisted_session_metadata(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: session::LoadPersistedSessionMetadataRequest =
+        parse("load_persisted_session_metadata", request(args))?;
+    let metadata = block_on(session::load_persisted_session_metadata(
+        context.runtime.session_application(),
+        request,
+    ))??;
+    to_json("load_persisted_session_metadata", metadata)
 }
 
 fn list_persisted_sessions_page(args: &Value) -> Result<Value, String> {
@@ -431,5 +551,38 @@ mod tests {
         // path instead of falling through (visible degradation, not a fallback).
         let outcome = dispatch("list_pending_permission_requests", &Value::Null);
         assert!(matches!(outcome, Some(Err(_))));
+    }
+
+    #[test]
+    fn optional_config_missing_matches_only_the_requested_path() {
+        let error = "Failed to get config: Not found: Config path 'app.flow_chat.send_during_turn' not found";
+        assert!(optional_config_missing(
+            error,
+            Some("app.flow_chat.send_during_turn")
+        ));
+        assert!(!optional_config_missing(error, Some("app.keybindings")));
+        assert!(!optional_config_missing(
+            "permission denied",
+            Some("app.keybindings")
+        ));
+        assert!(!optional_config_missing(error, None));
+    }
+
+    #[test]
+    fn main_loop_persistence_commands_stay_in_this_domain() {
+        // These commands must reach the context guard (Some(Err)) instead of
+        // falling through to the bridge's unhandled path.
+        for cmd in [
+            "ensure_coordinator_session",
+            "save_session_turn",
+            "save_session_metadata",
+            "touch_session_activity",
+            "load_persisted_session_metadata",
+        ] {
+            assert!(
+                matches!(dispatch(cmd, &Value::Null), Some(Err(_))),
+                "{cmd} should be owned by the web command domain"
+            );
+        }
     }
 }
