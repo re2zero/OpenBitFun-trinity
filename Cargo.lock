@@ -220,30 +220,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alacritty_terminal"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bda177466b9524d59f1b12f0dd30b68696788e9992a7e959021c4a0ed96fcf59"
-dependencies = [
- "base64 0.22.1",
- "bitflags 2.11.1",
- "home",
- "libc",
- "log",
- "miow",
- "parking_lot",
- "piper",
- "polling",
- "regex-automata",
- "rustix 1.1.4",
- "rustix-openpty",
- "signal-hook 0.4.5",
- "unicode-width 0.2.0",
- "vte",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "aligned"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2150,7 +2126,7 @@ dependencies = [
  "mio",
  "parking_lot",
  "rustix 0.38.44",
- "signal-hook 0.3.18",
+ "signal-hook",
  "signal-hook-mio",
  "winapi",
 ]
@@ -5267,16 +5243,12 @@ dependencies = [
  "auto-launch",
  "base64 0.22.1",
  "chrono",
- "chrono-tz",
- "cron",
  "dark-light",
  "dirs 6.0.0",
  "dtk-gpui",
- "futures-util",
  "gpui-foundation",
  "gpui-host",
  "gpui-kit",
- "gpui-terminal",
  "gpui-webview",
  "image 0.25.10",
  "keepawake",
@@ -5294,26 +5266,9 @@ dependencies = [
  "openbitfun-services-integrations",
  "serde",
  "serde_json",
- "syntect",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "unicode-width 0.2.0",
- "uuid",
-]
-
-[[package]]
-name = "gpui-terminal"
-version = "1.0.12"
-dependencies = [
- "alacritty_terminal",
- "gpui-foundation",
- "gpui-kit",
- "openbitfun-core",
- "serde",
- "terminal-core",
- "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -7597,15 +7552,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "miow"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "536bfad37a309d62069485248eeaba1e8d9853aaf951caaeaed0585a95346f08"
-dependencies = [
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "monostate"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8817,22 +8763,18 @@ dependencies = [
 name = "openbitfun-app"
 version = "1.0.12"
 dependencies = [
- "alacritty_terminal",
  "anyhow",
  "flate2",
- "fluent-bundle",
  "gpui-foundation",
  "gpui-host",
  "gpui-kit",
  "gpui-shell",
- "gpui-terminal",
  "openbitfun-core",
  "openbitfun-services-core",
  "serde_json",
  "sha2 0.10.9",
  "tar",
  "tempfile",
- "terminal-core",
  "tokio",
  "tracing",
  "uuid",
@@ -12342,17 +12284,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustix-openpty"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1de16c7c59892b870a6336f185dc10943517f1327447096bbb7bb32cd85e2393"
-dependencies = [
- "errno",
- "libc",
- "rustix 1.1.4",
-]
-
-[[package]]
 name = "rustls"
 version = "0.23.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13208,16 +13139,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "signal-hook"
-version = "0.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b29ffa27d3d59a049bb328258de100f8012848d1b08d444e08bbc02ac468435e"
-dependencies = [
- "libc",
- "signal-hook-registry",
-]
-
-[[package]]
 name = "signal-hook-mio"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13225,7 +13146,7 @@ checksum = "b75a19a7a740b25bc7944bdee6172368f988763b744e3d4dfe753f6b4ece40cc"
 dependencies = [
  "libc",
  "mio",
- "signal-hook 0.3.18",
+ "signal-hook",
 ]
 
 [[package]]

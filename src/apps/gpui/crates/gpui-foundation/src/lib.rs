@@ -6,5 +6,4 @@ pub mod assets;
 pub mod dtk_support;
 pub mod highlight;
 pub mod i18n;
-pub mod subagent_identity;
 pub mod theme;

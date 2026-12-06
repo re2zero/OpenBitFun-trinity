@@ -486,9 +486,9 @@ export const capabilityContractDependencyRules = [
         capabilityEdge(['agent-api', 'permission', 'workspace-ports']),
       ])],
       ['gpui-shell', capabilityConsumer([
-        // `git-port`: the shell's changes view reads the workspace diff
-        // snapshot (M8).
-        capabilityEdge(['agent-api', 'git-port']),
+        // r7 T21: `git-port` left with the native changes view; the web git
+        // domain resolves through the shared command layer instead.
+        capabilityEdge(['agent-api']),
       ])],
       ['openbitfun-opencode-adapter', capabilityConsumer([
         capabilityEdge(['hook-function-runtime', 'plugin-runtime']),

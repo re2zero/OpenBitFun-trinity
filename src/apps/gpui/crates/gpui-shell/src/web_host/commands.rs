@@ -142,19 +142,15 @@ fn host_workspace() -> Option<WorkspaceInfo> {
 }
 
 /// After a workspace becomes active in the shared catalog, bind the shell
-/// runtime to it (ownership check, per-workspace git port, native catalogs).
-/// Fire-and-forget: the web face drives its own reads by workspace id and the
-/// switch reports failures through the runtime event channel.
+/// runtime to it (ownership check, active workspace record). Fire-and-forget:
+/// the web face drives its own reads by workspace id and a rejected switch is
+/// logged by the runtime.
 fn activate_host_workspace(root_path: &str) {
-    let Some(sender) = crate::runtime::shell_event_sender() else {
-        tracing::warn!("Workspace activated before the shell event pump was wired");
-        return;
-    };
     let Some(handle) = crate::runtime::runtime_handle() else {
         tracing::warn!("Workspace activated before the runtime handle was installed");
         return;
     };
-    handle.switch_workspace(std::path::PathBuf::from(root_path), sender);
+    handle.switch_workspace(std::path::PathBuf::from(root_path));
 }
 
 /// Apply a workspace selection made in the shared catalog (r7 T20).
@@ -1015,7 +1011,7 @@ fn files_get_file_watch_status() -> Result<Value, String> {
 
 fn files_retry_file_watch() -> Result<Value, String> {
     let _ = require_context()?;
-    block_on(files::retry_file_watch())?;
+    block_on(files::retry_file_watch())??;
     Ok(Value::Null)
 }
 
@@ -1315,6 +1311,17 @@ fn set_config(args: &Value, cx: &mut App) -> Result<Value, String> {
         return Err("A model snapshot requires the ai.models array path".to_string());
     }
 
+    // Host-side mirrors of shared settings the window and the log filter read
+    // without a GPUI context (r7 T21: the retired native settings page used to
+    // apply them; the web page writes the same config keys). Captured before
+    // `request.value` moves into the commit path below.
+    let close_behavior = (request.path == "app.close_button_behavior")
+        .then(|| request.value.as_str().map(str::to_string))
+        .flatten();
+    let log_level = (request.path == "app.logging.level")
+        .then(|| request.value.as_str().map(str::to_string))
+        .flatten();
+
     let language_changed: Option<String> = if let Some((capability, option)) =
         openbitfun_core::agentic::tools::openbitfun_control_config::exact_config_binding(
             &request.path,
@@ -1370,6 +1377,12 @@ fn set_config(args: &Value, cx: &mut App) -> Result<Value, String> {
 
     if let Some(language) = language_changed {
         apply_shell_language_effects(&language, cx)?;
+    }
+    if let Some(value) = close_behavior {
+        crate::shell::set_close_behavior(&value);
+    }
+    if let Some(value) = log_level {
+        crate::shell::apply_log_level(&value);
     }
     to_json("set_config", "Configuration set successfully")
 }

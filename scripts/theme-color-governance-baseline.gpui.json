@@ -1,12 +1,12 @@
 {
   "version": 1,
-  "description": "Baseline for the GPUI desktop shell color surface. Design colors come from the DTK palette truth in the dtk-gpui theme crate (mapped through the shell theme builder); only the narrowly owned terminal protocol palette may be a literal. Lower these values when owned literals are removed.",
+  "description": "Baseline for the GPUI desktop shell color surface. Design colors come from the DTK palette truth in the dtk-gpui theme crate (mapped through the shell theme builder). r7 T21 retired the native page family and the terminal protocol palette with it, so the shell owns no literal colors; keep the caps at zero and add only the smallest owner contract if a future literal is truly unavoidable.",
   "budgets": {
     "productionColorOccurrences": {
-      "max": 16
+      "max": 0
     },
     "productionUniqueColors": {
-      "max": 16
+      "max": 0
     },
     "unownedColorOccurrences": {
       "max": 0

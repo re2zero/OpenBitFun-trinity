@@ -217,16 +217,7 @@
       "root": "src/apps/gpui",
       "audit": {
         "engine": "rust-surface",
-        "baseline": "scripts/theme-color-governance-baseline.gpui.json",
-        "rawColorOwners": [
-          {
-            "kind": "protocol-palette",
-            "file": "crates/gpui-terminal/src/terminal/colors.rs",
-            "startMarker": "pub const XTERM_BASE16: [u32; 16] = [",
-            "endMarker": "];",
-            "reason": "The xterm-256color base-16 palette is a terminal protocol constant, not shell chrome; every app renders against these bytes."
-          }
-        ]
+        "baseline": "scripts/theme-color-governance-baseline.gpui.json"
       }
     },
     {

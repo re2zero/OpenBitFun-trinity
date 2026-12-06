@@ -253,11 +253,13 @@ fn spawn_frontend_dispatch(
     .detach();
 }
 
-/// Drains the bootstrap's native-vocabulary channel while this face owns the
-/// receiver. Only `Ready` matters to the web face: it starts the event pump
-/// ([`event_pump::ensure_started`]) against the assembled runtime. Everything
-/// else is the native shell page's vocabulary and is dropped here — dropping
-/// keeps the unbounded buffer flat, which a buffered receiver does not.
+/// Drains the bootstrap's host-lifecycle channel while this face owns the
+/// receiver. `Ready` starts the event pump ([`event_pump::ensure_started`])
+/// against the assembled runtime; tray actions run on the GPUI thread here
+/// (the tray callbacks run on the ksni thread and never touch gpui state);
+/// the sleep-prevention state is read on demand by the settings domain, so it
+/// is dropped. Dropping keeps the unbounded buffer flat, which a buffered
+/// receiver does not.
 fn spawn_bootstrap_readiness(
     mut event_rx: mpsc::UnboundedReceiver<RuntimeEvent>,
     window: &Window,
@@ -265,14 +267,30 @@ fn spawn_bootstrap_readiness(
 ) {
     cx.spawn_in(window, async move |this, cx| {
         while let Some(event) = event_rx.recv().await {
-            if matches!(event, RuntimeEvent::Ready) {
-                if let Some(handle) = crate::runtime::runtime_handle() {
-                    event_pump::ensure_started(handle);
+            match event {
+                RuntimeEvent::Ready => {
+                    if let Some(handle) = crate::runtime::runtime_handle() {
+                        event_pump::ensure_started(handle);
+                    }
+                    // r7 T17: the card windows restore once the product context
+                    // is assembled (their pages call the card commands and share
+                    // the same web host). The pet restores through its settings
+                    // sync.
+                    let _ = cx.update(|_, cx| desktop_cards::restore_visible_cards(cx));
                 }
-                // r7 T17: the card windows restore once the product context is
-                // assembled (their pages call the card commands and share the
-                // same web host). The pet restores through its settings sync.
-                let _ = cx.update(|_, cx| desktop_cards::restore_visible_cards(cx));
+                RuntimeEvent::Failed(reason) => {
+                    tracing::error!("Embedded runtime bootstrap failed: {reason}");
+                }
+                RuntimeEvent::TrayShowWindow => {
+                    let _ = cx.update(|window, cx| {
+                        window.activate_window();
+                        cx.activate(true);
+                    });
+                }
+                RuntimeEvent::QuitRequested => {
+                    let _ = cx.update(|_window, cx| window_bridge::quit_now(cx));
+                }
+                RuntimeEvent::PreventSleepState(_) => {}
             }
             let alive = cx
                 .update(|_, cx| this.update(cx, |_, _| ()).is_ok())

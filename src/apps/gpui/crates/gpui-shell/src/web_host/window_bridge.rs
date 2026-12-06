@@ -79,6 +79,25 @@ pub(crate) fn close_requested(window: &Window, cx: &mut App) {
     }
 }
 
+/// Unconditional quit for host-owned triggers (tray "quit"): PTYs shut down,
+/// auxiliary windows close, and the process leaves on its own foreground
+/// turn. The close-button preference only governs the window control, not an
+/// explicit quit request.
+pub(crate) fn quit_now(cx: &mut App) {
+    shutdown_host_terminals();
+    let _ = super::windows::close_aux_windows(cx);
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(120))
+            .await;
+        cx.update(|cx| {
+            gpui_host::diagnostics::mark_clean_shutdown("tray_quit");
+            cx.quit();
+        });
+    })
+    .detach();
+}
+
 /// Stop every PTY this host owns before the process leaves. A missing command
 /// context or runtime means no terminal was ever initialized, so there is
 /// nothing to stop.
