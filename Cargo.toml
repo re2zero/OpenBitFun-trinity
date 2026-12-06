@@ -344,16 +344,16 @@ rustls = { version = "0.23", default-features = false }
 gpui-kit = "=0.11.0"
 # D20: same single dependency line for the DTK component library — dtk-gpui
 # re-exports theme/icons/widgets and pins the same gpui-kit 0.11.0, so the
-# workspace keeps one gpui-pre graph. T2 takes it as a path source (D3: the
-# working tree is the reference until the dtk repo settles); T10 swaps this
-# line for a git rev once that repo is pushed and tagged.
-dtk-gpui = { path = "../../deeprs/dtk-gpui" }
+# workspace keeps one gpui-pre graph. r7 T23 replaces the path source (D3:
+# working tree as reference) with a git rev pin: the dtk repo settled with its
+# v0.2.0 release and is pushed. The rev below is that release commit; move it
+# with `cargo update -p dtk-gpui` after bumping `rev`.
+dtk-gpui = { git = "https://github.com/re2zero/dtk-gpui.git", rev = "d44d44044c53a112191a5d2f9edc906d99e3f512" }
 # r7-webview T1: the web-host train dtk-gpui's webview crate rides (its
 # workspace.dependencies pin the same gpui-webview 0.11.0 / lb-wry 0.53.3
 # resolved versions), so the workspace keeps one gpui-pre/wry graph;
 # exact-pinned like gpui-kit. Only the gpui-shell lane `webview` feature
-# activates them. T23 (r7) swaps the dtk-gpui line above for a git rev once
-# that repo settles.
+# activates them.
 gpui-webview = "=0.11.0"
 lb-wry = "=0.53.3"
 
