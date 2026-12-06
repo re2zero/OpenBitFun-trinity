@@ -573,6 +573,9 @@ fn dispatch_known(cmd: &str, args: &Value) -> Result<Value, String> {
         "miniapp_shell_call" => {
             Err("MiniApp Shell command is unavailable on this surface".to_string())
         }
+        // r8: no market client is wired on this host, so no market origin is
+        // installed here — an empty list is the factual answer, not a fake.
+        "miniapp_market_installed_origins" => Ok(Value::Array(Vec::new())),
         other if other.starts_with("miniapp_market_") => Err(format!(
             "{other}: the MiniApp market client is not wired on this host"
         )),

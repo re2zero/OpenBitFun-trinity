@@ -650,6 +650,9 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         "reset_agent_profile_config" => Some(agents_reset_profile_config(args)),
         "canonicalize_agent_profile_configs" => Some(agents_canonicalize_profiles()),
         "get_model_configs" => Some(agents_model_configs()),
+        // r8: the model-pool document is a plain config-service read; the
+        // model selector reads it at startup.
+        "get_model_pools" => Some(get_model_pools()),
         "get_available_modes" => Some(agents_available_modes(args)),
         "get_default_review_team_definition" => Some(agents_review_team_definition()),
         // T16 explicit unsupported surface (visible degradation, not a fake
@@ -2161,6 +2164,23 @@ fn agents_canonicalize_profiles() -> Result<Value, String> {
 fn agents_model_configs() -> Result<Value, String> {
     let models = block_on(agents::get_model_configs(agents_services()?))??;
     to_json("get_model_configs", models)
+}
+
+/// Desktop `get_model_pools` parity (model_pool_api.rs): the pool document is
+/// a plain read of the process-global config service's pool store.
+fn get_model_pools() -> Result<Value, String> {
+    let document = block_on(async {
+        let service = openbitfun_core::service::config::get_global_config_service()
+            .await
+            .map_err(|error| error.to_string())?;
+        service
+            .model_pool_store()
+            .await
+            .read()
+            .await
+            .map_err(|error| error.to_string())
+    })?;
+    to_json("get_model_pools", document)
 }
 
 fn agents_available_modes(args: &Value) -> Result<Value, String> {

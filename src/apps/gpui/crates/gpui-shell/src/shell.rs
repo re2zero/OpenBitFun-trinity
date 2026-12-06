@@ -76,19 +76,21 @@ pub(crate) fn apply_log_level(level: &str) {
 
 /// Whether the window close button quits (`true`) or minimizes (`false`),
 /// mirrored from the shared `app.close_button_behavior` setting. Read by the
-/// `on_window_should_close` callback, which has no cx access.
-static CLOSE_QUITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// `on_window_should_close` callback, which has no cx access. The default
+/// matches the shared settings document (`minimize_to_tray`).
+static CLOSE_QUITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Shared close-button behavior value that means "minimize"
-/// (`app.close_button_behavior`; anything else quits, matching the shared
-/// settings document's tolerance).
-const CLOSE_MINIMIZE: &str = "minimize";
+/// The shared close-button behavior value that means "quit"
+/// (`app.close_button_behavior`; the shared document's other values —
+/// including its default `minimize_to_tray` — minimize, desktop parity).
+const CLOSE_QUIT: &str = "quit";
 
 /// Whether one raw setting value means "quit" (`true`) or "minimize"
-/// (`false`). Unknown values keep the shell default (quit), the same
-/// tolerance the shared settings document applies.
+/// (`false`). Desktop parity: only the explicit `quit` value quits; unknown
+/// values minimize, the same tolerance the shared settings document and the
+/// desktop apply (`minimize_to_tray` is the document default).
 pub(crate) fn parse_close_behavior(raw: &str) -> bool {
-    !matches!(raw.trim().to_ascii_lowercase().as_str(), CLOSE_MINIMIZE)
+    matches!(raw.trim().to_ascii_lowercase().as_str(), CLOSE_QUIT)
 }
 
 /// Seeds the close-button policy from the shared setting. The web bootstrap
@@ -307,5 +309,22 @@ impl gpui_kit::Render for UnsupportedFace {
                             .child(self.message.clone()),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_close_behavior;
+
+    #[test]
+    fn close_behavior_follows_the_desktop_vocabulary() {
+        // Only the explicit `quit` value quits; the shared document's default
+        // (`minimize_to_tray`) and every other value minimize, desktop parity.
+        assert!(parse_close_behavior("quit"));
+        assert!(parse_close_behavior(" QUIT "));
+        assert!(!parse_close_behavior("minimize_to_tray"));
+        assert!(!parse_close_behavior("minimize"));
+        assert!(!parse_close_behavior(""), "empty keeps the shared default");
+        assert!(!parse_close_behavior("something-else"), "unknown values minimize");
     }
 }

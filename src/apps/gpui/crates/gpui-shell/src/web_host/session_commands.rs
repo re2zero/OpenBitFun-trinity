@@ -57,6 +57,12 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         "get_session_usage_report" => Some(get_session_usage_report(args)),
         "export_session_transcript" => Some(export_session_transcript(args)),
         "delete_persisted_session" => Some(delete_persisted_session(args)),
+        // Desktop `delete_session` parity (r8): the chat surface's delete
+        // action rides the desktop command name and wire shape.
+        "delete_session" => Some(delete_session(args)),
+        // Desktop `get_model_routing_status` parity (r8): the chat input's
+        // routing chip reads this at startup.
+        "get_model_routing_status" => Some(get_model_routing_status(args)),
         "fork_session" => Some(fork_session(args)),
         "copy_session" => Some(copy_session(args)),
         "archive_session" => Some(set_archived(args, true)),
@@ -537,6 +543,89 @@ fn delete_persisted_session(args: &Value) -> Result<Value, String> {
             .delete_session(parsed.scope(), parsed.session_id),
     )??;
     Ok(Value::Null)
+}
+
+/// Desktop `delete_session` parity (agentic_api.rs): the same session
+/// application call under the desktop wire shape — camelCase keys (`sessionId`,
+/// `workspacePath`, …), workspace/remote scope optional and defaulted.
+fn delete_session(args: &Value) -> Result<Value, String> {
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DeleteSessionArgs {
+        session_id: String,
+        #[serde(default)]
+        workspace_id: Option<String>,
+        #[serde(default)]
+        workspace_path: String,
+        #[serde(default)]
+        remote_connection_id: Option<String>,
+        #[serde(default)]
+        remote_ssh_host: Option<String>,
+    }
+    let context = require_context()?;
+    let parsed: DeleteSessionArgs = parse("delete_session", request(args))?;
+    block_on(
+        context
+            .runtime
+            .session_application()
+            .delete_session(
+                DesktopSessionScopeRequest {
+                    workspace_id: parsed.workspace_id,
+                    workspace_path: parsed.workspace_path,
+                    remote_connection_id: parsed.remote_connection_id,
+                    remote_ssh_host: parsed.remote_ssh_host,
+                },
+                parsed.session_id,
+            ),
+    )??;
+    Ok(Value::Null)
+}
+
+/// Desktop `get_model_routing_status` parity (agentic_api.rs): an optional
+/// session header feeds the neutral routing configuration status.
+fn get_model_routing_status(args: &Value) -> Result<Value, String> {
+    #[derive(Debug, Deserialize, Default)]
+    #[serde(rename_all = "camelCase")]
+    struct RoutingStatusArgs {
+        session_id: Option<String>,
+        workspace_id: Option<String>,
+        workspace_path: Option<String>,
+        remote_connection_id: Option<String>,
+        remote_ssh_host: Option<String>,
+        #[serde(default)]
+        include_internal: bool,
+        #[serde(default)]
+        probe: bool,
+    }
+    let context = require_context()?;
+    let parsed: RoutingStatusArgs = parse("get_model_routing_status", request(args))?;
+    let session = if parsed
+        .session_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        let header = block_on(context.runtime.session_application().read_session_header(
+            DesktopSessionScopeRequest {
+                workspace_id: parsed.workspace_id.clone(),
+                workspace_path: parsed.workspace_path.clone().unwrap_or_default(),
+                remote_connection_id: parsed.remote_connection_id.clone(),
+                remote_ssh_host: parsed.remote_ssh_host.clone(),
+            },
+            parsed.session_id.as_deref().unwrap_or_default(),
+            parsed.include_internal,
+        ))??;
+        Some(header)
+    } else {
+        None
+    };
+    let status = block_on(
+        openbitfun_core::agentic::execution::round_model_routing::configuration::session_status(
+            session.as_ref(),
+            parsed.probe,
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    to_json("get_model_routing_status", status)
 }
 
 fn fork_session(args: &Value) -> Result<Value, String> {

@@ -57,7 +57,7 @@ pub(crate) fn resize_edge(direction: Option<&str>) -> ResizeEdge {
 /// foreign GTK webview window in the same turn as the main X window made GTK
 /// `ConfigureWindow` a destroyed window (fatal `BadWindow`); giving the aux
 /// teardown its own turn keeps the quit path clean.
-pub(crate) fn close_requested(window: &Window, cx: &mut App) {
+pub(crate) fn close_requested(window: &mut Window, cx: &mut App) {
     if crate::shell::close_button_quits() {
         // r7 T13: the web face owns local PTYs now. Best-effort shutdown on the
         // process runtime before the quit; the deferred foreground turn below
@@ -75,7 +75,11 @@ pub(crate) fn close_requested(window: &Window, cx: &mut App) {
         })
         .detach();
     } else {
-        window.minimize_window();
+        // r8 close-to-tray: hide the window (webview + shrink, the T17 model)
+        // and keep the process running; the tray icon restores it. A taskbar
+        // minimize is not tray behavior — the desktop hides the window here
+        // too (desktop parity for `minimize_to_tray`, the shared default).
+        super::windows::hide_main_window(window, cx);
     }
 }
 

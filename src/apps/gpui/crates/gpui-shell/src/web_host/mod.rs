@@ -283,8 +283,11 @@ fn spawn_bootstrap_readiness(
                     tracing::error!("Embedded runtime bootstrap failed: {reason}");
                 }
                 RuntimeEvent::TrayShowWindow => {
-                    let _ = cx.update(|window, cx| {
-                        window.activate_window();
+                    // r8 close-to-tray: the tray is also the restore path —
+                    // un-hide the main window (no-op when it was merely in
+                    // the background), then raise and focus it.
+                    let _ = cx.update(|_, cx| {
+                        windows::show_main_window(cx);
                         cx.activate(true);
                     });
                 }

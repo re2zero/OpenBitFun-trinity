@@ -184,6 +184,52 @@ pub(crate) fn hide_from_callback(label: &str, window: &mut gpui_kit::Window, cx:
     tracing::info!(target: "web_host", "aux window hidden: {label} (close callback)");
 }
 
+/// The main window's viewport size before [`hide_main_window`] shrank it, so
+/// the tray can restore the same box (r8 close-to-tray; gpui has no native
+/// window-hide on Linux, so the T17 shrink trick stands in for it).
+static MAIN_RESTORE_SIZE: std::sync::Mutex<Option<gpui_kit::Size<gpui_kit::Pixels>>> =
+    std::sync::Mutex::new(None);
+
+/// Hide the main window for close-to-tray: hide the webview, shrink the
+/// window and remember the viewport the tray restores. Callable from both the
+/// native close callback (`&mut Window`) and the IPC close action.
+pub(crate) fn hide_main_window(window: &mut gpui_kit::Window, cx: &App) {
+    let viewport = window.viewport_size();
+    match MAIN_RESTORE_SIZE.lock() {
+        Ok(mut guard) => *guard = Some(viewport),
+        Err(poisoned) => *poisoned.into_inner() = Some(viewport),
+    }
+    if let Some(web) = webview_of(MAIN_LABEL) {
+        web.read(cx).hide(cx);
+    }
+    window.resize(size(px(1.0), px(1.0)));
+    set_hidden(MAIN_LABEL, true);
+    tracing::info!(target: "web_host", "main window hidden to tray");
+}
+
+/// Show the main window again (tray icon click / "show window"): restore the
+/// webview and the remembered viewport, clear the hidden flag and raise it.
+/// Safe when the window is simply in the background (nothing was hidden).
+pub(crate) fn show_main_window(cx: &mut App) {
+    if let Some(web) = webview_of(MAIN_LABEL) {
+        web.read(cx).show(cx);
+    }
+    let restore = match MAIN_RESTORE_SIZE.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(poisoned) => poisoned.into_inner().take(),
+    };
+    if let Some(viewport) = restore {
+        let _ = with_window(MAIN_LABEL, cx, |window, _| {
+            window.resize(viewport);
+        });
+    }
+    set_hidden(MAIN_LABEL, false);
+    let _ = with_window(MAIN_LABEL, cx, |window, _| {
+        window.activate_window();
+    });
+    tracing::info!(target: "web_host", "main window shown from tray");
+}
+
 fn set_hidden(label: &str, hidden: bool) {
     let mut guard = lock_registry();
     if let Some(live) = guard.iter_mut().find(|live| live.role.label() == label) {
