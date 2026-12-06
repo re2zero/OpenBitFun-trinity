@@ -172,14 +172,40 @@ pub(crate) fn is_visible(label: &str) -> bool {
         .is_some_and(|live| !live.hidden)
 }
 
+/// Whether the main window is currently withdrawn (native X map state, the
+/// tray hide); the restore path maps it back instead of resizing.
+static MAIN_WITHDRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Hide a window natively: X11 withdraw (the WM removes it from screen and
+/// taskbar, size and maximized state preserved for the map-back). gpui-pre
+/// Linux has no `PlatformWindow::hide`, and under a real WM the old 1x1
+/// shrink is clamped to the window's minimum size, leaving a visible
+/// leftover window. Non-X11 sessions (no XID) fall back to the 1x1 shrink.
+fn hide_window_native(window: &mut gpui_kit::Window) -> bool {
+    if dtk_gpui::webview::withdraw_host_window(window) {
+        return true;
+    }
+    window.resize(size(px(1.0), px(1.0)));
+    false
+}
+
+/// Show a window hidden by [`hide_window_native`] (map + EWMH activate on
+/// X11; a no-op resize on the fallback path).
+fn show_window_native(window: &mut gpui_kit::Window, withdrawn: bool) {
+    if withdrawn && dtk_gpui::webview::map_host_window(window) {
+        return;
+    }
+    window.activate_window();
+}
+
 /// Hide a window from its own close callback (`on_window_should_close`), which
 /// cannot re-enter the window update: hide the native view through the registry
-/// and shrink the provided window.
+/// and withdraw (or shrink, fallback) the provided window.
 pub(crate) fn hide_from_callback(label: &str, window: &mut gpui_kit::Window, cx: &App) {
     if let Some(web) = webview_of(label) {
         web.read(cx).hide(cx);
     }
-    window.resize(size(px(1.0), px(1.0)));
+    hide_window_native(window);
     set_hidden(label, true);
     tracing::info!(target: "web_host", "aux window hidden: {label} (close callback)");
 }
@@ -190,9 +216,10 @@ pub(crate) fn hide_from_callback(label: &str, window: &mut gpui_kit::Window, cx:
 static MAIN_RESTORE_SIZE: std::sync::Mutex<Option<gpui_kit::Size<gpui_kit::Pixels>>> =
     std::sync::Mutex::new(None);
 
-/// Hide the main window for close-to-tray: hide the webview, shrink the
-/// window and remember the viewport the tray restores. Callable from both the
-/// native close callback (`&mut Window`) and the IPC close action.
+/// Hide the main window for close-to-tray: hide the webview and withdraw the
+/// native window (remembering the viewport only for the non-X11 fallback the
+/// tray restores). Callable from both the native close callback
+/// (`&mut Window`) and the IPC close action.
 pub(crate) fn hide_main_window(window: &mut gpui_kit::Window, cx: &App) {
     let viewport = window.viewport_size();
     match MAIN_RESTORE_SIZE.lock() {
@@ -202,14 +229,18 @@ pub(crate) fn hide_main_window(window: &mut gpui_kit::Window, cx: &App) {
     if let Some(web) = webview_of(MAIN_LABEL) {
         web.read(cx).hide(cx);
     }
-    window.resize(size(px(1.0), px(1.0)));
+    MAIN_WITHDRAWN.store(
+        hide_window_native(window),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     set_hidden(MAIN_LABEL, true);
     tracing::info!(target: "web_host", "main window hidden to tray");
 }
 
 /// Show the main window again (tray icon click / "show window"): restore the
-/// webview and the remembered viewport, clear the hidden flag and raise it.
-/// Safe when the window is simply in the background (nothing was hidden).
+/// webview and either map the withdrawn window back or reapply the remembered
+/// fallback viewport, clear the hidden flag and raise it. Safe when the window
+/// is simply in the background (nothing was hidden).
 pub(crate) fn show_main_window(cx: &mut App) {
     if let Some(web) = webview_of(MAIN_LABEL) {
         web.read(cx).show(cx);
@@ -218,15 +249,18 @@ pub(crate) fn show_main_window(cx: &mut App) {
         Ok(mut guard) => guard.take(),
         Err(poisoned) => poisoned.into_inner().take(),
     };
-    if let Some(viewport) = restore {
-        let _ = with_window(MAIN_LABEL, cx, |window, _| {
-            window.resize(viewport);
-        });
-    }
-    set_hidden(MAIN_LABEL, false);
+    let withdrawn = MAIN_WITHDRAWN.swap(false, std::sync::atomic::Ordering::Relaxed);
     let _ = with_window(MAIN_LABEL, cx, |window, _| {
-        window.activate_window();
+        if withdrawn {
+            show_window_native(window, true);
+        } else if let Some(viewport) = restore {
+            window.resize(viewport);
+            window.activate_window();
+        } else {
+            window.activate_window();
+        }
     });
+    set_hidden(MAIN_LABEL, false);
     tracing::info!(target: "web_host", "main window shown from tray");
 }
 
@@ -254,7 +288,7 @@ fn hide_window(label: &str, cx: &mut App) {
         web.read(cx).hide(cx);
     }
     let _ = with_window(label, cx, |window, _| {
-        window.resize(size(px(1.0), px(1.0)));
+        hide_window_native(window);
     });
     set_hidden(label, true);
     tracing::info!(target: "web_host", "aux window hidden: {label}");
@@ -506,11 +540,16 @@ pub(crate) fn open(
     if let Some(handle) = live_handle(&label) {
         // Hidden aux windows are reused (the bridge keeps its native view for
         // the process lifetime; see the module header): show the webview,
-        // restore the role's bounds and raise the window.
+        // map the withdrawn window back, restore the role's bounds and raise
+        // the window.
+        let was_hidden = !is_visible(&label);
         if let Some(web) = webview_of(&label) {
             web.read(cx).show(cx);
         }
         let _ = with_window(&label, cx, |window, _| {
+            if was_hidden {
+                show_window_native(window, true);
+            }
             window.resize(placement.bounds.size);
         });
         tracing::info!(target: "web_host", "aux window shown: {label}");
@@ -547,6 +586,10 @@ pub(crate) fn apply_transparent_background(web: &gpui_kit::Entity<DtkWebView>, c
             "failed to clear the webview background: {error}"
         ),
     }
+    // The wry GTK container (foreign X window) paints an opaque theme color;
+    // without this the transparent face is black-boxed regardless of the
+    // webview alpha.
+    dtk_gpui::webview::make_container_transparent(view.webview().read(cx));
 }
 
 /// The frontend bootstrap contract for an auxiliary window: the page must

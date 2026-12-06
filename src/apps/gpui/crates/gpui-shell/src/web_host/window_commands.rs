@@ -51,10 +51,12 @@ fn resize_pet(args: &Value, cx: &mut App) -> Result<Value, String> {
 }
 
 fn show_main(cx: &mut App) -> Result<Value, String> {
-    if !windows::focus(windows::MAIN_LABEL, cx) {
+    if !windows::is_live(windows::MAIN_LABEL) {
         return Err("show_main_window: the main window is not open".to_string());
     }
-    cx.activate(true);
+    // Same path as the tray restore: it also maps a withdrawn (tray-hidden)
+    // window back.
+    windows::show_main_window(cx);
     Ok(Value::Null)
 }
 

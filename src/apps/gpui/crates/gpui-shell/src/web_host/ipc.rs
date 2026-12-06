@@ -274,10 +274,19 @@ fn handle_request_for(label: &str, request: &IpcRequest, cx: &mut App) -> Option
                 Some(Value::Null)
             }
         }
-        "window.show" | "window.setFocus" => windows::with_window(label, cx, |window, _| {
-            window.activate_window();
-            Value::Null
-        }),
+        "window.show" | "window.setFocus" => {
+            // A withdrawn (tray-hidden) main window needs the map-back path,
+            // not a bare activate.
+            if label == windows::MAIN_LABEL && !windows::is_visible(windows::MAIN_LABEL) {
+                windows::show_main_window(cx);
+                Some(Value::Null)
+            } else {
+                windows::with_window(label, cx, |window, _| {
+                    window.activate_window();
+                    Value::Null
+                })
+            }
+        }
         "window.close" => {
             // Auxiliary windows close themselves; the main window keeps the
             // shell close-button semantics (quit or minimize by setting).
@@ -655,6 +664,8 @@ fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
             }
             Some(Value::Null)
         }
+        // The unready twin (page teardown/reload) mirrors the same ack.
+        "mark_openbitfun_control_surface_unready" => Some(Value::Null),
         other => {
             tracing::warn!(target: "web_host", "command not available in the M0 web host: {other}");
             None

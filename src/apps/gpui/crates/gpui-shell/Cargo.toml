@@ -18,6 +18,9 @@ openbitfun-core = { path = "../../../../../src/crates/assembly/core", features =
     "subscription-auth",
     "remote-connect",
     "external-sources",
+    # r9: workspace row icons — the web face renders the same workspace rows
+    # as the desktop, backed by the shared WorkspaceService icon store.
+    "workspace-icons",
     "plugin-runtime",
     "opencode-plugin-host",
     "ssh-remote",

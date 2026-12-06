@@ -653,6 +653,26 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         // r8: the model-pool document is a plain config-service read; the
         // model selector reads it at startup.
         "get_model_pools" => Some(get_model_pools()),
+        // r9: the Model Settings surface (run.log: "包加载错误" came from the
+        // catalog read), the usage-statistics page, workspace rows and the
+        // about page — all plain core reads, no desktop AppState involved.
+        "get_ai_model_catalog" => Some(get_ai_model_catalog()),
+        "get_models_dev_catalog_status" => Some(get_models_dev_catalog_status()),
+        "get_local_models_dev_catalogs" => Some(get_local_models_dev_catalogs()),
+        "list_subscription_accounts" => Some(list_subscription_accounts()),
+        "get_system_info" => Some(get_system_info()),
+        "get_workspace_icon" => Some(get_workspace_icon(args)),
+        "get_token_usage_statistics" => Some(get_token_usage_statistics(args)),
+        // r9: the chat surface polls background command activities (pills under
+        // the composer); the capture is a process-global in the shared agentic
+        // tree.
+        "list_background_command_activities" => Some(list_background_command_activities(args)),
+        // r9: source-control panel snapshots for the local workspace (the gpui
+        // host is a local desktop host: full capabilities).
+        "get_external_source_control_snapshot" => Some(get_external_source_control_snapshot(args)),
+        "get_external_source_discovery_snapshot" => {
+            Some(get_external_source_discovery_snapshot(args))
+        }
         "get_available_modes" => Some(agents_available_modes(args)),
         "get_default_review_team_definition" => Some(agents_review_team_definition()),
         // T16 explicit unsupported surface (visible degradation, not a fake
@@ -2181,6 +2201,164 @@ fn get_model_pools() -> Result<Value, String> {
             .map_err(|error| error.to_string())
     })?;
     to_json("get_model_pools", document)
+}
+
+/// r9: the host model catalog (Model Settings "包加载" read; desktop impl is
+/// the same one-line core call).
+fn get_ai_model_catalog() -> Result<Value, String> {
+    let catalog = block_on(openbitfun_core::get_remote_model_catalog())??;
+    to_json("get_ai_model_catalog", catalog)
+}
+
+/// r9: models.dev refresh status + this machine's projections (Model Settings).
+fn get_models_dev_catalog_status() -> Result<Value, String> {
+    let status = block_on(openbitfun_core::get_models_dev_catalog_status())?;
+    to_json("get_models_dev_catalog_status", status)
+}
+
+fn get_local_models_dev_catalogs() -> Result<Value, String> {
+    let catalogs = block_on(openbitfun_core::get_local_models_dev_catalogs())??;
+    to_json("get_local_models_dev_catalogs", catalogs)
+}
+
+/// r9: the market/subscription account list (distinct from the relay account
+/// surface, which lives in `account_commands`).
+fn list_subscription_accounts() -> Result<Value, String> {
+    let accounts = block_on(openbitfun_core::infrastructure::subscription_auth::list_accounts());
+    to_json("list_subscription_accounts", accounts)
+}
+
+/// r9: about/settings system info (same field shape as the desktop response).
+fn get_system_info() -> Result<Value, String> {
+    let info = openbitfun_services_core::system::get_system_info();
+    to_json("get_system_info", info)
+}
+
+/// r9: workspace row icon (project sidebar rows and the settings project list).
+fn get_workspace_icon(args: &Value) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        workspace_id: String,
+    }
+    let request: Request = parse("get_workspace_icon", request(args))?;
+    let service = openbitfun_core::service::workspace::get_global_workspace_service()
+        .ok_or("workspace service is not initialized on this host")?;
+    let snapshot = block_on(service.get_workspace_icon(&request.workspace_id))??;
+    to_json("get_workspace_icon", snapshot)
+}
+
+/// r9: usage-statistics dashboard read.
+fn get_token_usage_statistics(args: &Value) -> Result<Value, String> {
+    let request: openbitfun_core::service::token_usage::TokenUsageStatisticsRequest =
+        parse("get_token_usage_statistics", request(args))?;
+    let service = openbitfun_core::service::token_usage::get_global_token_usage_service()
+        .ok_or("token usage service is not initialized on this host")?;
+    let statistics = block_on(async {
+        service
+            .get_statistics_for_request(request)
+            .await
+            .map_err(|error| error.to_string())
+    })??;
+    to_json("get_token_usage_statistics", statistics)
+}
+
+/// r9: background command activities (chat composer pills). Same trim rule as
+/// the desktop command.
+fn list_background_command_activities(args: &Value) -> Result<Value, String> {
+    use openbitfun_core::agentic::tools::implementations::exec_command::{
+        background_command_output_capture, ListBackgroundCommandOutputRequest,
+    };
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        agent_session_id: Option<String>,
+    }
+    let request: Request = parse("list_background_command_activities", request(args))?;
+    let agent_session_id = request.agent_session_id.and_then(|value| {
+        let trimmed = value.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    });
+    let capture = background_command_output_capture();
+    let output = block_on(capture.list(ListBackgroundCommandOutputRequest { agent_session_id }));
+    to_json("list_background_command_activities", output)
+}
+
+/// r9: workspace reference resolution for the external-source commands (the
+/// desktop `require_local_workspace` helper, minus its registration-kind gate
+/// — the shell only serves local workspaces).
+fn resolve_workspace_reference(
+    workspace_id: Option<&str>,
+    workspace_path: Option<&str>,
+) -> Result<Option<String>, String> {
+    if workspace_id.is_none() && workspace_path.is_none() {
+        return Ok(None);
+    }
+    let service = openbitfun_core::service::workspace::get_global_workspace_service()
+        .ok_or("workspace service is not initialized on this host")?;
+    let record = match block_on(service.resolve_legacy_workspace_reference(
+        workspace_id,
+        workspace_path.unwrap_or_default(),
+        None,
+        None,
+    )) {
+        Ok(Ok(record)) => record,
+        Ok(Err(error)) => return Err(error.to_string()),
+        Err(error) => return Err(error),
+    };
+    let id = record.ok_or("unknown workspace reference")?.id;
+    Ok(Some(id))
+}
+
+fn get_external_source_control_snapshot(args: &Value) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        workspace_id: Option<String>,
+        workspace_path: Option<String>,
+        #[serde(default)]
+        force_refresh: bool,
+    }
+    let request: Request = parse("get_external_source_control_snapshot", request(args))?;
+    let workspace = resolve_workspace_reference(
+        request.workspace_id.as_deref(),
+        request.workspace_path.as_deref(),
+    )?;
+    let snapshot = block_on(async {
+        openbitfun_core::external_sources::get_external_source_control_snapshot(
+            workspace.as_deref(),
+            request.force_refresh,
+            openbitfun_product_domains::external_sources::ExternalSourceHostCapabilities::local_desktop(),
+        )
+        .await
+        .map_err(|error| error.to_string())
+    })??;
+    to_json("get_external_source_control_snapshot", snapshot)
+}
+
+fn get_external_source_discovery_snapshot(args: &Value) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        workspace_id: Option<String>,
+        workspace_path: Option<String>,
+        #[serde(default)]
+        force_refresh: bool,
+    }
+    let request: Request = parse("get_external_source_discovery_snapshot", request(args))?;
+    let workspace = resolve_workspace_reference(
+        request.workspace_id.as_deref(),
+        request.workspace_path.as_deref(),
+    )?;
+    let snapshot = block_on(
+        openbitfun_core::external_sources::external_source_discovery_snapshot(
+            workspace.as_deref(),
+            request.force_refresh,
+            openbitfun_product_domains::external_sources::ExternalSourceHostCapabilities::local_desktop(),
+        ),
+    )??;
+    to_json("get_external_source_discovery_snapshot", snapshot)
 }
 
 fn agents_available_modes(args: &Value) -> Result<Value, String> {
