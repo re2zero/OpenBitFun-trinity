@@ -348,7 +348,7 @@ gpui-kit = "=0.11.0"
 # working tree as reference) with a git rev pin: the dtk repo settled with its
 # v0.2.0 release and is pushed. The rev below is that release commit; move it
 # with `cargo update -p dtk-gpui` after bumping `rev`.
-dtk-gpui = { git = "https://github.com/re2zero/dtk-gpui.git", rev = "d44d44044c53a112191a5d2f9edc906d99e3f512" }
+dtk-gpui = { git = "https://github.com/re2zero/dtk-gpui.git", rev = "142aea8b3b52d7f034335306f42623fa642cb9aa" }
 # r7-webview T1: the web-host train dtk-gpui's webview crate rides (its
 # workspace.dependencies pin the same gpui-webview 0.11.0 / lb-wry 0.53.3
 # resolved versions), so the workspace keeps one gpui-pre/wry graph;

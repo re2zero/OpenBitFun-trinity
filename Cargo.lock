@@ -1666,7 +1666,7 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "serde",
  "termcolor",
- "unicode-width 0.2.0",
+ "unicode-width 0.1.14",
 ]
 
 [[package]]
@@ -2730,7 +2730,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
- "libloading 0.8.9",
+ "libloading 0.7.4",
 ]
 
 [[package]]
@@ -2831,7 +2831,7 @@ checksum = "fd8e701084c37e7ef62d3f9e453b618130cbc0ef3573847785952a3ac3f746bf"
 [[package]]
 name = "dtk-gpui"
 version = "0.2.0"
-source = "git+https://github.com/re2zero/dtk-gpui.git?rev=d44d44044c53a112191a5d2f9edc906d99e3f512#d44d44044c53a112191a5d2f9edc906d99e3f512"
+source = "git+https://github.com/re2zero/dtk-gpui.git?rev=142aea8b3b52d7f034335306f42623fa642cb9aa#142aea8b3b52d7f034335306f42623fa642cb9aa"
 dependencies = [
  "gpui-kit",
  "icons",
@@ -5831,7 +5831,7 @@ dependencies = [
 [[package]]
 name = "icons"
 version = "0.2.0"
-source = "git+https://github.com/re2zero/dtk-gpui.git?rev=d44d44044c53a112191a5d2f9edc906d99e3f512#d44d44044c53a112191a5d2f9edc906d99e3f512"
+source = "git+https://github.com/re2zero/dtk-gpui.git?rev=142aea8b3b52d7f034335306f42623fa642cb9aa#142aea8b3b52d7f034335306f42623fa642cb9aa"
 dependencies = [
  "gpui-kit",
  "image 0.25.10",
@@ -8062,7 +8062,7 @@ version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51e219e79014df21a225b1860a479e2dcd7cbd9130f4defd4bd0e191ea31d67d"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.21.7",
  "chrono",
  "getrandom 0.2.17",
  "http",
@@ -12733,7 +12733,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8050abb251097357e24aff63ba2c52a6309ecb7d23a5474023df960a02694d8"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.21.7",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -13093,7 +13093,7 @@ version = "3.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32824fab5e16e6c4d86dc1ba84489390419a39f97699852b66480bb87d297ed8"
 dependencies = [
- "dirs 6.0.0",
+ "dirs 4.0.0",
 ]
 
 [[package]]
@@ -14509,7 +14509,7 @@ dependencies = [
  "serde_with",
  "swift-rs",
  "thiserror 2.0.19",
- "toml 1.1.4+spec-1.1.0",
+ "toml 0.9.12+spec-1.1.0",
  "url",
  "urlpattern",
  "uuid",
@@ -14632,7 +14632,7 @@ dependencies = [
 [[package]]
 name = "theme"
 version = "0.2.0"
-source = "git+https://github.com/re2zero/dtk-gpui.git?rev=d44d44044c53a112191a5d2f9edc906d99e3f512#d44d44044c53a112191a5d2f9edc906d99e3f512"
+source = "git+https://github.com/re2zero/dtk-gpui.git?rev=142aea8b3b52d7f034335306f42623fa642cb9aa#142aea8b3b52d7f034335306f42623fa642cb9aa"
 dependencies = [
  "gpui-kit",
  "log",
@@ -16264,7 +16264,7 @@ dependencies = [
 [[package]]
 name = "webview"
 version = "0.2.0"
-source = "git+https://github.com/re2zero/dtk-gpui.git?rev=d44d44044c53a112191a5d2f9edc906d99e3f512#d44d44044c53a112191a5d2f9edc906d99e3f512"
+source = "git+https://github.com/re2zero/dtk-gpui.git?rev=142aea8b3b52d7f034335306f42623fa642cb9aa#142aea8b3b52d7f034335306f42623fa642cb9aa"
 dependencies = [
  "gdkx11",
  "gpui-kit",
@@ -16522,7 +16522,7 @@ checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 [[package]]
 name = "widgets"
 version = "0.2.0"
-source = "git+https://github.com/re2zero/dtk-gpui.git?rev=d44d44044c53a112191a5d2f9edc906d99e3f512#d44d44044c53a112191a5d2f9edc906d99e3f512"
+source = "git+https://github.com/re2zero/dtk-gpui.git?rev=142aea8b3b52d7f034335306f42623fa642cb9aa#142aea8b3b52d7f034335306f42623fa642cb9aa"
 dependencies = [
  "dirs 6.0.0",
  "gpui-kit",
