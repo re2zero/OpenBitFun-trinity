@@ -1,15 +1,34 @@
 #!/usr/bin/env node
-// Packages the GPUI shell as a standalone binary, a portable tar.gz archive,
-// and a Debian package.
+// Packages the GPUI webview host as a standalone binary, a portable tar.gz
+// archive, and a Debian package.
 //
-// The shell has no webview assets and embeds its icon set at compile time, so
-// the release artifact is a single executable: everything here stages files
-// around that one binary. The tar.gz mirrors the CLI release archive shape
-// (`<name>-<version>-<target>.tar.gz` plus a `.sha256`), which is the payload a
-// future self-update feed consumes.
+// r7-webview T22: the product binary mounts the DtkWebView face, so the release
+// artifact is the executable plus the built `dist-gpui-host/` bundle the web
+// face serves over `dtkasset://` (and `worker_host.js` for MiniApp workers).
+// The binary is built with `--features webview`; without the feature it only
+// opens an explicit unsupported-build notice. The tar.gz mirrors the CLI
+// release archive shape (`<name>-<version>-<target>.tar.gz` plus a `.sha256`),
+// which is the payload a future self-update feed consumes.
+//
+// Staged layouts match the runtime resolvers in the app, not new conventions:
+// - archive: `<stage>/dist-gpui-host/` and `<stage>/resources/worker_host.js`
+//   (exe-adjacent candidates in `web_host/assets.rs` and `miniapp.rs`)
+// - deb: `/usr/share/openbitfun/dist-gpui-host/` (exe `../../share/openbitfun`)
+//   and `/usr/share/openbitfun-app/resources/worker_host.js` (`../share/<bin>`)
 
 import { createHash } from 'node:crypto';
-import { appendFileSync, chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  chmodSync,
+  copyFileSync,
+  cpSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
@@ -19,6 +38,12 @@ import { resolveProductDefinition } from './product-customization/resolver.mjs';
 const ROOT = resolve(import.meta.dirname, '..');
 export const BIN_NAME = 'openbitfun-app';
 export const PACKAGE_NAME = 'openbitfun-app';
+/** Directory name the runtime resolver probes next to the executable. */
+export const WEBUI_DIST_DIR_NAME = 'dist-gpui-host';
+/** The desktop tree owns the MiniApp JS worker host; the gpui host ships it too. */
+export const WORKER_HOST_RELATIVE = 'src/apps/desktop/resources/worker_host.js';
+/** The product face lives behind this cargo feature (`openbitfun-app/webview`). */
+export const WEBVIEW_FEATURE = 'webview';
 const ICON_SIZES = [16, 32, 48, 64, 128, 256];
 // `dpkg-shlibdeps` only sees DT_NEEDED. Verified against a running release
 // binary (`/proc/<pid>/maps`): the wgpu Vulkan backend loads the loader at
@@ -43,6 +68,19 @@ export function workspaceVersion(root = ROOT) {
 /** Debian versions cannot carry SemVer pre-release dashes. */
 export function debianVersion(version) {
   return version.replace(/-/g, '~');
+}
+
+/**
+ * Cargo reserves `debug` as a profile name ("profile name `debug` is
+ * reserved"), so the CLI keeps `--profile debug` but cargo receives `dev`.
+ */
+export function cargoProfileName(profile) {
+  return profile === 'debug' ? 'dev' : profile;
+}
+
+/** Output directory under `target/` for a profile (`dev`/`debug` share `debug`). */
+export function profileOutputDir(profile) {
+  return profile === 'dev' || profile === 'debug' ? 'debug' : profile;
 }
 
 export function debianArchitecture(target) {
@@ -98,6 +136,63 @@ export function resolveTargetPath(root, target, relative) {
   return target === hostTargetTriple()
     ? resolve(root, 'target', relative)
     : resolve(root, 'target', target, relative);
+}
+
+/**
+ * Resolve the built web face bundle. An explicit `--webui-dist` wins, then the
+ * same env override the runtime honors, then the repository-root build output
+ * (`pnpm run build:gpui-host`). A package without the bundle would only open
+ * the unsupported-build notice, so a miss is an error instead of a silently
+ * degraded artifact.
+ */
+export function resolveWebUiDist({ explicit = null, root = ROOT, env = process.env } = {}) {
+  const candidates = [];
+  if (explicit?.trim()) {
+    candidates.push(resolve(root, explicit.trim()));
+  } else {
+    const fromEnv = env.OPENBITFUN_GPUI_WEBUI_DIST?.trim();
+    if (fromEnv) candidates.push(resolve(root, fromEnv));
+    candidates.push(join(root, WEBUI_DIST_DIR_NAME));
+  }
+  const found = candidates.find(dir => statSync(join(dir, 'index.html'), { throwIfNoEntry: false })?.isFile());
+  if (!found) {
+    throw new Error(
+      `Web UI dist not found (expected index.html under ${candidates.join(', ')}); ` +
+        'run `pnpm run build:gpui-host` or pass --webui-dist',
+    );
+  }
+  return found;
+}
+
+/** `null` when the checkout has no worker host; the MiniApp worker then degrades at runtime. */
+export function resolveWorkerHost(root = ROOT) {
+  const file = join(root, WORKER_HOST_RELATIVE);
+  return statSync(file, { throwIfNoEntry: false })?.isFile() ? file : null;
+}
+
+function stageWebUiBundle({ webUiDist, workerHost, distRoot, resourcesRoot }) {
+  if (!webUiDist) {
+    throw new Error('A web UI dist is required; the packaged binary would only show an unsupported-build notice');
+  }
+  const stagedDist = join(distRoot, WEBUI_DIST_DIR_NAME);
+  rmSync(stagedDist, { recursive: true, force: true });
+  mkdirSync(dirname(stagedDist), { recursive: true });
+  cpSync(webUiDist, stagedDist, { recursive: true });
+  if (workerHost) {
+    mkdirSync(resourcesRoot, { recursive: true });
+    copyFileSync(workerHost, join(resourcesRoot, 'worker_host.js'));
+  }
+  return stagedDist;
+}
+
+function directorySizeBytes(dir) {
+  let total = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const entryPath = join(dir, entry.name);
+    if (entry.isDirectory()) total += directorySizeBytes(entryPath);
+    else if (entry.isFile()) total += statSync(entryPath).size;
+  }
+  return total;
 }
 
 function run(command, args, options = {}) {
@@ -159,7 +254,7 @@ function stageIcons(stagingRoot) {
   }
 }
 
-export function createDeb({ binary, version, target, outputDir, stagingRoot }) {
+export function createDeb({ binary, version, target, outputDir, stagingRoot, webUiDist, workerHost = null }) {
   const architecture = debianArchitecture(target);
   const tree = join(stagingRoot, `${PACKAGE_NAME}_${debianVersion(version)}_${architecture}`);
   rmSync(tree, { recursive: true, force: true });
@@ -173,6 +268,12 @@ export function createDeb({ binary, version, target, outputDir, stagingRoot }) {
   writeFileSync(join(tree, 'usr/share/applications', `${PACKAGE_NAME}.desktop`), desktopEntry(), 'utf8');
   stageIcons(tree);
 
+  // Runtime resolvers: `../../share/openbitfun/dist-gpui-host` from usr/bin, and
+  // `../share/<exe>/resources/worker_host.js` for the MiniApp worker host.
+  const distRoot = join(tree, 'usr/share/openbitfun');
+  const resourcesRoot = join(tree, 'usr/share', BIN_NAME, 'resources');
+  stageWebUiBundle({ webUiDist, workerHost, distRoot, resourcesRoot });
+
   mkdirSync(join(tree, 'usr/share/doc', PACKAGE_NAME), { recursive: true });
   const license = resolve(ROOT, 'LICENSE');
   if (statSync(license, { throwIfNoEntry: false })) {
@@ -180,7 +281,7 @@ export function createDeb({ binary, version, target, outputDir, stagingRoot }) {
   }
 
   const depends = [...(shlibDepends(installedBinary, { stagingRoot }) ?? SHLIBS_FALLBACK), ...RUNTIME_DEPENDS];
-  const installedSizeKb = Math.ceil(statSync(installedBinary).size / 1024);
+  const installedSizeKb = Math.ceil(directorySizeBytes(tree) / 1024);
   mkdirSync(join(tree, 'DEBIAN'), { recursive: true });
   writeFileSync(
     join(tree, 'DEBIAN/control'),
@@ -194,7 +295,7 @@ export function createDeb({ binary, version, target, outputDir, stagingRoot }) {
   return { debPath, tree, architecture, depends, recommends: RUNTIME_RECOMMENDS };
 }
 
-export function createArchive({ binary, version, target, outputDir, stagingRoot }) {
+export function createArchive({ binary, version, target, outputDir, stagingRoot, webUiDist, workerHost = null }) {
   const stageName = `${PACKAGE_NAME}-${version}-${target}`;
   const stageDir = join(stagingRoot, stageName);
   rmSync(stageDir, { recursive: true, force: true });
@@ -202,6 +303,14 @@ export function createArchive({ binary, version, target, outputDir, stagingRoot 
   const stagedBinary = join(stageDir, BIN_NAME);
   copyFileSync(binary, stagedBinary);
   chmodSync(stagedBinary, 0o755);
+  // Exe-adjacent layout: `<stage>/dist-gpui-host/` for the web face and
+  // `<stage>/resources/worker_host.js` for the MiniApp worker host.
+  stageWebUiBundle({
+    webUiDist,
+    workerHost,
+    distRoot: stageDir,
+    resourcesRoot: join(stageDir, 'resources'),
+  });
   for (const file of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) {
     const source = resolve(ROOT, file);
     if (statSync(source, { throwIfNoEntry: false })) copyFileSync(source, join(stageDir, file));
@@ -212,6 +321,18 @@ export function createArchive({ binary, version, target, outputDir, stagingRoot 
   const archivePath = join(outputDir, `${stageName}.tar.gz`);
   rmSync(archivePath, { force: true });
   run('tar', ['-C', stagingRoot, '-czf', archivePath, stageName]);
+  const listing = capture('tar', ['-tzf', archivePath]);
+  if (listing.status !== 0) throw new Error(`tar -tzf failed for ${archivePath}`);
+  const entries = listing.stdout.split('\n');
+  for (const required of [
+    `${stageName}/${BIN_NAME}`,
+    `${stageName}/${WEBUI_DIST_DIR_NAME}/index.html`,
+    ...(workerHost ? [`${stageName}/resources/worker_host.js`] : []),
+  ]) {
+    if (!entries.includes(required)) {
+      throw new Error(`Archive is missing ${required}`);
+    }
+  }
   writeFileSync(`${archivePath}.sha256`, `${sha256File(archivePath)}  ${stageName}.tar.gz\n`, 'utf8');
   return { archivePath, stageDir };
 }
@@ -225,7 +346,7 @@ function verifyBinary(binary, version) {
   return text;
 }
 
-function verifyDeb(debPath, version, workRoot) {
+function verifyDeb(debPath, version, workRoot, { workerHost = false } = {}) {
   const info = capture('dpkg-deb', ['-I', debPath]);
   if (info.status !== 0 || !info.stdout.includes(`Version: ${debianVersion(version)}`)) {
     throw new Error(`dpkg-deb -I did not report the packaged version for ${debPath}`);
@@ -235,6 +356,8 @@ function verifyDeb(debPath, version, workRoot) {
     `./usr/bin/${BIN_NAME}`,
     `./usr/share/applications/${PACKAGE_NAME}.desktop`,
     './usr/share/icons/hicolor/256x256/apps/',
+    `./usr/share/openbitfun/${WEBUI_DIST_DIR_NAME}/index.html`,
+    ...(workerHost ? [`./usr/share/${BIN_NAME}/resources/worker_host.js`] : []),
   ]) {
     if (!listing.stdout.includes(required)) {
       throw new Error(`Debian package is missing ${required}`);
@@ -249,7 +372,14 @@ function verifyDeb(debPath, version, workRoot) {
 }
 
 function parseArgs(argv) {
-  const options = { build: true, target: null, outputDir: null, productConfig: null, profile: 'release' };
+  const options = {
+    build: true,
+    target: null,
+    outputDir: null,
+    productConfig: null,
+    profile: 'release',
+    webUiDist: null,
+  };
   const forwarded = [];
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -260,6 +390,8 @@ function parseArgs(argv) {
     else if (arg.startsWith('--output=')) options.outputDir = arg.slice('--output='.length);
     else if (arg === '--profile') options.profile = argv[++index];
     else if (arg.startsWith('--profile=')) options.profile = arg.slice('--profile='.length);
+    else if (arg === '--webui-dist') options.webUiDist = argv[++index];
+    else if (arg.startsWith('--webui-dist=')) options.webUiDist = arg.slice('--webui-dist='.length);
     else forwarded.push(arg);
   }
   const extracted = extractProductConfigArg(forwarded);
@@ -312,27 +444,55 @@ function main() {
     console.log(`[gpui-package] profile: ${profile}`);
   }
   if (options.build) {
+    // The web face bundle is a runtime input, so build it from this checkout:
+    // a package must never carry a stale or missing dist. `--no-build` packages
+    // artifacts the caller already prepared (CI runs the same two steps).
+    console.log('[gpui-package] building the web face bundle (prebuild:web + build:gpui-host)');
+    run('pnpm', ['run', 'prebuild:web'], { cwd: ROOT, shell: process.platform === 'win32' });
+    run('pnpm', ['run', 'build:gpui-host'], { cwd: ROOT, shell: process.platform === 'win32' });
+
+    const cargoProfile = cargoProfileName(profile);
     const cargoArgs =
-      profile === 'release'
+      cargoProfile === 'release'
         ? ['build', '--release', '-p', PACKAGE_NAME]
-        : ['build', '--profile', profile, '-p', PACKAGE_NAME];
+        : ['build', '--profile', cargoProfile, '-p', PACKAGE_NAME];
+    // Without the feature the binary only opens an explicit unsupported-build
+    // notice; the product face is the webview mount, so every package carries it.
+    cargoArgs.push('--features', WEBVIEW_FEATURE);
     if (target !== hostTargetTriple()) cargoArgs.push('--target', target);
     run('cargo', cargoArgs, { cwd: ROOT });
+  }
+
+  const webUiDist = resolveWebUiDist({ explicit: options.webUiDist });
+  console.log(`[gpui-package] web face dist: ${webUiDist}`);
+  const workerHost = resolveWorkerHost();
+  if (workerHost) {
+    console.log(`[gpui-package] worker host: ${workerHost}`);
+  } else {
+    console.warn('[gpui-package] worker_host.js not found; packaged MiniApp workers will not start');
   }
 
   // An explicit --target means the caller built with `cargo --target`, which
   // writes under target/<triple>/ even when that triple is the host's, so the
   // host shortcut in resolveTargetPath would look in the wrong directory.
   const binary = options.target
-    ? resolve(ROOT, 'target', target, profile, BIN_NAME)
-    : resolveTargetPath(ROOT, target, join(profile, BIN_NAME));
+    ? resolve(ROOT, 'target', target, profileOutputDir(profile), BIN_NAME)
+    : resolveTargetPath(ROOT, target, join(profileOutputDir(profile), BIN_NAME));
   if (!statSync(binary, { throwIfNoEntry: false })) {
     throw new Error(`Release binary not found at ${binary}; run without --no-build first`);
   }
   const reported = verifyBinary(binary, version);
   console.log(`[gpui-package] binary reports: ${reported}`);
 
-  const { archivePath, stageDir } = createArchive({ binary, version, target, outputDir, stagingRoot: workRoot });
+  const { archivePath, stageDir } = createArchive({
+    binary,
+    version,
+    target,
+    outputDir,
+    stagingRoot: workRoot,
+    webUiDist,
+    workerHost,
+  });
   console.log(`[gpui-package] archive: ${archivePath} (${statSync(archivePath).size} bytes)`);
 
   if (process.env.GITHUB_OUTPUT?.trim()) {
@@ -344,8 +504,8 @@ function main() {
 
   let deb = null;
   if (process.platform === 'linux') {
-    deb = createDeb({ binary, version, target, outputDir, stagingRoot: workRoot });
-    const unpackedReport = verifyDeb(deb.debPath, version, workRoot);
+    deb = createDeb({ binary, version, target, outputDir, stagingRoot: workRoot, webUiDist, workerHost });
+    const unpackedReport = verifyDeb(deb.debPath, version, workRoot, { workerHost: Boolean(workerHost) });
     console.log(`[gpui-package] deb: ${deb.debPath} (${statSync(deb.debPath).size} bytes)`);
     console.log(`[gpui-package] depends: ${deb.depends.join(', ')}`);
     console.log(`[gpui-package] unpacked binary reports: ${unpackedReport}`);

@@ -85,6 +85,12 @@ jobs:
           node-version-file: package.json
           package-manager-cache: false
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
       - name: Resolve Bun executable cache
         id: bun-cache-target
         shell: bash
@@ -146,6 +152,8 @@ jobs:
             libunwind-dev \
             libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
             libtesseract-dev \
             libleptonica-dev \
             pkg-config \
@@ -192,12 +200,17 @@ jobs:
           # which then fall back to checksum-only.
           OPENBITFUN_RELEASE_PUBKEY: ${{ secrets.release_pubkey }}
         run: |
+          # r7-webview T22: the GPUI host's product face is the DtkWebView
+          # mount; without the `webview` feature the packaged binary only opens
+          # an unsupported-build notice. The feature is qualified because the
+          # invocation selects several packages.
           cargo build --locked --release \
             --target ${{ matrix.platform.target }} \
             -p openbitfun-cli \
             -p openbitfun-relay-server \
             -p openbitfun-app \
-            --bins
+            --bins \
+            --features openbitfun-app/webview
 
       # A binary above this floor cannot start on older distributions, and the
       # relay one-click deploy installs it into a Debian runtime image. Catch it
@@ -236,6 +249,17 @@ jobs:
       # The manifest (and therefore the feed the updater reads) requires
       # `openbitfun-app-<version>-<target>.tar.gz` next to the CLI and
       # Relay archives; this step produces exactly that name.
+      - name: Build GPUI web face bundle
+        shell: bash
+        run: |
+          # gpui-package runs with --no-build below, so the runtime bundle the
+          # binary serves over dtkasset:// must exist first. prebuild:web
+          # supplies the generated public assets (monaco, brand) the vite build
+          # copies in; the output lands in <repo>/dist-gpui-host, which is the
+          # packaging default and the exe-adjacent name staged into the archive.
+          pnpm run prebuild:web
+          pnpm run build:gpui-host
+
       - name: Package GPUI Shell
         id: gpui-stage
         shell: bash

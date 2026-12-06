@@ -8,7 +8,13 @@
 //!    override, must contain `index.html`.
 //! 3. Conventional locations next to the executable and the working
 //!    directory, must contain `index.html` (the root `pnpm run build:gpui-host`
-//!    lands there during development).
+//!    lands there during development):
+//!    - `<exe_dir>/dist-gpui-host` — portable archive layout
+//!    - `<exe_dir>/../share/openbitfun/dist-gpui-host` — FHS layout
+//!      (`/usr/bin` + `/usr/share`, the Debian package)
+//!    - `<exe_dir>/../../share/openbitfun/dist-gpui-host` — lib-style layout
+//!      (`<prefix>/lib/<name>/<exe>`)
+//!    - `<cwd>/dist-gpui-host`
 //!
 //! No source, no face: the caller degrades loudly instead of guessing.
 
@@ -28,22 +34,11 @@ const DIST_DIR_NAME: &str = "dist-gpui-host";
 pub fn resolve() -> Option<WebUiSource> {
     let dev_url = std::env::var("OPENBITFUN_GPUI_WEBUI_DEV_URL").ok();
     let dist_override = std::env::var("OPENBITFUN_GPUI_WEBUI_DIST").ok();
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = std::env::current_exe()
+    let exe_dir = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
-    {
-        candidates.push(dir);
-    }
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("../../share/openbitfun")))
-    {
-        candidates.push(dir);
-    }
-    if let Ok(dir) = std::env::current_dir() {
-        candidates.push(dir);
-    }
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    let candidates = candidate_dirs(exe_dir.as_deref(), cwd.as_deref());
     let source = pick_source(dev_url.as_deref(), dist_override.as_deref(), &candidates);
     match &source {
         Some(WebUiSource::DevUrl(url)) => tracing::info!("web face dev url: {url}"),
@@ -51,6 +46,24 @@ pub fn resolve() -> Option<WebUiSource> {
         None => tracing::info!("no web face source resolved; web face unavailable"),
     }
     source
+}
+
+/// Filesystem candidates in probe order (pure, so the packaged layouts stay
+/// covered by unit tests).
+fn candidate_dirs(exe_dir: Option<&Path>, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = exe_dir {
+        // Portable archive: the bundle sits beside the executable.
+        candidates.push(dir.to_path_buf());
+        // FHS: /usr/bin next to /usr/share/openbitfun (the Debian package).
+        candidates.push(dir.join("../share/openbitfun"));
+        // lib-style: <prefix>/lib/<name>/<exe> next to <prefix>/share/openbitfun.
+        candidates.push(dir.join("../../share/openbitfun"));
+    }
+    if let Some(dir) = cwd {
+        candidates.push(dir.to_path_buf());
+    }
+    candidates
 }
 
 /// Pure resolution core (unit-testable): `Some` dev url wins, then a dist
@@ -143,5 +156,41 @@ mod tests {
     fn empty_candidates_resolve_to_none() {
         assert_eq!(pick_source(None, None, &[]), None);
         assert_eq!(pick_source(Some("  "), Some(""), &[]), None);
+    }
+
+    #[test]
+    fn candidate_dirs_order_exe_then_fhs_then_lib_then_cwd() {
+        let exe = PathBuf::from("/opt/app/bin");
+        let cwd = PathBuf::from("/work");
+        assert_eq!(
+            candidate_dirs(Some(&exe), Some(&cwd)),
+            vec![
+                PathBuf::from("/opt/app/bin"),
+                PathBuf::from("/opt/app/bin/../share/openbitfun"),
+                PathBuf::from("/opt/app/bin/../../share/openbitfun"),
+                PathBuf::from("/work"),
+            ]
+        );
+    }
+
+    #[test]
+    fn deb_layout_resolves_usr_share_before_cwd() {
+        // Simulate the Debian layout: usr/bin/openbitfun-app plus
+        // usr/share/openbitfun/dist-gpui-host, with a cwd that has no dist.
+        let tmp = std::env::temp_dir().join("webhost-deb-layout");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bin = tmp.join("usr/bin");
+        let cwd = tmp.join("cwd");
+        std::fs::create_dir_all(&bin).expect("create bin");
+        std::fs::create_dir_all(&cwd).expect("create cwd");
+        let dist = bin.join("../share/openbitfun").join(DIST_DIR_NAME);
+        std::fs::create_dir_all(&dist).expect("create dist");
+        std::fs::write(dist.join("index.html"), b"<!doctype html>").expect("write entry");
+
+        let candidates = candidate_dirs(Some(&bin), Some(&cwd));
+        assert_eq!(
+            pick_source(None, None, &candidates),
+            Some(WebUiSource::Dist(dist))
+        );
     }
 }
