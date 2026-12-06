@@ -80,7 +80,7 @@
     "lint:rs:installer": "cargo clippy --manifest-path OpenBitFun-Installer/src-tauri/Cargo.toml --all-targets",
     "lint:rs:all": "pnpm run lint:rs && pnpm run lint:rs:desktop && pnpm run lint:rs:installer",
     "prebuild": "pnpm run prebuild:web",
-    "prebuild:web": "pnpm run copy-assets --silent && pnpm run generate-all --silent",
+    "prebuild:web": "pnpm --dir design-system run build:packages && pnpm run copy-assets --silent && pnpm run generate-all --silent",
     "type-check:web": "pnpm --dir src/web-ui run type-check",
     "build": "pnpm run build:web",
     "verify:monaco-assets": "node scripts/verify-monaco-assets.cjs",

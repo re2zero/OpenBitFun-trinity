@@ -253,10 +253,12 @@ jobs:
         shell: bash
         run: |
           # gpui-package runs with --no-build below, so the runtime bundle the
-          # binary serves over dtkasset:// must exist first. prebuild:web
-          # supplies the generated public assets (monaco, brand) the vite build
-          # copies in; the output lands in <repo>/dist-gpui-host, which is the
-          # packaging default and the exe-adjacent name staged into the archive.
+          # binary serves over dtkasset:// must exist first. prebuild:web builds
+          # the design-system packages (their `dist` exports are gitignored, so
+          # a clean checkout has none) and supplies the generated public assets
+          # (monaco, brand) the vite build copies in; the output lands in
+          # <repo>/dist-gpui-host, which is the packaging default and the
+          # exe-adjacent name staged into the archive.
           pnpm run prebuild:web
           pnpm run build:gpui-host
 
