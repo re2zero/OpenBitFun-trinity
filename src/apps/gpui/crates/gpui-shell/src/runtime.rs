@@ -6164,9 +6164,99 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
         }
         // The Agent-facing surface host (desktop `miniapp_web_host` parity).
         crate::web_host::miniapp_surface::install();
-        let ssh_slot = Arc::new(tokio::sync::RwLock::new(
-            None::<openbitfun_core::service::remote_ssh::SSHConnectionManager>,
+        // r7-webview T20: the SSH remote-workspace stack. Same construction the
+        // desktop AppState performs, so both hosts share one transport and one
+        // saved-connection store; the slots feed the session runtime (remote
+        // agent turns), the files/git/skills domains, and the SSH command
+        // domain wired below.
+        let ssh_data_dir = if openbitfun_product_commands::state::e2e_storage_guard_enabled() {
+            path_manager.user_data_dir().join("ssh")
+        } else {
+            dirs::data_local_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                .join("OpenBitFun")
+                .join("ssh")
+        };
+        let ssh_manager =
+            openbitfun_core::service::remote_ssh::SSHConnectionManager::new(ssh_data_dir.clone());
+        if let Err(error) = ssh_manager.load_saved_connections().await {
+            tracing::error!("Failed to load saved SSH connections: {}", error);
+        }
+        if let Err(error) = ssh_manager.load_known_hosts().await {
+            tracing::error!("Failed to load known SSH hosts: {}", error);
+        }
+        let remote_workspace_slot = Arc::new(tokio::sync::RwLock::new(
+            None::<openbitfun_product_commands::state::RemoteWorkspace>,
         ));
+        // Restore the persisted remote-workspace pointer for the reconnect flow
+        // (desktop AppState::new parity). Startup never prunes a record: a
+        // temporarily unreachable host keeps its saved workspace.
+        match ssh_manager.load_remote_workspace().await {
+            Ok(_) => {
+                let workspaces = ssh_manager.get_remote_workspaces().await;
+                if let Some(first) = workspaces.first() {
+                    tracing::info!("Loaded {} persisted remote workspace(s)", workspaces.len());
+                    *remote_workspace_slot.write().await =
+                        Some(openbitfun_product_commands::state::RemoteWorkspace {
+                            connection_id: first.connection_id.clone(),
+                            remote_path: first.remote_path.clone(),
+                            connection_name: first.connection_name.clone(),
+                            ssh_host: first.ssh_host.clone(),
+                        });
+                }
+            }
+            Err(error) => {
+                tracing::warn!("Failed to load persisted remote workspaces: {}", error)
+            }
+        }
+        let ssh_manager = Arc::new(ssh_manager);
+        let ssh_slot: openbitfun_product_commands::commands::remote_workspace::SshManagerSlot =
+            Arc::new(tokio::sync::RwLock::new(Some((*ssh_manager).clone())));
+        let remote_files_slot = Arc::new(tokio::sync::RwLock::new(Some(
+            openbitfun_core::service::remote_ssh::RemoteFileService::new(Arc::new(
+                tokio::sync::RwLock::new(Some((*ssh_manager).clone())),
+            )),
+        )));
+        let remote_terminals_slot = Arc::new(tokio::sync::RwLock::new(Some(
+            openbitfun_core::service::remote_ssh::RemoteTerminalManager::new(
+                (*ssh_manager).clone(),
+            ),
+        )));
+        let port_forwards = openbitfun_core::service::remote_ssh::global_port_forward_manager();
+        port_forwards.set_ssh_manager((*ssh_manager).clone()).await;
+        let remote_workspace_services = openbitfun_product_commands::commands::remote_workspace::RemoteWorkspaceCommandServices::new(
+            openbitfun_product_commands::commands::remote_workspace::RemoteWorkspaceStore {
+                ssh: ssh_slot.clone(),
+                remote_files: remote_files_slot.clone(),
+                remote_terminals: remote_terminals_slot.clone(),
+                current: remote_workspace_slot,
+            },
+            port_forwards,
+            openbitfun_product_commands::commands::remote_workspace::new_transfer_registry(),
+        )
+        .with_transfer_events(Arc::new(
+            crate::web_host::remote_workspace_commands::WebTransferEventSink,
+        ));
+        // Register the shared SSH/file/terminal services up-front: a remote
+        // workspace record opened from the catalog resolves its file and
+        // terminal lookups before an explicit `remote_open_workspace` call.
+        if let Err(error) = remote_workspace_services
+            .register_remote_workspace_services()
+            .await
+        {
+            tracing::warn!("Failed to register remote workspace services: {error}");
+        }
+        if !crate::web_host::remote_workspace_commands::install(remote_workspace_services) {
+            tracing::warn!("SSH remote services installed twice; keeping the first");
+        }
+        let dispatch_services =
+            openbitfun_product_commands::commands::dispatch::DispatchCommandServices::new(
+                ssh_slot.clone(),
+                path_manager.clone(),
+            );
+        if !crate::web_host::dispatch_commands::install(dispatch_services) {
+            tracing::warn!("Dispatch services installed twice; keeping the first");
+        }
         let desktop_runtime = openbitfun_product_commands::runtime::DesktopRuntimeContext::build(
             agentic_system.coordinator.clone(),
             scheduler.clone(),
@@ -6201,9 +6291,10 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
             )
             .with_external_sources(crate::web_host::commands::web_external_sources_hook);
         let skills_services =
-            openbitfun_product_commands::commands::skills::SkillsCommandServices::web_face(
+            openbitfun_product_commands::commands::skills::SkillsCommandServices::new(
                 config_service.clone(),
                 workspace_service.clone(),
+                remote_files_slot.clone(),
             );
         if !crate::web_host::commands::install(crate::web_host::commands::WebCommandContext {
             runtime: Arc::new(desktop_runtime),
@@ -6213,7 +6304,8 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
             files: openbitfun_product_commands::commands::files::FilesCommandServices::web_face(
                 workspace_service.clone(),
                 filesystem_service.clone(),
-            ),
+            )
+            .with_remote_files(remote_files_slot),
             terminal: terminal_state.clone(),
             skills: skills_services,
             agents: agent_services,

@@ -9832,7 +9832,7 @@
       "visibility": "documented",
       "rustPath": "api::ssh_api::ssh_connect",
       "sourceFile": "src/apps/desktop/src/api/ssh_api.rs",
-      "signature": "fn ssh_connect( state: State<'_, AppState>, mut config: SSHConnectionConfig, ) -> Result<SSHConnectionResult, String>",
+      "signature": "fn ssh_connect( state: State<'_, AppState>, config: SSHConnectionConfig, ) -> Result<SSHConnectionResult, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {
@@ -9976,7 +9976,7 @@
       "visibility": "documented",
       "rustPath": "api::ssh_api::ssh_list_docker_containers",
       "sourceFile": "src/apps/desktop/src/api/ssh_api.rs",
-      "signature": "fn ssh_list_docker_containers( state: State<'_, AppState>, mut config: SSHConnectionConfig, ) -> Result<Vec<DockerContainerInfo>, String>",
+      "signature": "fn ssh_list_docker_containers( state: State<'_, AppState>, config: SSHConnectionConfig, ) -> Result<Vec<DockerContainerInfo>, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {
@@ -10104,7 +10104,7 @@
       "visibility": "documented",
       "rustPath": "api::ssh_api::ssh_test_connection",
       "sourceFile": "src/apps/desktop/src/api/ssh_api.rs",
-      "signature": "fn ssh_test_connection( state: State<'_, AppState>, mut config: SSHConnectionConfig, ) -> Result<ConnectionTestReport, String>",
+      "signature": "fn ssh_test_connection( state: State<'_, AppState>, config: SSHConnectionConfig, ) -> Result<ConnectionTestReport, String>",
       "remoteWorkspacePolicy": "WorkspaceAgnostic"
     },
     {

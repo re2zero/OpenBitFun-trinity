@@ -72,6 +72,16 @@ impl FilesCommandServices {
         }
     }
 
+    /// Install the host's remote file service (r7 T20: hosts that do serve
+    /// remote workspaces fill the slot instead of leaving it empty).
+    pub fn with_remote_files(
+        mut self,
+        remote_files: Arc<RwLock<Option<RemoteFileService>>>,
+    ) -> Self {
+        self.remote_files = remote_files;
+        self
+    }
+
     async fn remote_file_service(&self) -> Result<RemoteFileService, String> {
         self.remote_files
             .read()

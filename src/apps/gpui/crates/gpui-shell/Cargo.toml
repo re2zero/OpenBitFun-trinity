@@ -21,6 +21,8 @@ openbitfun-core = { path = "../../../../../src/crates/assembly/core", features =
     "plugin-runtime",
     "opencode-plugin-host",
     "ssh-remote",
+    # r7-webview T20: the detached-dispatch controller (SSH targets).
+    "dispatch-store",
     "tools-pages",
     "tools-basic",
     "tools-git",

@@ -538,6 +538,62 @@ pub async fn prepare_terminal_create_request(
         .map(str::to_owned))
 }
 
+/// One remote PTY session and its output stream.
+pub struct RemoteTerminalSpawn {
+    pub session: SessionResponse,
+    pub output: tokio::sync::broadcast::Receiver<Vec<u8>>,
+}
+
+/// Open one remote PTY session on an established SSH connection.
+///
+/// Shared by every host with a saved-connection manager: the host keeps only
+/// the projection loop that forwards `output` onto its own event surface (the
+/// desktop Tauri bus, the GPUI face hop), using the same `terminal_event` wire
+/// name both already serve for local PTYs.
+pub async fn create_remote_session(
+    manager: &RemoteTerminalManager,
+    connection_id: &str,
+    request: &CreateSessionRequest,
+) -> Result<RemoteTerminalSpawn, String> {
+    let result = manager
+        .create_session(
+            request.session_id.clone(),
+            request.name.clone(),
+            connection_id,
+            request.cols.unwrap_or(80),
+            request.rows.unwrap_or(24),
+            request.working_directory.as_deref(),
+            request.source.as_deref().and_then(parse_session_source),
+        )
+        .await
+        .map_err(|e| format!("Failed to create remote session: {}", e))?;
+
+    let mut session = result.session;
+    manager
+        .set_workspace_id(&session.id, request.workspace_id.clone())
+        .await;
+    session.workspace_id = request.workspace_id.clone();
+
+    let response = SessionResponse {
+        workspace_id: session.workspace_id,
+        id: session.id,
+        name: session.name,
+        shell_type: "Remote".to_string(),
+        cwd: session.cwd.clone(),
+        initial_cwd: Some(session.cwd.clone()),
+        pid: session.pid,
+        status: format!("{:?}", session.status),
+        cols: session.cols,
+        rows: session.rows,
+        connection_id: Some(connection_id.to_string()),
+        source: format_session_source(&session.source),
+    };
+    Ok(RemoteTerminalSpawn {
+        session: response,
+        output: result.output_rx,
+    })
+}
+
 /// Open one local PTY and claim it for its workspace. The remote branch never
 /// reaches here: hosts route [`prepare_terminal_create_request`]'s connection
 /// result through their own SSH surface first.

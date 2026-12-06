@@ -9534,6 +9534,7 @@ dependencies = [
 name = "openbitfun-product-commands"
 version = "1.0.12"
 dependencies = [
+ "anyhow",
  "async-trait",
  "base64 0.22.1",
  "chrono",

@@ -157,15 +157,39 @@ fn activate_host_workspace(root_path: &str) {
     handle.switch_workspace(std::path::PathBuf::from(root_path), sender);
 }
 
-fn reject_remote_workspace(
+/// Apply a workspace selection made in the shared catalog (r7 T20).
+///
+/// A local record binds the shell runtime as before. A remote record registers
+/// the remote workspace pointer (and its services) through the SSH domain and
+/// leaves the shell runtime on its local workspace: the web face routes remote
+/// file/terminal/session commands by workspace id and connection, exactly like
+/// the desktop's remote-workspace flows.
+fn activate_workspace(
     cmd: &str,
     workspace: &openbitfun_product_commands::dto::WorkspaceInfoDto,
 ) -> Result<(), String> {
     if matches!(workspace.workspace_kind, WorkspaceKindDto::Remote) {
-        return Err(format!(
-            "{cmd}: remote workspaces are not supported by this host yet"
-        ));
+        let connection_id = workspace.connection_id.clone().ok_or_else(|| {
+            format!("{cmd}: remote workspace is missing its saved SSH connection id")
+        })?;
+        let services = super::remote_workspace_commands::services().ok_or_else(|| {
+            format!("{cmd}: SSH remote services are not initialized on this host")
+        })?;
+        let remote = openbitfun_product_commands::state::RemoteWorkspace {
+            connection_id,
+            connection_name: workspace
+                .connection_name
+                .clone()
+                .unwrap_or_else(|| workspace.name.clone()),
+            remote_path: openbitfun_core::service::remote_ssh::normalize_remote_workspace_path(
+                &workspace.root_path,
+            ),
+            ssh_host: workspace.ssh_host.clone().unwrap_or_default(),
+        };
+        block_on(services.store.set_remote_workspace(remote))??;
+        return Ok(());
     }
+    activate_host_workspace(&workspace.root_path);
     Ok(())
 }
 
@@ -633,13 +657,12 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         "get_available_modes" => Some(agents_available_modes(args)),
         "get_default_review_team_definition" => Some(agents_review_team_definition()),
         // T16 explicit unsupported surface (visible degradation, not a fake
-        // empty answer): detached dispatch needs the SSH transport this host
-        // does not own yet (M3 T20), account/remote-connect need the relay
-        // host, the update install surface is an M4 release form, and the
-        // diagnostics bundle builder is desktop-only.
+        // empty answer): account/remote-connect need the relay host, the
+        // update install surface is an M4 release form, and the diagnostics
+        // bundle builder is desktop-only. Detached dispatch and the SSH
+        // remote-workspace domain are served by their own T20 modules.
         other
-            if other.starts_with("dispatch_")
-                || other.starts_with("account_")
+            if other.starts_with("account_")
                 || other.starts_with("remote_connect_")
                 || matches!(
                     other,
@@ -1064,19 +1087,83 @@ fn terminal_shutdown_all() -> Result<Value, String> {
 }
 
 /// Creation resolves the workspace target before opening a PTY. A remote
-/// connection needs the host's saved-connection manager (this host owns none),
-/// so it reports the unsupported path instead of spawning a local shell.
+/// connection needs a saved-connection manager; T20 installs the shared SSH
+/// stack, so the remote branch now opens a real remote PTY and forwards its
+/// output on the same `terminal_event` hop local PTYs use.
 fn terminal_create(args: &Value) -> Result<Value, String> {
     let context = require_context()?;
     let mut request: terminal::CreateSessionRequest = parse("terminal_create", request(args))?;
     let remote_connection = block_on(terminal::prepare_terminal_create_request(&mut request))??;
     if let Some(connection_id) = remote_connection {
-        return Err(format!(
-            "Remote terminal sessions are unavailable on this host (connection {connection_id})"
-        ));
+        return create_remote_terminal(context, &connection_id, request);
     }
     let session = block_on(terminal::create_local_session(&context.terminal, request))??;
     to_json("terminal_create", session)
+}
+
+/// Open a remote PTY on an established SSH connection and pump its output onto
+/// the web face hop (desktop `spawn_remote_pty_session` parity).
+fn create_remote_terminal(
+    context: &'static WebCommandContext,
+    connection_id: &str,
+    request: terminal::CreateSessionRequest,
+) -> Result<Value, String> {
+    use openbitfun_product_commands::commands::terminal::TerminalEventSink as _;
+
+    let services = super::remote_workspace_commands::services()
+        .ok_or_else(|| "SSH remote services are not initialized on this host".to_string())?;
+    let spawned = block_on(async {
+        let ssh = services
+            .store
+            .ssh_manager()
+            .await
+            .map_err(|error| error.to_string())?;
+        if !ssh
+            .get_saved_connections()
+            .await
+            .iter()
+            .any(|profile| profile.id == connection_id)
+        {
+            return Err("Remote terminal requires a connection saved on this host".to_string());
+        }
+        // Register the shared services before the first remote PTY: session
+        // probes (`terminal_list`/`get`) resolve through the same global.
+        services.register_remote_workspace_services().await?;
+        let manager = services.remote_terminal_manager().await?;
+        terminal::create_remote_session(&manager, connection_id, &request).await
+    })??;
+
+    let session_id = spawned.session.id.clone();
+    let mut output = spawned.output;
+    context.tokio.spawn(async move {
+        use openbitfun_core::service::terminal::TerminalEvent;
+        let sink = super::event_pump::WebTerminalEventSink;
+        sink.emit(&TerminalEvent::Ready {
+            session_id: session_id.clone(),
+            pid: 0,
+            cwd: String::new(),
+        });
+        loop {
+            match output.recv().await {
+                Ok(data) => {
+                    let text = String::from_utf8_lossy(&data).to_string();
+                    if !sink.emit(&TerminalEvent::Data {
+                        session_id: session_id.clone(),
+                        data: text,
+                    }) {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        sink.emit(&TerminalEvent::Exit {
+            session_id,
+            exit_code: Some(0),
+        });
+    });
+    to_json("terminal_create", spawned.session)
 }
 
 fn startup_state() -> Result<Value, String> {
@@ -1122,8 +1209,7 @@ fn open_workspace(args: &Value) -> Result<Value, String> {
         &context.workspace_service,
         request,
     ))??;
-    reject_remote_workspace("open_workspace", &opened)?;
-    activate_host_workspace(&opened.root_path);
+    activate_workspace("open_workspace", &opened)?;
     to_json("open_workspace", opened)
 }
 
@@ -1139,8 +1225,7 @@ fn set_active_workspace(args: &Value) -> Result<Value, String> {
         &context.workspace_service,
         &request.workspace_id,
     ))??;
-    reject_remote_workspace("set_active_workspace", &active)?;
-    activate_host_workspace(&active.root_path);
+    activate_workspace("set_active_workspace", &active)?;
     to_json("set_active_workspace", active)
 }
 
@@ -2422,10 +2507,9 @@ mod tests {
     fn t16_domains_answer_the_visible_unsupported_path() {
         // Detached dispatch, account/remote-connect and the update installer
         // are handled with a specific error instead of a fake empty answer.
+        // Detached dispatch and the SSH remote-workspace domain left this
+        // table in T20 (their own modules own the command scope).
         for cmd in [
-            "dispatch_submit",
-            "dispatch_query",
-            "dispatch_list_jobs",
             "account_status",
             "account_github_start",
             "remote_connect_status",

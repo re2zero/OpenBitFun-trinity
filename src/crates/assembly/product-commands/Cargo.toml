@@ -46,6 +46,7 @@ openbitfun-core = { path = "../core", features = [
     "decision-model-credentials",
     "web-tools",
     "scheduled-jobs",
+    "dispatch-store",
 ] }
 openbitfun-core-types = { path = "../../contracts/core-types" }
 openbitfun-product-domains = { path = "../../contracts/product-domains" }
@@ -62,7 +63,11 @@ openbitfun-services-integrations = { path = "../../services/services-integration
     "skill-market",
 ] }
 
+# Temporary files back staged transfer downloads (lib code).
+tempfile = { workspace = true }
+
 [dev-dependencies]
+anyhow = { workspace = true }
 openbitfun-core = { path = "../core", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true }

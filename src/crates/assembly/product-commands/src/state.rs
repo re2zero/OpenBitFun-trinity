@@ -12,8 +12,8 @@ use openbitfun_core::agentic::{agents, tools};
 use openbitfun_core::infrastructure::ai::{AIClient, AIClientFactory};
 use openbitfun_core::miniapp::{JsWorkerPool, MiniAppManager};
 use openbitfun_core::service::remote_ssh::{
-    global_port_forward_manager, init_remote_workspace_manager, PortForwardManager,
-    RemoteFileService, RemoteTerminalManager, SSHConnectionManager,
+    global_port_forward_manager, PortForwardManager, RemoteFileService, RemoteTerminalManager,
+    SSHConnectionManager,
 };
 use openbitfun_core::service::{config, filesystem, mcp, search, token_usage, workspace};
 use openbitfun_core::util::errors::*;
@@ -389,35 +389,40 @@ impl AppState {
 
     // SSH Remote connection methods
 
+    /// The remote-workspace slots as the shared command domain reads them
+    /// (r7 T20: the mutation logic lives in
+    /// `commands::remote_workspace::RemoteWorkspaceStore` so the GPUI web host
+    /// serves the same behavior).
+    pub fn remote_workspace_store(
+        &self,
+    ) -> crate::commands::remote_workspace::RemoteWorkspaceStore {
+        crate::commands::remote_workspace::RemoteWorkspaceStore {
+            ssh: self.ssh_manager.clone(),
+            remote_files: self.remote_file_service.clone(),
+            remote_terminals: self.remote_terminal_manager.clone(),
+            current: self.remote_workspace.clone(),
+        }
+    }
+
     /// Get SSH connection manager synchronously (must be called within async context)
     pub async fn get_ssh_manager_async(&self) -> Result<SSHConnectionManager, SSHServiceError> {
-        self.ssh_manager
-            .read()
-            .await
-            .clone()
-            .ok_or(SSHServiceError::ManagerNotInitialized)
+        self.remote_workspace_store().ssh_manager().await
     }
 
     /// Get remote file service synchronously (must be called within async context)
     pub async fn get_remote_file_service_async(
         &self,
     ) -> Result<RemoteFileService, SSHServiceError> {
-        self.remote_file_service
-            .read()
-            .await
-            .clone()
-            .ok_or(SSHServiceError::FileServiceNotInitialized)
+        self.remote_workspace_store().remote_file_service().await
     }
 
     /// Get remote terminal manager synchronously (must be called within async context)
     pub async fn get_remote_terminal_manager_async(
         &self,
     ) -> Result<RemoteTerminalManager, SSHServiceError> {
-        self.remote_terminal_manager
-            .read()
+        self.remote_workspace_store()
+            .remote_terminal_manager()
             .await
-            .clone()
-            .ok_or(SSHServiceError::TerminalManagerNotInitialized)
     }
 
     /// Set current remote workspace
@@ -425,114 +430,30 @@ impl AppState {
         &self,
         workspace: RemoteWorkspace,
     ) -> Result<(), SSHServiceError> {
-        // Update local state
-        *self.remote_workspace.write().await = Some(workspace.clone());
-
-        // Persist to SSHConnectionManager for restoration on restart
-        if let Ok(manager) = self.get_ssh_manager_async().await {
-            let core_workspace = openbitfun_core::service::remote_ssh::RemoteWorkspace {
-                connection_id: workspace.connection_id.clone(),
-                remote_path: workspace.remote_path.clone(),
-                connection_name: workspace.connection_name.clone(),
-                ssh_host: workspace.ssh_host.clone(),
-            };
-            if let Err(e) = manager.set_remote_workspace(core_workspace).await {
-                log::warn!("Failed to persist remote workspace: {}", e);
-            }
-        }
-
-        // Register in the global workspace registry
-        let state_manager = init_remote_workspace_manager();
-
-        // Ensure shared services are set (idempotent if already set)
-        let manager = self.get_ssh_manager_async().await?;
-        let fs = self.get_remote_file_service_async().await?;
-        let terminal = self.get_remote_terminal_manager_async().await?;
-
-        state_manager.set_ssh_manager(manager.clone()).await;
-        state_manager.set_file_service(fs.clone()).await;
-        state_manager.set_terminal_manager(terminal.clone()).await;
-
-        // Register this workspace (does not overwrite other workspaces)
-        log::info!(
-            "register_remote_workspace: connection_id={}, remote_path={}, connection_name={}",
-            workspace.connection_id,
-            workspace.remote_path,
-            workspace.connection_name
-        );
-        state_manager
-            .register_remote_workspace(
-                workspace.remote_path.clone(),
-                workspace.connection_id.clone(),
-                workspace.connection_name.clone(),
-                workspace.ssh_host.clone(),
-            )
-            .await;
-        state_manager
-            .set_active_connection_hint(Some(workspace.connection_id.clone()))
-            .await;
-        log::info!(
-            "Remote workspace registered: {} on {}",
-            workspace.remote_path,
-            workspace.connection_name
-        );
-        Ok(())
+        self.remote_workspace_store()
+            .set_remote_workspace(workspace)
+            .await
     }
 
     /// Get current remote workspace
     pub async fn get_remote_workspace_async(&self) -> Option<RemoteWorkspace> {
-        self.remote_workspace.read().await.clone()
+        self.remote_workspace_store().get_remote_workspace().await
     }
 
     /// Remove one remote workspace from persistence + registry (`connection_id` + `remote_path`).
     pub async fn unregister_remote_workspace_entry(&self, connection_id: &str, remote_path: &str) {
-        let rp = openbitfun_core::service::remote_ssh::normalize_remote_workspace_path(remote_path);
-        if let Ok(manager) = self.get_ssh_manager_async().await {
-            if let Err(e) = manager.remove_remote_workspace(connection_id, &rp).await {
-                log::warn!("Failed to remove persisted remote workspace: {}", e);
-            }
-        }
-        if let Some(state_manager) =
-            openbitfun_core::service::remote_ssh::get_remote_workspace_manager()
-        {
-            state_manager
-                .unregister_remote_workspace(connection_id, &rp)
-                .await;
-        }
-        let mut slot = self.remote_workspace.write().await;
-        let clear_slot = slot
-            .as_ref()
-            .map(|w| {
-                w.connection_id == connection_id
-                    && openbitfun_core::service::remote_ssh::normalize_remote_workspace_path(
-                        &w.remote_path,
-                    ) == rp
-            })
-            .unwrap_or(false);
-        if clear_slot {
-            *slot = None;
-            if let Some(m) = openbitfun_core::service::remote_ssh::get_remote_workspace_manager() {
-                m.set_active_connection_hint(None).await;
-            }
-        }
-        log::info!(
-            "Remote workspace entry removed: connection_id={}, remote_path={}",
-            connection_id,
-            rp
-        );
+        self.remote_workspace_store()
+            .unregister_remote_workspace_entry(connection_id, remote_path)
+            .await;
     }
 
     /// Clear current remote pointer and remove its persisted/registry entry (legacy SSH "close").
     pub async fn clear_remote_workspace(&self) {
-        let snap = { self.remote_workspace.read().await.clone() };
-        if let Some(w) = snap {
-            self.unregister_remote_workspace_entry(&w.connection_id, &w.remote_path)
-                .await;
-        }
+        self.remote_workspace_store().clear_remote_workspace().await;
     }
 
     /// Check if currently in a remote workspace
     pub async fn is_remote_workspace(&self) -> bool {
-        self.remote_workspace.read().await.is_some()
+        self.remote_workspace_store().is_remote_workspace().await
     }
 }

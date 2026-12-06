@@ -157,43 +157,14 @@ async fn spawn_remote_pty_session(
     terminal_manager: &openbitfun_core::service::remote_ssh::RemoteTerminalManager,
     connection_id: &str,
     request: &CreateSessionRequest,
-    initial_cwd: Option<&str>,
+    _initial_cwd: Option<&str>,
 ) -> Result<SessionResponse, String> {
-    let result = terminal_manager
-        .create_session(
-            request.session_id.clone(),
-            request.name.clone(),
-            connection_id,
-            request.cols.unwrap_or(80),
-            request.rows.unwrap_or(24),
-            initial_cwd,
-            request.source.as_deref().and_then(parse_session_source),
-        )
-        .await
-        .map_err(|e| format!("Failed to create remote session: {}", e))?;
-
-    let mut session = result.session;
-    terminal_manager
-        .set_workspace_id(&session.id, request.workspace_id.clone())
-        .await;
-    session.workspace_id = request.workspace_id.clone();
-    let mut rx = result.output_rx;
-    let session_id = session.id.clone();
-
-    let response = SessionResponse {
-        workspace_id: session.workspace_id,
-        id: session.id,
-        name: session.name,
-        shell_type: "Remote".to_string(),
-        cwd: session.cwd.clone(),
-        initial_cwd: Some(session.cwd.clone()),
-        pid: session.pid,
-        status: format!("{:?}", session.status),
-        cols: session.cols,
-        rows: session.rows,
-        connection_id: Some(connection_id.to_string()),
-        source: terminal::format_session_source(&session.source),
-    };
+    // The session body is shared with the GPUI web host; this host keeps the
+    // Tauri event projection and the remote-control stream registration.
+    let mut spawned =
+        terminal::create_remote_session(terminal_manager, connection_id, request).await?;
+    let session_id = spawned.session.id.clone();
+    let mut rx = spawned.output;
 
     let app_handle = app.clone();
     let sid = session_id.clone();
@@ -244,7 +215,7 @@ async fn spawn_remote_pty_session(
     });
 
     register_terminal_stream(&session_id).await?;
-    Ok(response)
+    Ok(spawned.session)
 }
 
 #[tauri::command]

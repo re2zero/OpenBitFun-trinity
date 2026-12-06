@@ -537,6 +537,28 @@ fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
             }
         };
     }
+    // r7 T20: SSH connection management, remote file IO/transfers, remote
+    // workspace state and port forwarding (shared bodies with the desktop).
+    if let Some(outcome) = super::remote_workspace_commands::dispatch(cmd, args) {
+        return match outcome {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
+                None
+            }
+        };
+    }
+    // r7 T20: detached-dispatch controller (SSH targets; device targets need
+    // the relay account surface this host does not own).
+    if let Some(outcome) = super::dispatch_commands::dispatch(cmd, args) {
+        return match outcome {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
+                None
+            }
+        };
+    }
     if let Some(outcome) = super::commands::dispatch_with_cx(cmd, args, cx) {
         return match outcome {
             Ok(value) => Some(value),
