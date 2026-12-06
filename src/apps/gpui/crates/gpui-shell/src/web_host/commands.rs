@@ -653,23 +653,21 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         "get_available_modes" => Some(agents_available_modes(args)),
         "get_default_review_team_definition" => Some(agents_review_team_definition()),
         // T16 explicit unsupported surface (visible degradation, not a fake
-        // empty answer): account/remote-connect need the relay host, the
-        // update install surface is an M4 release form, and the diagnostics
-        // bundle builder is desktop-only. Detached dispatch and the SSH
-        // remote-workspace domain are served by their own T20 modules.
+        // empty answer): the update install surface is an M4 release form and
+        // the diagnostics bundle builder is desktop-only. Detached dispatch,
+        // the SSH remote-workspace domain and — since r8 — the relay account
+        // surface are served by their own modules.
         other
-            if other.starts_with("account_")
-                || other.starts_with("remote_connect_")
-                || matches!(
-                    other,
-                    "check_for_updates"
-                        | "cancel_app_update_download"
-                        | "download_update"
-                        | "get_pending_update"
-                        | "install_pending_update"
-                        | "install_update"
-                        | "export_diagnostics_bundle"
-                ) =>
+            if matches!(
+                other,
+                "check_for_updates"
+                    | "cancel_app_update_download"
+                    | "download_update"
+                    | "get_pending_update"
+                    | "install_pending_update"
+                    | "install_update"
+                    | "export_diagnostics_bundle"
+            ) =>
         {
             Some(Err(format!(
                 "{other} is not available on the gpui webview host yet"
@@ -2518,14 +2516,11 @@ mod tests {
 
     #[test]
     fn t16_domains_answer_the_visible_unsupported_path() {
-        // Detached dispatch, account/remote-connect and the update installer
-        // are handled with a specific error instead of a fake empty answer.
-        // Detached dispatch and the SSH remote-workspace domain left this
-        // table in T20 (their own modules own the command scope).
+        // The update installer and the diagnostics bundle stay an explicit
+        // error instead of a fake empty answer. Detached dispatch, the SSH
+        // remote-workspace domain and — since r8 — the relay account surface
+        // are served by their own modules and no longer fall through here.
         for cmd in [
-            "account_status",
-            "account_github_start",
-            "remote_connect_status",
             "check_for_updates",
             "install_pending_update",
             "export_diagnostics_bundle",
@@ -2536,6 +2531,28 @@ mod tests {
                     "{cmd}: {message}"
                 ),
                 other => panic!("{cmd} should degrade loudly, got {other:?}"),
+            }
+        }
+        // The account/remote-connect surface moved to `account_commands`
+        // (r8): the table must not claim it as unsupported anymore, and the
+        // projection answers even without an assembled runtime context (an
+        // explicit context error, never the old unsupported line).
+        for cmd in [
+            "account_status",
+            "account_github_start",
+            "remote_connect_status",
+        ] {
+            assert!(
+                dispatch(cmd, &Value::Null).is_none(),
+                "{cmd} should be owned by the account surface module"
+            );
+            match super::super::account_commands::dispatch(cmd, &Value::Null) {
+                Some(Err(message)) => assert!(
+                    !message.contains("not available on the gpui webview host"),
+                    "{cmd}: {message}"
+                ),
+                Some(Ok(_)) => {}
+                other => panic!("{cmd} should answer explicitly, got {other:?}"),
             }
         }
         // The app version is a real fact and answers without a context.

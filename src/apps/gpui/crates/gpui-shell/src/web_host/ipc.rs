@@ -580,6 +580,17 @@ fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
             }
         };
     }
+    // r8: the relay account surface (GitHub identity, relay session, device
+    // directory/presence) projects the neutral host_runtime bodies.
+    if let Some(outcome) = super::account_commands::dispatch(cmd, args) {
+        return match outcome {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
+                None
+            }
+        };
+    }
     if cmd.starts_with("plugin:") || cmd == "send_system_notification" {
         if let Some(value) = super::seams::dispatch(cmd, args, cx) {
             return Some(value);
@@ -615,6 +626,35 @@ fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
         })),
         "get_version" | "app.getVersion" => Some(json!(env!("CARGO_PKG_VERSION"))),
         "update_app_status" => Some(Value::Null),
+        // r8: the shell tray owns the unread badge; the web face pushes the
+        // count and the tray forwards "mark all read" back as
+        // `tray://mark-all-read` (same contract as the desktop tray).
+        "set_tray_unread_count" => {
+            let count = args
+                .get("request")
+                .and_then(|request| request.get("count"))
+                .or_else(|| args.get("count"))
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0);
+            crate::tray::set_unread_count(u32::try_from(count).unwrap_or(u32::MAX));
+            Some(Value::Null)
+        }
+        // The shell tray registers during bootstrap, off the critical startup
+        // path — the desktop defers creation to this same command; here the
+        // honest answer is "already up".
+        "initialize_tray_after_startup" => Some(Value::Null),
+        // The web face is this host's control surface; acknowledge readiness
+        // the way the desktop presentation adapter does.
+        "mark_openbitfun_control_surface_ready" => {
+            if let Some(version) = args
+                .get("request")
+                .and_then(|request| request.get("creationApiVersion"))
+                .and_then(|value| value.as_str())
+            {
+                tracing::debug!(target: "web_host", "control surface ready (creationApiVersion={version})");
+            }
+            Some(Value::Null)
+        }
         other => {
             tracing::warn!(target: "web_host", "command not available in the M0 web host: {other}");
             None

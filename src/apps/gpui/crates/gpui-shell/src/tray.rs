@@ -10,7 +10,10 @@
 //! a warning: the shell keeps working without a tray.
 //!
 //! r7 T21: the native shell's unread badge and "mark all read" entry were
-//! driven by native turn tracking; both retired with the native page family.
+//! driven by native turn tracking; both retired with the native page family
+//! and restored (r8): the web face pushes the count (`set_tray_unread_count`)
+//! and the menu forwards the mark-all-read intent back over
+//! [`RuntimeEvent::TrayMarkAllRead`], the same contract as the desktop tray.
 //! The update-check entry also left the menu — self-update has no web surface
 //! yet (the IPC layer answers it as explicit unsupported until the M4 release
 //! form lands), so the menu shows only what actually works.
@@ -43,6 +46,7 @@ struct TrayLabels {
     show_window: String,
     quit: String,
     tooltip: String,
+    mark_all_read: String,
 }
 
 impl TrayLabels {
@@ -58,6 +62,7 @@ impl TrayLabels {
             show_window: service.t("gpui-shell-tray-show").await,
             quit: service.t("gpui-shell-tray-quit").await,
             tooltip: service.t("gpui-shell-tray-tooltip").await,
+            mark_all_read: service.t("gpui-shell-tray-mark-all-read").await,
         }
     }
 
@@ -66,6 +71,7 @@ impl TrayLabels {
             show_window: "Show OpenBitFun".to_string(),
             quit: "Quit OpenBitFun".to_string(),
             tooltip: "OpenBitFun".to_string(),
+            mark_all_read: "Mark all as read".to_string(),
         }
     }
 }
@@ -73,6 +79,22 @@ impl TrayLabels {
 struct ShellTray {
     event_tx: tokio::sync::mpsc::UnboundedSender<RuntimeEvent>,
     labels: TrayLabels,
+}
+
+/// Pending notification count pushed by the web face (`set_tray_unread_count`).
+/// The web UI owns read receipts; the tray only renders the number it is told
+/// and forwards the "mark all read" intent back as [`RuntimeEvent::TrayMarkAllRead`]
+/// — the same contract as the desktop tray (`tray.rs`, `tray://mark-all-read`).
+static UNREAD_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Push the unread badge the tray menu shows. Safe before the tray thread is
+/// up (the count simply waits for the first menu render).
+pub fn set_unread_count(count: u32) {
+    UNREAD_COUNT.store(count, std::sync::atomic::Ordering::Release);
+    if let Some(handle) = TRAY.get() {
+        // Any update re-serializes the menu, so the count line refreshes.
+        handle.update(|_tray| {});
+    }
 }
 
 impl ShellTray {
@@ -111,7 +133,23 @@ impl Tray for ShellTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
+        // Carry the pending count in the label so the menu answers "how many?"
+        // on its own; disabled at zero exactly like the desktop tray.
+        let unread = UNREAD_COUNT.load(std::sync::atomic::Ordering::Acquire);
+        let mark_all_read = if unread == 0 {
+            self.labels.mark_all_read.clone()
+        } else {
+            format!("{} ({})", self.labels.mark_all_read, unread)
+        };
         vec![
+            StandardItem {
+                label: mark_all_read,
+                enabled: unread > 0,
+                activate: Box::new(|tray: &mut Self| tray.send(RuntimeEvent::TrayMarkAllRead)),
+                ..StandardItem::default()
+            }
+            .into(),
+            MenuItem::Separator,
             StandardItem {
                 label: self.labels.show_window.clone(),
                 activate: Box::new(|tray: &mut Self| tray.send(RuntimeEvent::TrayShowWindow)),
@@ -240,15 +278,65 @@ mod tests {
     }
 
     #[test]
-    fn tray_menu_carries_the_two_actions() {
+    fn tray_menu_carries_the_actions() {
         let tray = tray();
         let menu = tray.menu();
-        assert_eq!(menu.len(), 3, "show, separator, quit");
+        assert_eq!(
+            menu.len(),
+            5,
+            "mark-all-read, separator, show, separator, quit"
+        );
         // The labels resolve through the English fallback when the i18n
         // service is unavailable; the tray must still be buildable.
         assert_eq!(tray.labels.show_window, "Show OpenBitFun");
+        assert_eq!(tray.labels.mark_all_read, "Mark all as read");
         assert_eq!(tray.id(), "openbitfun-gpui");
         assert_eq!(tray.title(), "OpenBitFun");
+    }
+
+    #[test]
+    fn tray_unread_count_carries_into_the_menu_and_reset_clears_it() {
+        use std::sync::atomic::Ordering;
+        UNREAD_COUNT.store(0, Ordering::Release);
+        let tray = tray();
+        let label_at_zero = unread_menu_label(&tray);
+        assert_eq!(label_at_zero, "Mark all as read", "no count suffix at zero");
+        assert!(
+            !menu_mark_all_read_enabled(&tray),
+            "entry disabled at zero (nothing to mark)"
+        );
+        UNREAD_COUNT.store(7, Ordering::Release);
+        assert_eq!(unread_menu_label(&tray), "Mark all as read (7)");
+        assert!(
+            menu_mark_all_read_enabled(&tray),
+            "entry clickable while unread > 0"
+        );
+        UNREAD_COUNT.store(0, Ordering::Release);
+    }
+
+    /// The mark-all-read label the current menu renders (first item).
+    fn unread_menu_label(tray: &ShellTray) -> String {
+        match tray.menu().into_iter().next().expect("menu non-empty") {
+            MenuItem::Standard(item) => item.label,
+            _ => panic!("first menu item is the mark-all-read entry"),
+        }
+    }
+
+    fn menu_mark_all_read_enabled(tray: &ShellTray) -> bool {
+        matches!(
+            tray.menu().into_iter().next(),
+            Some(MenuItem::Standard(item)) if item.enabled
+        )
+    }
+
+    #[test]
+    fn set_unread_count_updates_the_static_before_the_tray_is_up() {
+        use std::sync::atomic::Ordering;
+        UNREAD_COUNT.store(0, Ordering::Release);
+        set_unread_count(3);
+        assert_eq!(UNREAD_COUNT.load(Ordering::Acquire), 3);
+        set_unread_count(0);
+        assert_eq!(UNREAD_COUNT.load(Ordering::Acquire), 0);
     }
 
     #[test]

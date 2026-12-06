@@ -88,6 +88,9 @@ pub(crate) enum RuntimeEvent {
     PreventSleepState(bool),
     /// Tray menu "show window".
     TrayShowWindow,
+    /// Tray menu "mark all as read": the web face owns read receipts, so the
+    /// shell forwards the intent to every live face as `tray://mark-all-read`.
+    TrayMarkAllRead,
     /// Tray menu "quit".
     QuitRequested,
 }
@@ -796,6 +799,11 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
     // user-question notices). Without it an eliciting server strands a turn
     // with an invisible ask.
     install_backend_emitter(tokio::runtime::Handle::current());
+    // r8: the relay account surface (GitHub identity sign-in, the relay
+    // account session, device directory/presence routing) before the web face
+    // can invoke any account command.
+    #[cfg(feature = "webview")]
+    tokio::spawn(crate::web_host::account_commands::install_account_surface());
     // G-SE1: apply the saved sleep preference and keep following config
     // imports/reloads.
     crate::sleep_prevention::spawn_config_listener();

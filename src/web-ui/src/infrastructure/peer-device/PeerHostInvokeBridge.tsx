@@ -8,6 +8,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { createLogger } from '@/shared/utils/logger';
 import { isTauriRuntime } from '@/infrastructure/runtime';
+import { hasGpuiHost } from '@/platform/gpui-host/runtime';
 import {
   PeerHostInvokeIdempotencyCache,
   type PeerHostInvokeExecutionResult,
@@ -80,7 +81,11 @@ async function reportBridgeReady(ready: boolean): Promise<void> {
 
 export function PeerHostInvokeBridge(): null {
   useEffect(() => {
-    if (!isTauriRuntime()) {
+    // The gpui webview host has no peer-host invoke bridge (peer controller
+    // requests are a desktop/CLI host capability), so there is nothing to
+    // listen for and no readiness to report — skip instead of warning at
+    // every startup.
+    if (!isTauriRuntime() || hasGpuiHost()) {
       return;
     }
 

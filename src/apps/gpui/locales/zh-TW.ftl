@@ -4,3 +4,4 @@
 gpui-shell-tray-show = 顯示 OpenBitFun
 gpui-shell-tray-quit = 結束 OpenBitFun
 gpui-shell-tray-tooltip = OpenBitFun 正在執行
+gpui-shell-tray-mark-all-read = 全部標為已讀

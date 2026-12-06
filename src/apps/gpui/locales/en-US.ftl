@@ -4,3 +4,4 @@
 gpui-shell-tray-show = Show OpenBitFun
 gpui-shell-tray-quit = Quit OpenBitFun
 gpui-shell-tray-tooltip = OpenBitFun is running
+gpui-shell-tray-mark-all-read = Mark all as read

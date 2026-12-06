@@ -20,6 +20,7 @@
 //! clear it). Probe evidence and the three fix rounds live in the lane git
 //! history (dd5c71378 / 0ca149348 / b18f673fe) and `.relay/findings.md`.
 
+pub mod account_commands;
 pub mod acp_commands;
 pub mod assets;
 pub mod bootstrap;
@@ -285,6 +286,18 @@ fn spawn_bootstrap_readiness(
                     let _ = cx.update(|window, cx| {
                         window.activate_window();
                         cx.activate(true);
+                    });
+                }
+                RuntimeEvent::TrayMarkAllRead => {
+                    // The web UI owns read receipts; forward the intent with
+                    // the same event name the desktop tray emits.
+                    let _ = cx.update(|_, cx| {
+                        windows::broadcast_event(
+                            "tray://mark-all-read",
+                            &serde_json::json!({}),
+                            None,
+                            cx,
+                        )
                     });
                 }
                 RuntimeEvent::QuitRequested => {
