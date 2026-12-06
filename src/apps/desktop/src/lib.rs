@@ -1229,6 +1229,11 @@ pub async fn run() {
                 step_started,
             );
 
+            // Install the desktop glue for the neutral account runtime before
+            // any account runtime use (events and host-invoked behaviors below
+            // route through it).
+            api::remote_connect_api::install_desktop_account_runtime();
+
             // Eagerly initialize the remote connect service so previously
             // paired bots start listening immediately on app startup.
             let step_started = Instant::now();

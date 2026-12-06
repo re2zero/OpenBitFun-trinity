@@ -12,9 +12,12 @@ pub mod account_runtime;
 pub mod bot;
 pub mod control;
 pub mod embedded_relay_host;
+pub mod host_runtime;
 pub mod lan;
 mod permission_publication;
 pub mod remote_server;
+
+pub use host_runtime::*;
 
 pub mod device {
     pub use openbitfun_services_integrations::remote_connect::device::*;
