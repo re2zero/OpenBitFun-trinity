@@ -107,6 +107,12 @@ pub(crate) fn require_context() -> Result<&'static WebCommandContext, String> {
 /// Drive one async command body on the process runtime. The ipc hook runs on
 /// the GPUI main thread (never a tokio worker); refuse the call from inside a
 /// runtime instead of panicking.
+///
+/// The returned `Result` only carries the transport error. A `Result` *inside*
+/// the future needs its own unwrap (`block_on(...)??`): passing it on lets
+/// `to_json` serialize `{"Ok": ...}` instead of the payload, which the page
+/// then reads as a malformed answer (model pools and subscription accounts
+/// both shipped that bug).
 pub(crate) fn block_on<F: Future>(future: F) -> Result<F::Output, String> {
     let context = require_context()?;
     if tokio::runtime::Handle::try_current().is_ok() {
@@ -663,6 +669,10 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         "get_system_info" => Some(get_system_info()),
         "get_workspace_icon" => Some(get_workspace_icon(args)),
         "get_token_usage_statistics" => Some(get_token_usage_statistics(args)),
+        // Settings → Storage: file-snapshot accounting and cleanup. Local-store
+        // reads/writes; cleanup stays on the workspace the runtime owns.
+        "inspect_snapshot_storage" => Some(inspect_snapshot_storage(args)),
+        "clean_snapshot_storage" => Some(clean_snapshot_storage(args)),
         // r9: the chat surface polls background command activities (pills under
         // the composer); the capture is a process-global in the shared agentic
         // tree.
@@ -2199,7 +2209,7 @@ fn get_model_pools() -> Result<Value, String> {
             .read()
             .await
             .map_err(|error| error.to_string())
-    })?;
+    })??;
     to_json("get_model_pools", document)
 }
 
@@ -2224,8 +2234,60 @@ fn get_local_models_dev_catalogs() -> Result<Value, String> {
 /// r9: the market/subscription account list (distinct from the relay account
 /// surface, which lives in `account_commands`).
 fn list_subscription_accounts() -> Result<Value, String> {
-    let accounts = block_on(openbitfun_core::infrastructure::subscription_auth::list_accounts());
+    let accounts = block_on(openbitfun_core::infrastructure::subscription_auth::list_accounts())?;
     to_json("list_subscription_accounts", accounts)
+}
+
+/// Desktop `inspect_snapshot_storage` parity (snapshot_service.rs): the
+/// controller-local snapshot store is scanned on this machine.
+fn inspect_snapshot_storage(args: &Value) -> Result<Value, String> {
+    use openbitfun_core::service::snapshot::maintenance::{self, Period};
+
+    #[derive(serde::Deserialize)]
+    struct Request {
+        period: Period,
+    }
+    let request: Request = parse("inspect_snapshot_storage", request(args))?;
+    let overview =
+        block_on(maintenance::inspect(request.period))?.map_err(|error| error.to_string())?;
+    to_json("inspect_snapshot_storage", overview)
+}
+
+/// Desktop `clean_snapshot_storage` parity: the runtime must own the workspace
+/// (the desktop's `ensure_local_runtime_ownership`), then the maintenance pass
+/// deletes only the confirmed candidates.
+fn clean_snapshot_storage(args: &Value) -> Result<Value, String> {
+    use openbitfun_core::service::snapshot::maintenance::{self, Candidate, Period};
+    use openbitfun_product_commands::runtime::DesktopSessionScopeRequest;
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        workspace_id: String,
+        period: Period,
+        candidates: Vec<Candidate>,
+    }
+    let request: Request = parse("clean_snapshot_storage", request(args))?;
+    let context = require_context()?;
+    block_on(
+        context
+            .runtime
+            .session_application()
+            .ensure_workspace_runtime_ownership(DesktopSessionScopeRequest {
+                workspace_id: Some(request.workspace_id.clone()),
+                workspace_path: String::new(),
+                remote_connection_id: None,
+                remote_ssh_host: None,
+            }),
+    )?
+    .map_err(|error| error.to_string())?;
+    let result = block_on(maintenance::clean(
+        &request.workspace_id,
+        request.period,
+        request.candidates,
+    ))?
+    .map_err(|error| error.to_string())?;
+    to_json("clean_snapshot_storage", result)
 }
 
 /// r9: about/settings system info (same field shape as the desktop response).
@@ -2281,7 +2343,7 @@ fn list_background_command_activities(args: &Value) -> Result<Value, String> {
         (!trimmed.is_empty()).then_some(trimmed)
     });
     let capture = background_command_output_capture();
-    let output = block_on(capture.list(ListBackgroundCommandOutputRequest { agent_session_id }));
+    let output = block_on(capture.list(ListBackgroundCommandOutputRequest { agent_session_id }))?;
     to_json("list_background_command_activities", output)
 }
 

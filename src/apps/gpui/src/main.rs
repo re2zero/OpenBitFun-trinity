@@ -12,6 +12,10 @@ fn main() {
     // shell keeps the shared roots untouched unless it is asked for them.
     openbitfun_gpui::storage::apply_isolated_storage_defaults();
     openbitfun_gpui::shell::init_tracing();
+    // Before any thread exists: GPUI's X11 scale follows GDK's window scale,
+    // not Xft.dpi, so the web face matches the Tauri desktop's geometry.
+    #[cfg(all(target_os = "linux", feature = "webview"))]
+    openbitfun_gpui::scale::seed_gpui_x11_scale();
 
     // Process-lifetime tokio runtime: core services are async (config, i18n,
     // runtime bootstrap, session store) while the GPUI main loop is not.

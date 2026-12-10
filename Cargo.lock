@@ -2831,7 +2831,7 @@ checksum = "fd8e701084c37e7ef62d3f9e453b618130cbc0ef3573847785952a3ac3f746bf"
 [[package]]
 name = "dtk-gpui"
 version = "0.2.0"
-source = "git+https://github.com/re2zero/dtk-gpui.git?rev=25e80c8448cc7b7263039d9a79974ea3585b4e23#25e80c8448cc7b7263039d9a79974ea3585b4e23"
+source = "git+https://github.com/re2zero/dtk-gpui.git?branch=main#c16099478724aa762325d6d3696e671f5ca28cbb"
 dependencies = [
  "gpui-kit",
  "icons",
@@ -5247,10 +5247,12 @@ dependencies = [
  "dark-light",
  "dirs 6.0.0",
  "dtk-gpui",
+ "gdkx11",
  "gpui-foundation",
  "gpui-host",
  "gpui-kit",
  "gpui-webview",
+ "gtk",
  "image 0.25.10",
  "keepawake",
  "ksni",
@@ -5270,6 +5272,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "x11",
+ "x11rb",
 ]
 
 [[package]]
@@ -5831,7 +5835,7 @@ dependencies = [
 [[package]]
 name = "icons"
 version = "0.2.0"
-source = "git+https://github.com/re2zero/dtk-gpui.git?rev=25e80c8448cc7b7263039d9a79974ea3585b4e23#25e80c8448cc7b7263039d9a79974ea3585b4e23"
+source = "git+https://github.com/re2zero/dtk-gpui.git?branch=main#c16099478724aa762325d6d3696e671f5ca28cbb"
 dependencies = [
  "gpui-kit",
  "image 0.25.10",
@@ -14632,7 +14636,7 @@ dependencies = [
 [[package]]
 name = "theme"
 version = "0.2.0"
-source = "git+https://github.com/re2zero/dtk-gpui.git?rev=25e80c8448cc7b7263039d9a79974ea3585b4e23#25e80c8448cc7b7263039d9a79974ea3585b4e23"
+source = "git+https://github.com/re2zero/dtk-gpui.git?branch=main#c16099478724aa762325d6d3696e671f5ca28cbb"
 dependencies = [
  "gpui-kit",
  "log",
@@ -16264,7 +16268,7 @@ dependencies = [
 [[package]]
 name = "webview"
 version = "0.2.0"
-source = "git+https://github.com/re2zero/dtk-gpui.git?rev=25e80c8448cc7b7263039d9a79974ea3585b4e23#25e80c8448cc7b7263039d9a79974ea3585b4e23"
+source = "git+https://github.com/re2zero/dtk-gpui.git?branch=main#c16099478724aa762325d6d3696e671f5ca28cbb"
 dependencies = [
  "gdkx11",
  "gpui-kit",
@@ -16522,7 +16526,7 @@ checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 [[package]]
 name = "widgets"
 version = "0.2.0"
-source = "git+https://github.com/re2zero/dtk-gpui.git?rev=25e80c8448cc7b7263039d9a79974ea3585b4e23#25e80c8448cc7b7263039d9a79974ea3585b4e23"
+source = "git+https://github.com/re2zero/dtk-gpui.git?branch=main#c16099478724aa762325d6d3696e671f5ca28cbb"
 dependencies = [
  "dirs 6.0.0",
  "gpui-kit",

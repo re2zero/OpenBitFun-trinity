@@ -33,7 +33,7 @@ use std::sync::{Mutex, OnceLock};
 
 use gpui_kit::{
     point, px, size, AnyWindowHandle, App, AppContext as _, Bounds, Pixels, Size, TitlebarOptions,
-    WeakEntity, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
+    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
     WindowOptions,
 };
 use serde_json::Value;
@@ -276,6 +276,108 @@ fn webview_of(label: &str) -> Option<gpui_kit::Entity<DtkWebView>> {
         .iter()
         .find(|live| live.role.label() == label)
         .and_then(|live| live.web.upgrade())
+}
+
+/// Starts a WM move drag the way tao/Tauri's `start_dragging` does.
+///
+/// GPUI's `start_window_move` sends `_NET_WM_MOVERESIZE` from GPUI's own X
+/// connection, but the pointer grab of the button press belongs to GTK's
+/// connection (the press lands in the WebKit view), so a WM that insists on
+/// grabbing the pointer for the move (KWin) refuses and the window never
+/// moves. GDK releases its own pointer grab before sending the message; its
+/// public `begin_move_drag` does exactly that, but bails for the foreign
+/// wrapper window lb-wry adopts (`WINDOW_IS_TOPLEVEL` excludes
+/// `GDK_WINDOW_FOREIGN`). So this repeats GDK's two steps on GDK's connection:
+/// `XUngrabPointer`, then `_NET_WM_MOVERESIZE` (move, button 1, application
+/// source) for the GPUI host window - the WM-managed toplevel, not the GTK
+/// container it embeds (a child window of the host).
+///
+/// Returns false when the X11 handles are unavailable (non-X11 session), so
+/// the caller keeps the GPUI fallback.
+#[cfg(all(feature = "webview", target_os = "linux"))]
+pub(crate) fn begin_move_drag(label: &str, cx: &mut App) -> bool {
+    use gtk::glib::translate::ToGlibPtr as _;
+    use gtk::glib::Cast as _;
+    use gtk::prelude::*;
+    use lb_wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use lb_wry::WebViewExtUnix as _;
+
+    let Some(web) = webview_of(label) else {
+        return false;
+    };
+    let Some(host) = live_handle(label).and_then(|handle| {
+        handle
+            .update(cx, |_view, window, _| {
+                let handle = HasWindowHandle::window_handle(window).ok()?.as_raw();
+                match handle {
+                    RawWindowHandle::Xcb(handle) => Some(u64::from(handle.window.get())),
+                    RawWindowHandle::Xlib(handle) => Some(handle.window),
+                    _ => None,
+                }
+            })
+            .ok()
+            .flatten()
+    }) else {
+        return false;
+    };
+    let Some(display) = gtk::gdk::Display::default() else {
+        return false;
+    };
+    let Some(pointer) = display.default_seat().and_then(|seat| seat.pointer()) else {
+        return false;
+    };
+    let (_, root_x, root_y) = pointer.position();
+    let Some(display) = display.downcast::<gdkx11::X11Display>().ok() else {
+        return false;
+    };
+    // The webview's GTK container must exist (it owns the grab being released).
+    if web
+        .read(cx)
+        .webview()
+        .read(cx)
+        .raw()
+        .webview()
+        .toplevel()
+        .is_none()
+    {
+        return false;
+    }
+    // SAFETY: live GDK X11 display; the XDisplay pointer lives with it.
+    let xdisplay = unsafe { gdkx11::ffi::gdk_x11_display_get_xdisplay(display.to_glib_none().0) };
+    display.error_trap_push();
+    // SAFETY: live X display connection and valid host window; X errors are
+    // trapped above and ignored below.
+    unsafe {
+        use x11::xlib;
+
+        xlib::XUngrabPointer(xdisplay, xlib::CurrentTime);
+        let mut event: xlib::XClientMessageEvent = std::mem::zeroed();
+        event.type_ = xlib::ClientMessage;
+        event.display = xdisplay;
+        event.window = host as xlib::Window;
+        event.message_type = xlib::XInternAtom(
+            xdisplay,
+            b"_NET_WM_MOVERESIZE\0".as_ptr() as *const std::os::raw::c_char,
+            xlib::False,
+        );
+        event.format = 32;
+        event.data.set_long(0, root_x.into());
+        event.data.set_long(1, root_y.into());
+        event.data.set_long(2, 8); // _NET_WM_MOVERESIZE_MOVE
+        event.data.set_long(3, 1); // left button
+        event.data.set_long(4, 1); // source indication: application
+        xlib::XSendEvent(
+            xdisplay,
+            xlib::XDefaultRootWindow(xdisplay),
+            xlib::False,
+            xlib::SubstructureRedirectMask | xlib::SubstructureNotifyMask,
+            &mut event as *mut _ as *mut xlib::XEvent,
+        );
+        xlib::XFlush(xdisplay);
+    }
+    display.error_trap_pop_ignored();
+    tracing::debug!(target: "web_host", "WM move drag requested for {label}");
+    true
 }
 
 /// Hide an auxiliary window without destroying it: the native webview hides
@@ -570,7 +672,17 @@ pub(crate) fn open(
 /// The dtk bridge does not expose lb-wry's builder-time transparency flag;
 /// the same GTK call is available at runtime, so auxiliary faces clear their
 /// webview background right after construction.
-pub(crate) fn apply_transparent_background(web: &gpui_kit::Entity<DtkWebView>, cx: &App) {
+///
+/// Auxiliary faces also render with CSS pixels equal to device pixels
+/// ([`match_aux_page_scale`]): their window is sized from page measurements
+/// in logical units (the Tauri command contract), so a fractional WebKit
+/// device scale would lay the page out at `1 / scale` of the window and clip
+/// the pet and its bubbles.
+pub(crate) fn apply_transparent_background(
+    web: &gpui_kit::Entity<DtkWebView>,
+    window: &Window,
+    cx: &App,
+) {
     let view = web.read(cx);
     match view
         .webview()
@@ -590,6 +702,55 @@ pub(crate) fn apply_transparent_background(web: &gpui_kit::Entity<DtkWebView>, c
     // without this the transparent face is black-boxed regardless of the
     // webview alpha.
     dtk_gpui::webview::make_container_transparent(view.webview().read(cx));
+    match_aux_page_scale(web, window, cx);
+}
+
+/// The device scale the embedded WebKitGTK view applies on top of GDK's
+/// window scale: WebKit folds the Xft font DPI into its device scale
+/// (`gtk-xft-dpi`), while `gtk_widget_get_scale_factor` reports only GDK's
+/// integer window scale. Measured on the dev machine (Xft.dpi 144, GDK scale
+/// 1): device scale 1.5. Both sources agree whenever either is 1, so the
+/// maximum is exact on every configuration we could measure.
+#[cfg(all(feature = "webview", target_os = "linux"))]
+fn webkit_device_scale(toplevel: &gtk::Window) -> f64 {
+    use gtk::prelude::*;
+
+    let gdk_scale = f64::from(toplevel.scale_factor()).max(1.0);
+    let xft_dpi = gtk::Settings::default()
+        .map(|settings| f64::from(settings.gtk_xft_dpi()) / 1024.0)
+        .filter(|dpi| *dpi > 0.0)
+        .unwrap_or(96.0);
+    gdk_scale.max(xft_dpi / 96.0)
+}
+
+/// Requests the page zoom that makes an auxiliary face render at one CSS
+/// pixel per device pixel. The upstream bridge applies
+/// `(gpui_scale / gdk_scale) * zoom`, so the requested zoom is
+/// `gdk_scale / (gpui_scale * device_scale)`.
+#[cfg(all(feature = "webview", target_os = "linux"))]
+fn match_aux_page_scale(web: &gpui_kit::Entity<DtkWebView>, window: &Window, cx: &App) {
+    use gtk::prelude::*;
+    use lb_wry::WebViewExtUnix as _;
+
+    let Some(toplevel) = web
+        .read(cx)
+        .webview()
+        .read(cx)
+        .raw()
+        .webview()
+        .toplevel()
+        .and_then(|toplevel| toplevel.downcast::<gtk::Window>().ok())
+    else {
+        return;
+    };
+    let gdk_scale = f64::from(toplevel.scale_factor()).max(1.0);
+    let gpui_scale = f64::from(window.scale_factor()).max(0.01);
+    let zoom = gdk_scale / (gpui_scale * webkit_device_scale(&toplevel));
+    if let Err(error) = web.read(cx).webview().read(cx).set_zoom(zoom) {
+        tracing::warn!(target: "web_host", "failed to set the auxiliary page zoom: {error}");
+    } else {
+        tracing::debug!(target: "web_host", "auxiliary page zoom {zoom} requested");
+    }
 }
 
 /// The frontend bootstrap contract for an auxiliary window: the page must

@@ -255,6 +255,17 @@ impl InnerWebView {
     // Gtk.Window
     let window = gtk::Window::new(gtk::WindowType::Toplevel);
     window.set_has_window(true);
+    // OPENBITFUN-PATCH: realize against the display's RGBA visual so the
+    // WebKit view's own child window is created with an alpha channel. The
+    // toplevel window is then replaced by the adopted foreign window, but the
+    // page surface keeps the visual chosen at realize time; with the default
+    // (opaque) visual every auxiliary face (pet, cards) can never be
+    // transparent, whatever background color the page sets.
+    if let Some(visual) =
+      gtk::prelude::WidgetExt::screen(&window).and_then(|screen| screen.rgba_visual())
+    {
+      window.set_visual(Some(&visual));
+    }
     window.realize();
     window.set_window(gdk_window.clone());
     // OPENBITFUN-PATCH: GTK 3.24's gtk_widget_set_window only assigns the

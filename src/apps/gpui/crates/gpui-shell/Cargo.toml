@@ -110,19 +110,37 @@ serde = { workspace = true }
 # r7-webview T7: system dark/light pick for the bootstrap appearance.
 dark-light = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util", "rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # G-SE1: the OS sleep inhibitor behind the prevent-sleep toggle; the same
 # workspace version and backend the desktop host uses (logind D-Bus on Linux).
 keepawake = { workspace = true }
 
+# r9: the X11 web-host details the GPUI platform API does not expose.
+# `gtk` (same 0.18 train dtk-gpui's webview links) gives the title-bar move the
+# GDK path tao/Tauri use; `x11rb` reads the XSettings window scale before GPUI
+# initializes. Both only exist in the `webview` lane.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18", optional = true }
+gdkx11 = { version = "0.18", optional = true }
+x11 = { version = "2.21", features = ["xlib"], optional = true }
+x11rb = { workspace = true, optional = true }
+
 [features]
 # r7-webview T1: opt-in web hosting face (Linux X11/XWayland only — upstream
 # hard rule 4). Pulls dtk-gpui's webview crate (DtkWebView + the dtkasset
 # bridge) plus the upstream wry types its API re-exposes. Default builds keep
 # the adaptive Wayland/X11 entry and never touch the webkit stack.
-webview = ["dtk-gpui/webview", "dep:gpui-webview", "dep:lb-wry"]
+webview = [
+    "dtk-gpui/webview",
+    "dep:gpui-webview",
+    "dep:lb-wry",
+    "dep:gtk",
+    "dep:gdkx11",
+    "dep:x11",
+    "dep:x11rb",
+]
 
 [dev-dependencies]
 # gpui-kit's test-support forwards to gpui/gpui-platform/gpui-base/

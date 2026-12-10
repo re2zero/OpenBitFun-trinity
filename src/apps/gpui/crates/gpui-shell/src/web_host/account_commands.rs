@@ -69,6 +69,10 @@ impl AccountRuntimeEventSink for WebFaceAccountRuntimeSink {
 
 static ACCOUNT_SURFACE: OnceLock<()> = OnceLock::new();
 
+/// Upper bound for one credential-store / account-backend hop of the startup
+/// identity probe (see `account_github_info`).
+const ACCOUNT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Embedded-relay (LAN invitation) serving is not a gpui-shell feature; the
 /// port exists so the service type is shared. Starting it answers an error
 /// instead of pretending to serve.
@@ -139,10 +143,23 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         }
         "account_github_info" => Some(
             account_result(cmd, block_on(async {
-                let mut client = AccountIdentityClient::from_environment()
+                // The credential store is a D-Bus keyring: a locked collection
+                // waits on an interactive prompt, and an absent service can
+                // leave the call pending. This command runs on the face's
+                // startup sequence over the synchronous IPC hook, so an
+                // unbounded wait freezes the whole window. Bound both hops;
+                // the page treats the error like the desktop's failure reply.
+                let mut client = tokio::time::timeout(
+                    ACCOUNT_PROBE_TIMEOUT,
+                    AccountIdentityClient::from_environment(),
+                )
+                .await
+                .map_err(|_| "account identity client timed out".to_string())?
+                .map_err(|error| error.to_string())?;
+                tokio::time::timeout(ACCOUNT_PROBE_TIMEOUT, client.me())
                     .await
-                    .map_err(|error| error.to_string())?;
-                client.me().await.map_err(|error| error.to_string())
+                    .map_err(|_| "account identity probe timed out".to_string())?
+                    .map_err(|error| error.to_string())
             })),
         ),
         "account_logout" => Some(account_result(cmd, block_on(async {

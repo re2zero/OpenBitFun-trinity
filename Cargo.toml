@@ -345,10 +345,10 @@ gpui-kit = "=0.11.0"
 # D20: same single dependency line for the DTK component library — dtk-gpui
 # re-exports theme/icons/widgets and pins the same gpui-kit 0.11.0, so the
 # workspace keeps one gpui-pre graph. r7 T23 replaces the path source (D3:
-# working tree as reference) with a git rev pin: the dtk repo settled with its
-# v0.2.0 release and is pushed. The rev below is that release commit; move it
-# with `cargo update -p dtk-gpui` after bumping `rev`.
-dtk-gpui = { git = "https://github.com/re2zero/dtk-gpui.git", rev = "25e80c8448cc7b7263039d9a79974ea3585b4e23" }
+# working tree as reference) with a git source: the dtk repo settled with its
+# v0.2.0 release and is pushed. The line tracks upstream `main`; the lock pins
+# the resolved commit, and `cargo update -p dtk-gpui` moves it to main's head.
+dtk-gpui = { git = "https://github.com/re2zero/dtk-gpui.git", branch = "main" }
 # r7-webview T1: the web-host train dtk-gpui's webview crate rides (its
 # workspace.dependencies pin the same gpui-webview 0.11.0 / lb-wry 0.53.3
 # resolved versions), so the workspace keeps one gpui-pre/wry graph;

@@ -62,3 +62,23 @@ Removal condition: upstream lb-wry adopts the foreign window on a GTK version
 where `gtk_widget_set_window` still registers it, or moves to a teardown that
 does not rely on GTK's registered-window list.
 
+# RGBA visual for the adopted toplevel (r9)
+
+`create_gtk_window` realized the `Gtk.Window` against the display's default
+visual and only then swapped in the adopted foreign window
+(`gtk_widget_set_window`). The WebKit view added afterwards created its own
+child `GdkWindow` from the visual cached at realize time, so the page surface
+came out depth 24 even though the host window is depth 32: every auxiliary
+face (agent companion pet, desktop cards) was an opaque box and no page or
+background-color setting could make it transparent. The window now sets the
+screen's `rgba_visual` before realizing, so the WebKit child inherits an alpha
+channel; the adopted window swap is unchanged.
+
+No engine rendering, navigation, IPC or feature behavior changes on opaque
+windows; transparent windows gain the alpha channel their pages already ask
+for.
+
+Removal condition: upstream lb-wry sets the RGBA visual itself when the
+platform requests a transparent webview, or exposes the transparent builder
+attribute through the path this workspace uses.
+

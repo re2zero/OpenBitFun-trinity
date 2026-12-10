@@ -144,8 +144,20 @@ fn handle_request_for(label: &str, request: &IpcRequest, cx: &mut App) -> Option
                 .unwrap_or("")
                 .to_string();
             let args = request.params.get("args").cloned().unwrap_or(Value::Null);
-            tracing::debug!(target: "web_host", "invoke {cmd}");
-            handle_invoke_for(&cmd, &args, cx)
+            let reply = handle_invoke_for(&cmd, &args, cx);
+            // The reply summary keeps a malformed answer (wrong shape, double
+            // wrapping) visible in one debug line instead of only as a page
+            // error later.
+            let summary = match &reply {
+                Some(value) => {
+                    let text = value.to_string();
+                    let cut = text.char_indices().nth(240).map_or(text.len(), |(i, _)| i);
+                    text[..cut].to_string()
+                }
+                None => "<error>".to_string(),
+            };
+            tracing::debug!(target: "web_host", "invoke {cmd} -> {summary}");
+            reply
         }
         "host.log" => {
             let level = request
@@ -323,10 +335,21 @@ fn handle_request_for(label: &str, request: &IpcRequest, cx: &mut App) -> Option
             }
             Value::Null
         }),
-        "window.startDragging" => windows::with_window(label, cx, |window, _| {
-            window.start_window_move();
-            Value::Null
-        }),
+        "window.startDragging" => {
+            // GDK's move drag releases GTK's pointer grab before asking the WM
+            // (the tao/Tauri path); GPUI's own `_NET_WM_MOVERESIZE` send only
+            // works on WMs that tolerate the outstanding grab.
+            #[cfg(target_os = "linux")]
+            let started = windows::begin_move_drag(label, cx);
+            #[cfg(not(target_os = "linux"))]
+            let started = false;
+            if !started {
+                windows::with_window(label, cx, |window, _| {
+                    window.start_window_move();
+                });
+            }
+            Some(Value::Null)
+        }
         "window.startResizeDragging" => windows::with_window(label, cx, |window, _| {
             let direction = request.params.get("direction").and_then(Value::as_str);
             window.start_window_resize(resize_edge(direction));

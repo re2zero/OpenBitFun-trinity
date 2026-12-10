@@ -26,6 +26,10 @@
 
 pub mod acp;
 pub mod runtime;
+// r9: X11 scale selection (GPUI reads Xft.dpi, GDK/GTK use the integer window
+// scale; the web face follows GDK so it matches the Tauri desktop).
+#[cfg(all(feature = "webview", target_os = "linux"))]
+pub mod scale;
 pub mod shell;
 pub mod sleep_prevention;
 pub mod tray;
