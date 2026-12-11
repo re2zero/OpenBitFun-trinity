@@ -10,6 +10,7 @@ export const servicesReqwestOwnerFeatures = [
   'remote-connect',
   'review-platform',
   'speech',
+  'skill-market',
   'skillhub',
   'web-tools',
 ];
@@ -312,6 +313,7 @@ export const optionalDependencyFeatureOwnerRules = [
           'remote-ssh',
           'remote-ssh-concrete',
           'review-platform',
+          'skill-market',
           'speech',
           'skillhub',
           'web-tools',
@@ -477,6 +479,15 @@ export const capabilityContractDependencyRules = [
       )],
       ['openbitfun-desktop', capabilityConsumer([
         capabilityEdge(['agent-api', 'permission', 'workspace-ports']),
+      ])],
+      // r7 T6: the neutral command projection carries the session surface.
+      ['openbitfun-product-commands', capabilityConsumer([
+        capabilityEdge(['agent-api', 'permission', 'workspace-ports']),
+      ])],
+      ['gpui-shell', capabilityConsumer([
+        // r7 T21: `git-port` left with the native changes view; the web git
+        // domain resolves through the shared command layer instead.
+        capabilityEdge(['agent-api']),
       ])],
       ['openbitfun-opencode-adapter', capabilityConsumer([
         capabilityEdge(['hook-function-runtime', 'plugin-runtime']),
@@ -702,6 +713,13 @@ export const capabilityContractDependencyRules = [
         ['external-sources', 'function-agents', 'model-catalog', 'mcp-runtime', 'opencode-plugin-host', 'plugin-runtime', 'product-search', 'product-full', 'ptc-runtime', 'remote-connect', 'tools-mcp', 'tools-image-generation'],
       )],
       ['openbitfun-desktop', capabilityConsumer([
+        capabilityEdge(['agent-runtime']),
+      ])],
+      ['gpui-shell', capabilityConsumer([
+        capabilityEdge(['agent-runtime']),
+      ])],
+      // r7 T6: the neutral command projection hosts the session application.
+      ['openbitfun-product-commands', capabilityConsumer([
         capabilityEdge(['agent-runtime']),
       ])],
       ['openbitfun-product-capabilities', capabilityConsumer([

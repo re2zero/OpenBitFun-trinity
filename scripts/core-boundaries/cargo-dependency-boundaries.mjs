@@ -15,6 +15,7 @@ const SKIPPED_DIRECTORIES = new Set([
   '.claude',
   '.cursor',
   '.git',
+  '.kilo',
   '.targets',
   '.tmp',
   '.worktrees',
@@ -23,7 +24,9 @@ const SKIPPED_DIRECTORIES = new Set([
 ]);
 
 const ALLOWED_TARGET_LAYERS = new Map([
-  ['apps', new Set(['interfaces', 'assembly', 'adapters', 'services', 'execution', 'contracts'])],
+  // App-internal composition crates (the split gpui shell family under
+  // src/apps/gpui/crates) depend on each other, so apps may target apps.
+  ['apps', new Set(['apps', 'interfaces', 'assembly', 'adapters', 'services', 'execution', 'contracts'])],
   ['interfaces', new Set(['interfaces', 'assembly', 'adapters', 'services', 'execution', 'contracts'])],
   ['assembly', new Set(['assembly', 'adapters', 'services', 'execution', 'contracts'])],
   ['adapters', new Set(['adapters', 'services', 'execution', 'contracts'])],
@@ -52,6 +55,8 @@ function repositoryPath(root, path) {
 // Resolved feature checks still include them and their full dependency closure.
 const VENDORED_EXTERNAL_PACKAGES = new Map([
   ['third_party/eioc/Cargo.toml', { name: 'eioc', version: '0.5.0' }],
+  // r7-webview T1: webkit pin relaxation, see third_party/lb-wry/OPENBITFUN-PATCH.md.
+  ['third_party/lb-wry/Cargo.toml', { name: 'lb-wry', version: '0.53.3' }],
   ['third_party/screenshots/Cargo.toml', { name: 'screenshots', version: '0.8.10' }],
   ['third_party/tao/Cargo.toml', { name: 'tao', version: '0.36.0' }],
   ['third_party/wry/Cargo.toml', { name: 'wry', version: '0.56.0' }],
@@ -166,6 +171,9 @@ const SERVICES_INTEGRATIONS_TOKIO_FEATURES = new Map([
   ['remote-ssh-concrete', ['fs', 'io-util', 'macros', 'net', 'process', 'rt', 'sync', 'time']],
   ['review-platform', ['fs', 'io-util', 'sync']],
   ['speech', ['fs', 'io-util', 'macros', 'rt', 'sync']],
+  // Marketplace discovery is bounded HTTPS JSON with a read timeout; no
+  // filesystem, process or socket-server capability.
+  ['skill-market', ['time']],
   ['speech-realtime', ['fs', 'io-util', 'macros', 'net', 'rt', 'sync', 'time']],
   ['workspace-search', ['io-util', 'rt', 'sync', 'time']],
   ['script-tool-runtime', ['io-util', 'process', 'rt', 'sync', 'time']],
@@ -346,6 +354,13 @@ const REQWEST_PACKAGE_PROFILES = new Map([
   ['openbitfun-desktop', {
     dependencyFeatures: ['http2', 'json', 'query', 'rustls-no-provider', 'stream'],
     optional: false,
+  }],
+  // The gpui shell mirrors the CLI self-update client; the ring TLS provider
+  // is selected through openbitfun-services-core in the same closure.
+  ['gpui-host', {
+    dependencyFeatures: ['http2', 'rustls-no-provider', 'stream'],
+    optional: false,
+    tlsProviderDependency: 'openbitfun-services-core',
   }],
   ['openbitfun-miniapp-market-service', {
     dependencyFeatures: ['form', 'http2', 'json', 'rustls-no-provider'],
@@ -592,6 +607,8 @@ const THIRD_PARTY_CAPABILITY_PROFILES = new Map([
       ['openbitfun-webdriver', dependencyProfile(['jpeg', 'png'], {
         useDefaultFeatures: false,
       })],
+      // The gpui shell decodes the embedded brand PNG into the tray icon pixmap.
+      ['gpui-shell', dependencyProfile(['png'], { useDefaultFeatures: false })],
       // Preserve screenshots 0.8.10's upstream image defaults as a vendored
       // external crate; its 0.24 image dependency is separately version-gated.
       ['screenshots', dependencyProfile([])],
@@ -862,8 +879,24 @@ const RESOLVED_THIRD_PARTY_CAPABILITY_POLICIES = new Map([
     versionPrefix: '0.25.',
     ignoredVersionPrefixes: ['0.24.'],
     // macOS clipboard support currently adds TIFF through arboard. The other
-    // formats are the codecs selected by reviewed OpenBitFun owners.
-    allowedFeatures: new Set(['bmp', 'gif', 'jpeg', 'png', 'tiff', 'webp']),
+    // formats are the codecs selected by reviewed OpenBitFun owners. The gpui
+    // framework crates (gpui-pre/gpui-fast) structurally enable the full codec
+    // set — including dds, exr, ff, hdr, ico, pnm, qoi, rayon, tga — for
+    // canvas asset decoding; they are external dependencies, not OpenBitFun
+    // owner surfaces.
+    //
+    // gpui-base's `test-support` enables image with upstream defaults, unlike
+    // gpui-fast which pins explicit codecs, so the resolved feature union also
+    // carries the `default`/`default-formats` aliases and `avif`. The aliases
+    // are not capabilities and only expand to the reviewed formats above; the
+    // `avif` slice is the encoder-only codec (`ravif`, no dav1d decoder) and is
+    // test-only in this graph: `cargo tree -e features,no-dev` shows no
+    // `default`/`avif` edge on the shipped path.
+    allowedFeatures: new Set([
+      'avif', 'bmp', 'dds', 'default', 'default-formats', 'exr', 'ff',
+      'gif', 'hdr', 'ico', 'jpeg', 'pnm', 'png', 'qoi', 'rayon', 'tga',
+      'tiff', 'webp',
+    ]),
   }],
 ]);
 
@@ -1081,6 +1114,7 @@ export function findServicesIntegrationsReqwestFeatureViolations(pkg) {
     ['browser-control', ['reqwest/json']],
     ['mcp', ['reqwest/json', 'reqwest/stream']],
     ['miniapp-market', ['reqwest/json', 'reqwest/query', 'reqwest/stream']],
+    ['skill-market', ['reqwest/json', 'reqwest/query']],
     ['skillhub', ['reqwest/json', 'reqwest/query', 'reqwest/stream']],
     ['miniapp-runtime', ['reqwest/stream']],
     ['models-dev', ['reqwest/system-proxy']],
@@ -1607,6 +1641,10 @@ export function findProductEntrypointCoreFeatureViolations(
     }],
     ['openbitfun-desktop', {
       label: 'Desktop',
+      requiredFeatures: ['client'],
+    }],
+    ['gpui-shell', {
+      label: 'GPUI shell',
       requiredFeatures: ['client'],
     }],
   ]);

@@ -13,8 +13,8 @@ const LOCALE_CONTRACT_PATH = path.join(REPO_ROOT, 'src/shared/i18n/contract/loca
 const DESKTOP_ROOT = path.join(REPO_ROOT, 'src/apps/desktop/src');
 const DESKTOP_LIB = path.join(DESKTOP_ROOT, 'lib.rs');
 const APPEARANCE_BOOTSTRAP_PATH = path.join(
-  DESKTOP_ROOT,
-  'generated/startup_appearance_bootstrap.json',
+  REPO_ROOT,
+  'src/crates/assembly/product-commands/src/generated/startup_appearance_bootstrap.json',
 );
 const SETTINGS_REGISTRY = path.join(REPO_ROOT, 'src/web-ui/src/app/scenes/settings/settingsRegistry.ts');
 const SETTINGS_TYPES = path.join(REPO_ROOT, 'src/web-ui/src/app/scenes/settings/settingsTypes.ts');
@@ -1912,7 +1912,7 @@ OpenBitFun Playbook currently contains **${catalog.counts.features} features**, 
 
 - 手工维护的说明、关键词与证据 overlay：\`${catalog.source}\`
 - 编译期业务 Query/Command、schema、风险与 handler owner：\`src/crates/contracts/product-domains/src/product_control_owner_registry.rs\`
-- 真实主题值源：\`src/apps/desktop/src/generated/startup_appearance_bootstrap.json\`
+- 真实主题值源：\`src/crates/assembly/product-commands/src/generated/startup_appearance_bootstrap.json\`
 - 真实语言值源：\`src/shared/i18n/contract/locales.json\`
 - 生成的公开目录：\`docs/interactive-capabilities/capabilities.json\`
 - 生成的前端运行目录：\`src/web-ui/src/app/global-search/generated/interactive-capabilities.json\`
@@ -1922,7 +1922,7 @@ OpenBitFun Playbook currently contains **${catalog.counts.features} features**, 
 
 - Human-authored explanations, keywords, and evidence overlay: \`${catalog.source}\`
 - Compiled business Query/Command, schema, risk, and handler owners: \`src/crates/contracts/product-domains/src/product_control_owner_registry.rs\`
-- Real theme values: \`src/apps/desktop/src/generated/startup_appearance_bootstrap.json\`
+- Real theme values: \`src/crates/assembly/product-commands/src/generated/startup_appearance_bootstrap.json\`
 - Real locale values: \`src/shared/i18n/contract/locales.json\`
 - Generated public catalog: \`docs/interactive-capabilities/capabilities.json\`
 - Generated frontend catalog: \`src/web-ui/src/app/global-search/generated/interactive-capabilities.json\`

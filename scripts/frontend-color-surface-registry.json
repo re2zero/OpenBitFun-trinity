@@ -210,6 +210,17 @@
       }
     },
     {
+      "id": "gpui",
+      "label": "GPUI desktop shell",
+      "kind": "native-desktop",
+      "owner": "src/apps/gpui rendering the DTK palette truth (dtk-gpui theme crate mapped through the shell theme builder)",
+      "root": "src/apps/gpui",
+      "audit": {
+        "engine": "rust-surface",
+        "baseline": "scripts/theme-color-governance-baseline.gpui.json"
+      }
+    },
+    {
       "id": "miniapp-coding-selfie",
       "label": "Coding Selfie MiniApp",
       "kind": "miniapp",

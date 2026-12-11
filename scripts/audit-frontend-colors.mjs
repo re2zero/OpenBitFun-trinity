@@ -6,15 +6,24 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
+import { createRustSurfaceColorReport } from './audit-rust-surface-colors.mjs';
+
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const REPOSITORY_ROOT = path.resolve(path.dirname(SCRIPT_PATH), '..');
 const DEFAULT_REGISTRY_PATH = path.join(REPOSITORY_ROOT, 'scripts/frontend-color-surface-registry.json');
 const THEME_AUDITOR_PATH = path.join(REPOSITORY_ROOT, 'scripts/audit-theme-colors.mjs');
 const CLI_AUDITOR_PATH = path.join(REPOSITORY_ROOT, 'scripts/audit-cli-theme-colors.mjs');
 const MINIAPP_SOURCE_EXTENSIONS = new Set(['.css', '.html', '.js', '.jsx', '.mjs', '.scss', '.svg', '.ts', '.tsx']);
-const SPECIALIZED_COLOR_OWNER_KINDS = new Set(['bespoke-theme', 'data-viz', 'game-renderer', 'slide-renderer']);
-const SURFACE_KINDS = new Set(['canonical-web', 'contract-owner', 'miniapp', 'native-mobile', 'terminal']);
-const AUDIT_ENGINES = new Set(['cli', 'miniapp', 'native', 'theme']);
+const SPECIALIZED_COLOR_OWNER_KINDS = new Set([
+  'bespoke-theme',
+  'contrast-fallback',
+  'data-viz',
+  'game-renderer',
+  'protocol-palette',
+  'slide-renderer',
+]);
+const SURFACE_KINDS = new Set(['canonical-web', 'contract-owner', 'miniapp', 'native-desktop', 'native-mobile', 'terminal']);
+const AUDIT_ENGINES = new Set(['cli', 'miniapp', 'native', 'rust-surface', 'theme']);
 const CANONICAL_ZERO_METRICS = [
   'colorScopes.appUi.occurrences',
   'colorScopes.appUi.uniqueColors',
@@ -102,7 +111,7 @@ function pathIsWithinRoot(repositoryRoot, candidate) {
   return relative !== '' && !relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative);
 }
 
-function resolveRegistryPath(repositoryRoot, relativePath, label, failures, { allowFile = true, allowDirectory = true } = {}) {
+function resolveRegistryPath(repositoryRoot, relativePath, label, failures, { allowFile = true, allowDirectory = true, allowMissing = false } = {}) {
   if (typeof relativePath !== 'string' || relativePath.trim() === '' || path.isAbsolute(relativePath)) {
     failures.push(`${label} must be a non-empty repository-relative path.`);
     return null;
@@ -113,7 +122,7 @@ function resolveRegistryPath(repositoryRoot, relativePath, label, failures, { al
     return null;
   }
   if (!fs.existsSync(resolved)) {
-    failures.push(`${label} does not exist: ${relativePath}`);
+    if (!allowMissing) failures.push(`${label} does not exist: ${relativePath}`);
     return null;
   }
   const stat = fs.statSync(resolved);
@@ -168,11 +177,22 @@ export function validateRegistry(registry, { repositoryRoot = REPOSITORY_ROOT } 
       ? 'cli'
       : surface.kind === 'native-mobile'
         ? 'native'
-        : surface.kind === 'miniapp'
-          ? 'miniapp'
-          : 'theme';
+        : surface.kind === 'native-desktop'
+          ? 'rust-surface'
+          : surface.kind === 'miniapp'
+            ? 'miniapp'
+            : 'theme';
     if (surface.audit.engine !== expectedEngine) {
       failures.push(`${label}.audit.engine must be ${expectedEngine} for ${surface.kind}.`);
+    }
+    for (const [contractIndex, contractPath] of (surface.audit.includeContracts ?? []).entries()) {
+      resolveRegistryPath(
+        repositoryRoot,
+        contractPath,
+        `${label}.audit.includeContracts[${contractIndex}]`,
+        failures,
+        { allowDirectory: false }
+      );
     }
     if (surface.audit.baseline) {
       resolveRegistryPath(repositoryRoot, surface.audit.baseline, `${label}.audit.baseline`, failures, { allowDirectory: false });
@@ -271,7 +291,13 @@ export function validateRegistry(registry, { repositoryRoot = REPOSITORY_ROOT } 
     if (!/^[a-z0-9-]+$/.test(exclusion?.id ?? '')) failures.push(`${label}.id must be kebab-case.`);
     if (exclusionIds.has(exclusion?.id)) failures.push(`${label}.id duplicates ${exclusion.id}.`);
     exclusionIds.add(exclusion?.id);
-    resolveRegistryPath(repositoryRoot, exclusion?.path, `${label}.path`, failures);
+    // Vendored third-party output (the Monaco copy step) is generated from
+    // node_modules and is legitimately absent in a tree where that step has
+    // not run; the exclusion still applies whenever the path exists. Tracked
+    // generated-output dirs keep the rot check.
+    resolveRegistryPath(repositoryRoot, exclusion?.path, `${label}.path`, failures, {
+      allowMissing: exclusion?.kind === 'generated-third-party',
+    });
     if (typeof exclusion?.kind !== 'string' || exclusion.kind.trim() === '') failures.push(`${label}.kind is required.`);
     if (typeof exclusion?.owner !== 'string' || exclusion.owner.trim() === '') failures.push(`${label}.owner is required.`);
     if (typeof exclusion?.reason !== 'string' || exclusion.reason.trim().length < 24) failures.push(`${label}.reason must explain the boundary.`);
@@ -713,6 +739,8 @@ export function runFrontendColorAudit({
       report = auditCliSurface(surface, repositoryRoot);
     } else if (surface.audit.engine === 'native') {
       report = auditNativeSurface(surface, { repositoryRoot });
+    } else if (surface.audit.engine === 'rust-surface') {
+      report = createRustSurfaceColorReport(surface, { repositoryRoot });
     } else {
       report = auditMiniappSurface(surface, miniappContract, { repositoryRoot });
     }
@@ -796,6 +824,12 @@ function formatSurfaceSummary(surfaceReport) {
   }
   if (surfaceReport.engine === 'native') {
     return `${surfaceReport.filesScanned} files, raw=${surfaceReport.rawColorOccurrences}`;
+  }
+  if (surfaceReport.engine === 'rust-surface') {
+    const owners = surfaceReport.owners.map(owner => `${owner.kind}:${owner.occurrences}`).join(', ') || 'none';
+    return `${surfaceReport.filesScanned} files, production=${surfaceReport.productionColorOccurrences}, ` +
+      `unowned=${surfaceReport.unownedColorOccurrences}, owners=${owners}, ` +
+      `include-contracts=${surfaceReport.includeContractsSatisfied.length}/${surfaceReport.includeContracts.length}`;
   }
   if (surfaceReport.engine === 'miniapp') {
     const specialized = surfaceReport.specializedOwners.map(owner => `${owner.kind}:${owner.occurrences}`).join(', ') || 'none';

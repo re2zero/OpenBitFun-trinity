@@ -11,7 +11,7 @@ const repoRoot = path.resolve(__dirname, '..');
 const webUiRoot = path.join(repoRoot, 'src/web-ui');
 const outputPath = path.join(
   repoRoot,
-  'src/apps/desktop/src/generated/startup_appearance_bootstrap.json',
+  'src/crates/assembly/product-commands/src/generated/startup_appearance_bootstrap.json',
 );
 const desktopBootstrapThemeOutputPath = path.join(
   repoRoot,
