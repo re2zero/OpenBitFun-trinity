@@ -472,7 +472,13 @@ fn create(args: &Value, cx: &mut App) -> Result<Value, String> {
                 }
             });
         WebView::build(builder, window, cx)
-            .map(|webview| cx.new(|_| webview))
+            .map(|webview| {
+                let view = cx.new(|_| webview);
+                // Same DPI bridge correction as the hosting face: the child
+                // lays out in GPUI logical pixels like the main page.
+                windows::apply_webview_page_scale(&view.read(cx), window.scale_factor());
+                view
+            })
             .map_err(|error| format!("failed to create browser webview: {error}"))
     })
     .ok_or_else(|| format!("{CMD}: the main window is not open"))??;

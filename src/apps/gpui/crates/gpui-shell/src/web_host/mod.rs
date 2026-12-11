@@ -157,7 +157,7 @@ impl WebFace {
                 // the wry GTK container, which paints an opaque theme color
                 // that black-boxes transparent faces like the desktop pet)
                 // at runtime instead.
-                windows::apply_transparent_background(web, window, cx);
+                windows::apply_transparent_background(web, cx);
             }
         }
 

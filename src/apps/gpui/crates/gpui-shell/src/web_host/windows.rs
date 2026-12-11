@@ -672,17 +672,7 @@ pub(crate) fn open(
 /// The dtk bridge does not expose lb-wry's builder-time transparency flag;
 /// the same GTK call is available at runtime, so auxiliary faces clear their
 /// webview background right after construction.
-///
-/// Auxiliary faces also render with CSS pixels equal to device pixels
-/// ([`match_aux_page_scale`]): their window is sized from page measurements
-/// in logical units (the Tauri command contract), so a fractional WebKit
-/// device scale would lay the page out at `1 / scale` of the window and clip
-/// the pet and its bubbles.
-pub(crate) fn apply_transparent_background(
-    web: &gpui_kit::Entity<DtkWebView>,
-    window: &Window,
-    cx: &App,
-) {
+pub(crate) fn apply_transparent_background(web: &gpui_kit::Entity<DtkWebView>, cx: &App) {
     let view = web.read(cx);
     match view
         .webview()
@@ -702,40 +692,38 @@ pub(crate) fn apply_transparent_background(
     // without this the transparent face is black-boxed regardless of the
     // webview alpha.
     dtk_gpui::webview::make_container_transparent(view.webview().read(cx));
-    match_aux_page_scale(web, window, cx);
 }
 
-/// The device scale the embedded WebKitGTK view applies on top of GDK's
-/// window scale: WebKit folds the Xft font DPI into its device scale
-/// (`gtk-xft-dpi`), while `gtk_widget_get_scale_factor` reports only GDK's
-/// integer window scale. Measured on the dev machine (Xft.dpi 144, GDK scale
-/// 1): device scale 1.5. Both sources agree whenever either is 1, so the
-/// maximum is exact on every configuration we could measure.
-#[cfg(all(feature = "webview", target_os = "linux"))]
-fn webkit_device_scale(toplevel: &gtk::Window) -> f64 {
-    use gtk::prelude::*;
-
-    let gdk_scale = f64::from(toplevel.scale_factor()).max(1.0);
-    let xft_dpi = gtk::Settings::default()
-        .map(|settings| f64::from(settings.gtk_xft_dpi()) / 1024.0)
-        .filter(|dpi| *dpi > 0.0)
-        .unwrap_or(96.0);
-    gdk_scale.max(xft_dpi / 96.0)
+/// The page zoom the web host must request on top of upstream's DPI bridge
+/// for a bare upstream webview.
+///
+/// `DtkWebView` faces are calibrated inside dtk-gpui itself
+/// (`DtkWebView::set_scale`), so this only covers webviews hosted without that
+/// wrapper - the embedded browser children. The upstream bridge applies
+/// `(gpui_scale / gdk_scale) * zoom`. WebKitGTK's device scale on X11
+/// follows the Xft font DPI - the same source GPUI reads - so with GDK's
+/// integer window scale at 1 (the DDE default; fractional scaling lives in
+/// Xft.dpi) the bridge applies the scale a second time and the page lays out
+/// at `logical / scale` (measured: devicePixelRatio 2.25 at Xft.dpi 144).
+/// `1 / gpui_scale` makes the effective zoom 1, so the page's CSS pixels match
+/// GPUI's logical pixels. With an integer GDK scale the upstream formula
+/// already targets the device scale, so no correction is requested.
+fn page_zoom_correction(gpui_scale: f32, gdk_scale: i32) -> Option<f64> {
+    if gdk_scale > 1 {
+        return None;
+    }
+    let gpui_scale = f64::from(gpui_scale);
+    (gpui_scale > 0.0).then(|| 1.0 / gpui_scale)
 }
 
-/// Requests the page zoom that makes an auxiliary face render at one CSS
-/// pixel per device pixel. The upstream bridge applies
-/// `(gpui_scale / gdk_scale) * zoom`, so the requested zoom is
-/// `gdk_scale / (gpui_scale * device_scale)`.
+/// Applies [`page_zoom_correction`] to a bare upstream webview (the embedded
+/// browser children, which are not wrapped in `DtkWebView`).
 #[cfg(all(feature = "webview", target_os = "linux"))]
-fn match_aux_page_scale(web: &gpui_kit::Entity<DtkWebView>, window: &Window, cx: &App) {
+pub(crate) fn apply_webview_page_scale(view: &gpui_webview::WebView, window_scale: f32) {
     use gtk::prelude::*;
     use lb_wry::WebViewExtUnix as _;
 
-    let Some(toplevel) = web
-        .read(cx)
-        .webview()
-        .read(cx)
+    let Some(toplevel) = view
         .raw()
         .webview()
         .toplevel()
@@ -743,13 +731,13 @@ fn match_aux_page_scale(web: &gpui_kit::Entity<DtkWebView>, window: &Window, cx:
     else {
         return;
     };
-    let gdk_scale = f64::from(toplevel.scale_factor()).max(1.0);
-    let gpui_scale = f64::from(window.scale_factor()).max(0.01);
-    let zoom = gdk_scale / (gpui_scale * webkit_device_scale(&toplevel));
-    if let Err(error) = web.read(cx).webview().read(cx).set_zoom(zoom) {
-        tracing::warn!(target: "web_host", "failed to set the auxiliary page zoom: {error}");
+    let Some(zoom) = page_zoom_correction(window_scale, toplevel.scale_factor()) else {
+        return;
+    };
+    if let Err(error) = view.set_zoom(zoom) {
+        tracing::warn!(target: "web_host", "failed to set the page zoom: {error}");
     } else {
-        tracing::debug!(target: "web_host", "auxiliary page zoom {zoom} requested");
+        tracing::debug!(target: "web_host", "page zoom {zoom} requested");
     }
 }
 
@@ -799,6 +787,19 @@ pub(crate) fn window_bootstrap_script(role: &WindowRole) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_zoom_correction_only_fires_without_an_integer_gdk_scale() {
+        // GDK scale 1: undo the upstream `gpui / gdk` factor so the page keeps
+        // CSS pixels = GPUI logical pixels.
+        assert_eq!(page_zoom_correction(1.5, 1), Some(1.0 / 1.5));
+        assert_eq!(page_zoom_correction(1.0, 1), Some(1.0));
+        // Integer GDK scale: upstream already targets the device scale.
+        assert_eq!(page_zoom_correction(1.5, 2), None);
+        assert_eq!(page_zoom_correction(2.0, 2), None);
+        // Degenerate scale never divides by zero.
+        assert_eq!(page_zoom_correction(0.0, 1), None);
+    }
 
     #[test]
     fn roles_round_trip_through_labels() {

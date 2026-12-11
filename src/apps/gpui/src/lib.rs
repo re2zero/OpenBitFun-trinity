@@ -10,8 +10,6 @@
 
 pub use gpui_foundation::{assets, i18n, theme};
 pub use gpui_host::{cli, diagnostics, instance, storage, update};
-#[cfg(all(feature = "webview", target_os = "linux"))]
-pub use gpui_shell::scale;
 #[cfg(feature = "webview")]
 pub use gpui_shell::web_host;
 pub use gpui_shell::{acp, runtime, shell, sleep_prevention, tray};

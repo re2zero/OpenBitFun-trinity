@@ -118,14 +118,13 @@ tracing-subscriber = { workspace = true }
 keepawake = { workspace = true }
 
 # r9: the X11 web-host details the GPUI platform API does not expose.
-# `gtk` (same 0.18 train dtk-gpui's webview links) gives the title-bar move the
-# GDK path tao/Tauri use; `x11rb` reads the XSettings window scale before GPUI
-# initializes. Both only exist in the `webview` lane.
+# `gtk` (same 0.18 train dtk-gpui's webview links), `gdkx11` and `x11` give the
+# title-bar move the GDK path tao/Tauri use. They only exist in the `webview`
+# lane.
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", optional = true }
 gdkx11 = { version = "0.18", optional = true }
 x11 = { version = "2.21", features = ["xlib"], optional = true }
-x11rb = { workspace = true, optional = true }
 
 [features]
 # r7-webview T1: opt-in web hosting face (Linux X11/XWayland only — upstream
@@ -139,7 +138,6 @@ webview = [
     "dep:gtk",
     "dep:gdkx11",
     "dep:x11",
-    "dep:x11rb",
 ]
 
 [dev-dependencies]
