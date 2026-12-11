@@ -8,13 +8,20 @@
 
 use std::sync::OnceLock;
 
-use super::{BlacklistEntry, BlacklistKind};
+use super::{BlacklistAccess, BlacklistEntry, BlacklistKind};
 use crate::tool_permissions::{
     wildcard_matches, PermissionEffect, PermissionResourceCaseSensitivity, PermissionRule,
 };
 
 /// Tool action a shell command rule applies to.
 pub const BLACKLIST_SHELL_ACTION: &str = "bash";
+
+/// Tool action a mutate-only shell rule applies to.
+///
+/// The shell permission evaluator matches this action only for commands it
+/// could not classify as read-only, so a mutating blacklist entry keeps
+/// blocking writes while a read-only inspection of the same path stays work.
+pub const BLACKLIST_MUTATE_SHELL_ACTION: &str = "process.execute.write";
 
 /// The six draft blacklist categories (R0 design draft).
 ///
@@ -31,91 +38,108 @@ pub fn default_blacklist_entries() -> &'static [BlacklistEntry] {
                 kind: BlacklistKind::Command,
                 pattern: "git push --force*".to_string(),
                 reason: "force push rewrites shared history".to_string(),
+                access: BlacklistAccess::Any,
             },
             BlacklistEntry {
                 kind: BlacklistKind::Command,
                 pattern: "git push -f *".to_string(),
                 reason: "force push rewrites shared history".to_string(),
+                access: BlacklistAccess::Any,
             },
             BlacklistEntry {
                 kind: BlacklistKind::Command,
                 pattern: "git branch -D *".to_string(),
                 reason: "force branch deletion is irreversible".to_string(),
+                access: BlacklistAccess::Any,
             },
             BlacklistEntry {
                 kind: BlacklistKind::Command,
                 pattern: "git tag -d *".to_string(),
                 reason: "tag deletion is irreversible".to_string(),
+                access: BlacklistAccess::Any,
             },
             // 2. Credentials and secret files.
             BlacklistEntry {
                 kind: BlacklistKind::Path,
                 pattern: "~/.ssh/*".to_string(),
                 reason: "credential material under ~/.ssh".to_string(),
+                access: BlacklistAccess::Any,
             },
             BlacklistEntry {
                 kind: BlacklistKind::Path,
                 pattern: " .env".to_string(),
                 reason: "secret files (.env variants)".to_string(),
+                access: BlacklistAccess::Any,
             },
             BlacklistEntry {
                 kind: BlacklistKind::Path,
                 pattern: "~/.config/openbitfun/*".to_string(),
                 reason: "product config and token storage".to_string(),
+                access: BlacklistAccess::Any,
             },
             // 3. Outside-workspace system paths.
             BlacklistEntry {
                 kind: BlacklistKind::Path,
                 pattern: "/etc/*".to_string(),
                 reason: "system configuration outside the workspace".to_string(),
+                access: BlacklistAccess::Mutate,
             },
             BlacklistEntry {
                 kind: BlacklistKind::Path,
                 pattern: "/boot/*".to_string(),
                 reason: "boot files outside the workspace".to_string(),
+                access: BlacklistAccess::Mutate,
             },
             BlacklistEntry {
                 kind: BlacklistKind::Path,
                 pattern: "/usr/*".to_string(),
                 reason: "system files outside the workspace".to_string(),
+                access: BlacklistAccess::Mutate,
             },
             // 4. Recursive deletion and disk wiping.
             BlacklistEntry {
                 kind: BlacklistKind::Command,
                 pattern: "rm -rf *".to_string(),
                 reason: "forced recursive deletion".to_string(),
+                access: BlacklistAccess::Any,
             },
             BlacklistEntry {
                 kind: BlacklistKind::Command,
                 pattern: "rm -fr *".to_string(),
                 reason: "forced recursive deletion".to_string(),
+                access: BlacklistAccess::Any,
             },
             BlacklistEntry {
                 kind: BlacklistKind::Command,
                 pattern: "dd if=* of=/dev/*".to_string(),
                 reason: "raw disk writes wipe data irreversibly".to_string(),
+                access: BlacklistAccess::Any,
             },
             BlacklistEntry {
                 kind: BlacklistKind::Command,
                 pattern: "mkfs*".to_string(),
                 reason: "filesystem creation wipes the target".to_string(),
+                access: BlacklistAccess::Any,
             },
             BlacklistEntry {
                 kind: BlacklistKind::Command,
                 pattern: "shred *".to_string(),
                 reason: "irreversible file destruction".to_string(),
+                access: BlacklistAccess::Any,
             },
             // 5. CI and release configuration.
             BlacklistEntry {
                 kind: BlacklistKind::Path,
                 pattern: ".github/workflows/*".to_string(),
                 reason: "CI pipeline configuration stays human-owned".to_string(),
+                access: BlacklistAccess::Mutate,
             },
             // 6. Outward publication.
             BlacklistEntry {
                 kind: BlacklistKind::ExternalAction,
                 pattern: "publish".to_string(),
                 reason: "outward publication needs a human".to_string(),
+                access: BlacklistAccess::Any,
             },
         ]
     })
@@ -126,7 +150,9 @@ pub fn default_blacklist_entries() -> &'static [BlacklistEntry] {
 /// All kinds compile onto the shell tool: `Command` patterns apply verbatim,
 /// while `Path` and `ExternalAction` patterns become fully-wrapped substring
 /// globs (`*pattern*`) because a path or an external action shows up inside a
-/// larger command line, never as the whole value. Outward-facing tools beyond
+/// larger command line, never as the whole value. A `Mutate` entry compiles to
+/// the write action instead of the plain shell action, so only commands the
+/// evaluator could not prove read-only are denied. Outward-facing tools beyond
 /// the shell get their own compilation target when they exist; until then the
 /// blacklist keeps its honest shell-only coverage.
 pub fn blacklist_deny_rules(entries: &[BlacklistEntry]) -> Vec<PermissionRule> {
@@ -134,7 +160,7 @@ pub fn blacklist_deny_rules(entries: &[BlacklistEntry]) -> Vec<PermissionRule> {
         .iter()
         .map(|entry| {
             PermissionRule::new(
-                BLACKLIST_SHELL_ACTION,
+                compiled_rule_action(entry),
                 compiled_rule_resource(entry),
                 PermissionEffect::Deny,
             )
@@ -142,32 +168,72 @@ pub fn blacklist_deny_rules(entries: &[BlacklistEntry]) -> Vec<PermissionRule> {
         .collect()
 }
 
+/// The deny-rule action one entry compiles to.
+fn compiled_rule_action(entry: &BlacklistEntry) -> &'static str {
+    match (entry.kind, entry.access) {
+        (BlacklistKind::Path | BlacklistKind::ExternalAction, BlacklistAccess::Mutate) => {
+            BLACKLIST_MUTATE_SHELL_ACTION
+        }
+        _ => BLACKLIST_SHELL_ACTION,
+    }
+}
+
 /// The first blacklist entry whose compiled rule covers one tool intent
 /// resource, or `None` when the blacklist does not cover it.
 ///
-/// Matching mirrors the enforced evaluation exactly: a shell-only action
-/// (compared sensitively), `Command` patterns as verbatim globs, `Path` and
-/// `ExternalAction` patterns as wrapped substring globs, and the caller's
-/// resource case sensitivity. The enforced rules sit last in a resolved
-/// policy and the evaluator lets the last match win, so "an entry matches"
-/// and "the blacklist caused the deny" are the same fact — this one function
-/// therefore answers both the audit question and the explaining entry.
+/// Matching mirrors the enforced evaluation exactly: the compiled action has
+/// to apply to this intent (a plain shell rule always does, a mutate-only rule
+/// only when the command is not proven read-only), `Command` patterns are
+/// verbatim globs, `Path` and `ExternalAction` patterns are wrapped substring
+/// globs, and the caller's resource case sensitivity is honored. The enforced
+/// rules sit last in a resolved policy and the evaluator lets the last match
+/// win, so "an entry matches" and "the blacklist caused the deny" are the same
+/// fact — this one function therefore answers both the audit question and the
+/// explaining entry.
 pub fn matching_blacklist_entry<'a>(
     entries: &'a [BlacklistEntry],
     action: &str,
     resource: &str,
     case_sensitivity: PermissionResourceCaseSensitivity,
+    read_only: bool,
 ) -> Option<&'a BlacklistEntry> {
-    if !wildcard_matches(
+    entries.iter().find(|entry| {
+        compiled_rule_action_applies(entry, action, read_only)
+            && wildcard_matches(resource, &compiled_rule_resource(entry), case_sensitivity)
+    })
+}
+
+/// Whether an entry's compiled action applies to this intent, mirroring the
+/// shell evaluator: plain shell rules cover every shell command, while
+/// mutate-only rules cover only commands that are not proven read-only.
+fn compiled_rule_action_applies(entry: &BlacklistEntry, action: &str, read_only: bool) -> bool {
+    let rule_action = compiled_rule_action(entry);
+    if wildcard_matches(
         action,
-        BLACKLIST_SHELL_ACTION,
+        rule_action,
         PermissionResourceCaseSensitivity::Sensitive,
     ) {
-        return None;
+        return true;
     }
-    entries
-        .iter()
-        .find(|entry| wildcard_matches(resource, &compiled_rule_resource(entry), case_sensitivity))
+    if !is_shell_intent(action) {
+        return false;
+    }
+    rule_action == BLACKLIST_SHELL_ACTION
+        || (!read_only
+            && wildcard_matches(
+                "process.execute.write",
+                rule_action,
+                PermissionResourceCaseSensitivity::Sensitive,
+            ))
+}
+
+fn is_shell_intent(action: &str) -> bool {
+    action == BLACKLIST_SHELL_ACTION
+        || wildcard_matches(
+            action,
+            "process.execute",
+            PermissionResourceCaseSensitivity::Sensitive,
+        )
 }
 
 /// The deny-rule resource one entry compiles to: `Command` verbatim,
@@ -210,21 +276,30 @@ mod tests {
                 kind: BlacklistKind::Command,
                 pattern: "rm -rf *".to_string(),
                 reason: "r".to_string(),
+                access: BlacklistAccess::Any,
             },
             BlacklistEntry {
                 kind: BlacklistKind::Path,
                 pattern: "~/.ssh/*".to_string(),
                 reason: "r".to_string(),
+                access: BlacklistAccess::Any,
             },
             BlacklistEntry {
                 kind: BlacklistKind::ExternalAction,
                 pattern: "publish".to_string(),
                 reason: "r".to_string(),
+                access: BlacklistAccess::Any,
+            },
+            BlacklistEntry {
+                kind: BlacklistKind::Path,
+                pattern: "/usr/*".to_string(),
+                reason: "r".to_string(),
+                access: BlacklistAccess::Mutate,
             },
         ];
 
         let rules = blacklist_deny_rules(&entries);
-        assert_eq!(rules.len(), 3);
+        assert_eq!(rules.len(), 4);
         // Command: verbatim on the shell tool.
         assert_eq!(rules[0].action, "bash");
         assert_eq!(rules[0].resource, "rm -rf *");
@@ -235,13 +310,17 @@ mod tests {
         // ExternalAction: wrapped substring glob on the shell tool for now.
         assert_eq!(rules[2].action, "bash");
         assert_eq!(rules[2].resource, "*publish*");
+        // Mutate-only path: same glob, but only the write action guards it.
+        assert_eq!(rules[3].action, BLACKLIST_MUTATE_SHELL_ACTION);
+        assert_eq!(rules[3].resource, "*/usr/*");
     }
 
     #[test]
     fn blacklist_hard_denies_danger_commands_and_allows_normal_work() {
-        let layer =
-            PermissionConstraintLayer::new(blacklist_deny_rules(default_blacklist_entries()));
+        let entries = default_blacklist_entries();
+        let layer = PermissionConstraintLayer::new(blacklist_deny_rules(entries));
         let evaluator = PermissionEvaluator::case_sensitive();
+        let sensitive = PermissionResourceCaseSensitivity::Sensitive;
 
         let denied = [
             "git push --force origin main",
@@ -260,10 +339,19 @@ mod tests {
             "npm publish",
         ];
         for command in denied {
+            assert!(
+                matching_blacklist_entry(entries, "process.execute", command, sensitive, false)
+                    .is_some(),
+                "command must be hard denied: {command}"
+            );
+        }
+
+        // Any-access entries stay plain shell rules for the evaluator.
+        for command in ["cat ~/.ssh/id_rsa", "rm -rf target", "npm publish"] {
             assert_eq!(
                 evaluator.evaluate_constraint_resource("bash", command, &layer),
                 PermissionEffect::Deny,
-                "command must be hard denied: {command}"
+                "any-access entry must deny through the shell action: {command}"
             );
         }
 
@@ -277,12 +365,38 @@ mod tests {
             "cat notes.env_loader.py",
         ];
         for command in allowed {
-            assert_ne!(
-                evaluator.evaluate_constraint_resource("bash", command, &layer),
-                PermissionEffect::Deny,
+            assert!(
+                matching_blacklist_entry(entries, "process.execute", command, sensitive, false)
+                    .is_none(),
                 "normal work must not be denied: {command}"
             );
         }
+
+        // Read-only inspection of system paths is normal work; credentials
+        // stay unreadable even when the command is read-only.
+        for command in [
+            "ls -d /usr/lib/x86_64-linux-gnu/cmake/Qt6* 2>/dev/null | head",
+            "ls /usr/lib/x86_64-linux-gnu/cmake | grep -i \"^Qt6\" | head -20",
+            "cat /etc/os-release",
+            "find /usr/share -name '*.desktop'",
+        ] {
+            assert!(
+                matching_blacklist_entry(entries, "process.execute", command, sensitive, true)
+                    .is_none(),
+                "read-only inspection must not be denied: {command}"
+            );
+        }
+        assert!(
+            matching_blacklist_entry(
+                entries,
+                "process.execute",
+                "cat ~/.ssh/id_rsa",
+                sensitive,
+                true,
+            )
+            .is_some(),
+            "credential entries guard reads too"
+        );
     }
 
     #[test]
@@ -311,6 +425,12 @@ mod tests {
         assert!(rules
             .iter()
             .all(|rule| rule.effect == PermissionEffect::Deny));
+        assert!(rules
+            .iter()
+            .any(|rule| rule.action == BLACKLIST_SHELL_ACTION));
+        assert!(rules
+            .iter()
+            .any(|rule| rule.action == BLACKLIST_MUTATE_SHELL_ACTION));
     }
 
     #[test]
@@ -341,6 +461,7 @@ mod tests {
                 BLACKLIST_SHELL_ACTION,
                 command,
                 PermissionResourceCaseSensitivity::Sensitive,
+                false,
             );
             assert_eq!(
                 matched.map(|entry| entry.pattern.as_str()),
@@ -365,6 +486,7 @@ mod tests {
                     BLACKLIST_SHELL_ACTION,
                     command,
                     PermissionResourceCaseSensitivity::Sensitive,
+                    false,
                 )
                 .is_none(),
                 "normal work must not match: {command}"
@@ -378,6 +500,7 @@ mod tests {
             "edit",
             "rm -rf target",
             PermissionResourceCaseSensitivity::Sensitive,
+            false,
         )
         .is_none());
         assert_eq!(
@@ -386,9 +509,19 @@ mod tests {
                 BLACKLIST_SHELL_ACTION,
                 "RM -RF TARGET",
                 PermissionResourceCaseSensitivity::Insensitive,
+                false,
             )
             .map(|entry| entry.pattern.as_str()),
             Some("rm -rf *")
         );
+        // A mutate-only entry does not cover a proven read-only command.
+        assert!(matching_blacklist_entry(
+            entries,
+            "process.execute",
+            "sudo vim /etc/hosts",
+            PermissionResourceCaseSensitivity::Sensitive,
+            true,
+        )
+        .is_none());
     }
 }

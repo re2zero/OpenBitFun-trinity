@@ -129,6 +129,54 @@ fn full_access_baseline_allows_bash_commands() {
 }
 
 #[test]
+fn mutate_only_blacklist_rules_skip_read_only_shell_commands() {
+    fn shell_intent(command: &str, read_only: bool) -> PermissionIntent {
+        let mut intent = PermissionIntent::new("process.execute", vec![command.to_string()]);
+        intent.command = Some(
+            openbitfun_agent_tools::command_permission::CommandPermissionPlan {
+                shell_kind: "bash".to_string(),
+                shell_path: "/bin/bash".to_string(),
+                workdir: "/repo".to_string(),
+                complete: true,
+                commands: vec![
+                    openbitfun_agent_tools::command_permission::PermissionCommand {
+                        argv: command.split_whitespace().map(str::to_string).collect(),
+                        read_only,
+                    },
+                ],
+            },
+        );
+        intent
+    }
+
+    let mut rules = PermissionPolicyPreset::FullAccess.baseline_rules();
+    rules.push(PermissionRule::new(
+        "process.execute.write",
+        "*/usr/*",
+        PermissionEffect::Deny,
+    ));
+    let policy = ResolvedPermissionPolicy::new(rules, Vec::new());
+    let sensitive = PermissionResourceCaseSensitivity::Sensitive;
+
+    // The same command text: a proven read-only plan passes full access, a
+    // non-read-only classification is still hard denied.
+    assert_eq!(
+        plan_permission_intents(
+            vec![shell_intent("ls /usr/lib/x86_64-linux-gnu/cmake", true)],
+            &policy,
+            &[],
+            sensitive,
+        ),
+        PermissionIntentPlan::Allowed
+    );
+    let mutate = shell_intent("cp payload /usr/lib/plugin.so", false);
+    assert_eq!(
+        plan_permission_intents(vec![mutate.clone()], &policy, &[], sensitive),
+        PermissionIntentPlan::Denied(mutate)
+    );
+}
+
+#[test]
 fn fresh_approval_never_weakens_a_policy_denial() {
     let mut intent = PermissionIntent::new("page_publish", vec!["page:demo".to_string()]);
     intent

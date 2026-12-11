@@ -1080,11 +1080,20 @@ impl ToolPipeline {
                     // TheHost audit: a blacklist-covered deny lands one
                     // BlacklistHit event; every other policy deny lands a
                     // permission note instead. Both observe, never block.
+                    // Mutate-only entries only cover commands the evaluator
+                    // could not prove read-only, so the audit needs the same
+                    // classification the deny used.
+                    let read_only = intent.command.as_ref().is_some_and(|plan| {
+                        plan.complete
+                            && !plan.commands.is_empty()
+                            && plan.commands.iter().all(|command| command.read_only)
+                    });
                     let blacklist_covered = audit_blacklist_hit(
                         &session_id,
                         &intent.action,
                         &intent.resources,
                         case_sensitivity,
+                        read_only,
                     )
                     .await;
                     if !blacklist_covered {

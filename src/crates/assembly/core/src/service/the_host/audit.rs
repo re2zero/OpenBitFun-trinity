@@ -28,6 +28,7 @@ pub async fn audit_blacklist_hit(
     action: &str,
     resources: &[String],
     case_sensitivity: PermissionResourceCaseSensitivity,
+    read_only: bool,
 ) -> bool {
     let service = get_global_the_host_service();
     audit_blacklist_hit_against(
@@ -36,6 +37,7 @@ pub async fn audit_blacklist_hit(
         action,
         resources,
         case_sensitivity,
+        read_only,
     )
     .await
 }
@@ -47,6 +49,7 @@ async fn audit_blacklist_hit_against(
     action: &str,
     resources: &[String],
     case_sensitivity: PermissionResourceCaseSensitivity,
+    read_only: bool,
 ) -> bool {
     // First covered resource wins: the deny reports the whole intent, the
     // event names the entry that explains it. Shell intents carry one
@@ -57,6 +60,7 @@ async fn audit_blacklist_hit_against(
             action,
             resource,
             case_sensitivity,
+            read_only,
         )
         .map(|entry| (resource.as_str(), entry))
     }) else {
@@ -177,7 +181,46 @@ mod tests {
         resources: &[&str],
     ) {
         let owned: Vec<String> = resources.iter().map(|value| value.to_string()).collect();
-        audit_blacklist_hit_against(service, session, action, &owned, SENSITIVE).await;
+        audit_blacklist_hit_against(service, session, action, &owned, SENSITIVE, false).await;
+    }
+
+    #[tokio::test]
+    async fn the_host_audit_only_lands_mutate_hits_for_non_read_only_commands() {
+        let service = new_service(temp_user_root()).await;
+        let case = service
+            .create_case("inspect system paths".to_string(), None)
+            .await
+            .expect("create");
+        service
+            .link_run(&case.id, "session_1")
+            .await
+            .expect("link run");
+        let resources = vec!["ls /usr/lib/x86_64-linux-gnu/cmake".to_string()];
+
+        // The same command text: a proven read-only plan is not a hit for a
+        // mutate-only entry, a non-read-only classification still is.
+        assert!(
+            !audit_blacklist_hit_against(
+                Some(&service),
+                "session_1",
+                "process.execute",
+                &resources,
+                SENSITIVE,
+                true,
+            )
+            .await
+        );
+        assert!(
+            audit_blacklist_hit_against(
+                Some(&service),
+                "session_1",
+                "process.execute",
+                &resources,
+                SENSITIVE,
+                false,
+            )
+            .await
+        );
     }
 
     #[tokio::test]

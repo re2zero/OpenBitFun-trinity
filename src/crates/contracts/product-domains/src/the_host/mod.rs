@@ -17,7 +17,7 @@ mod settings;
 mod workboard;
 pub use blacklist::{
     blacklist_deny_rules, default_blacklist_entries, enforced_blacklist_rules,
-    matching_blacklist_entry, BLACKLIST_SHELL_ACTION,
+    matching_blacklist_entry, BLACKLIST_MUTATE_SHELL_ACTION, BLACKLIST_SHELL_ACTION,
 };
 pub use capability::{SkillEnvelope, SkillEval, SkillKind, SkillSlot, SkillTrust};
 pub use ci::{
@@ -373,6 +373,32 @@ impl BlacklistKind {
     }
 }
 
+/// Access an entry guards.
+///
+/// Credential and publication entries protect the value itself, so reading it
+/// is already the risk. System-path entries protect the files from damage; a
+/// read-only inspection (`ls /usr/lib`, `cat /etc/os-release`) stays normal
+/// work, while any command that may modify the path is still hard-blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BlacklistAccess {
+    /// Block any command that mentions the target, read or write.
+    #[default]
+    Any,
+    /// Block only commands that may modify the target.
+    Mutate,
+}
+
+impl BlacklistAccess {
+    /// Stable wire name used by logs, deny rules, and read models.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BlacklistAccess::Any => "any",
+            BlacklistAccess::Mutate => "mutate",
+        }
+    }
+}
+
 /// One hard-denied danger-zone entry (危险操作黑名单).
 ///
 /// Blacklisted operations are hard-blocked; everything outside the blacklist
@@ -385,6 +411,10 @@ pub struct BlacklistEntry {
     pub pattern: String,
     /// Human-readable reason shown in audits and read models.
     pub reason: String,
+    /// Access this entry guards. Absent in older records means `Any`, which
+    /// keeps their original read-and-write blocking behavior.
+    #[serde(default)]
+    pub access: BlacklistAccess,
 }
 
 /// Kind of an append-only work-case event.
@@ -978,31 +1008,53 @@ mod tests {
         assert_eq!(BlacklistKind::Command.as_str(), "command");
         assert_eq!(BlacklistKind::ExternalAction.as_str(), "external_action");
 
+        assert_eq!(BlacklistAccess::Any.as_str(), "any");
+        assert_eq!(BlacklistAccess::Mutate.as_str(), "mutate");
+
         let entries = vec![
             BlacklistEntry {
                 kind: BlacklistKind::Command,
                 pattern: "rm -rf *".to_string(),
                 reason: "destructive recursive delete".to_string(),
+                access: BlacklistAccess::Any,
             },
             BlacklistEntry {
                 kind: BlacklistKind::Path,
                 pattern: "~/.ssh/**".to_string(),
                 reason: "credential material".to_string(),
+                access: BlacklistAccess::Any,
+            },
+            BlacklistEntry {
+                kind: BlacklistKind::Path,
+                pattern: "/usr/*".to_string(),
+                reason: "system files".to_string(),
+                access: BlacklistAccess::Mutate,
             },
             BlacklistEntry {
                 kind: BlacklistKind::ExternalAction,
                 pattern: "publish/*".to_string(),
                 reason: "outward-facing publication needs a human".to_string(),
+                access: BlacklistAccess::Any,
             },
         ];
 
         let json = serde_json::to_value(&entries).expect("serialize");
         assert_eq!(json[0]["kind"], "command");
         assert_eq!(json[1]["kind"], "path");
-        assert_eq!(json[2]["kind"], "external_action");
+        assert_eq!(json[2]["access"], "mutate");
+        assert_eq!(json[3]["kind"], "external_action");
         let parsed: Vec<BlacklistEntry> =
             serde_json::from_value(json).expect("snake_case kinds must round trip");
         assert_eq!(parsed, entries);
+
+        // A record written before `access` existed keeps blocking any access.
+        let legacy: BlacklistEntry = serde_json::from_value(serde_json::json!({
+            "kind": "path",
+            "pattern": "/usr/*",
+            "reason": "system files",
+        }))
+        .expect("legacy entries without access must still parse");
+        assert_eq!(legacy.access, BlacklistAccess::Any);
     }
 
     #[test]
