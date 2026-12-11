@@ -12,6 +12,7 @@
     feature = "remote-connect",
     feature = "review-platform",
     feature = "speech",
+    feature = "skill-market",
     feature = "skillhub",
     feature = "web-tools",
 ))]
@@ -115,5 +116,7 @@ unsafe extern "system" {}
 #[cfg(feature = "account-identity")]
 pub mod account_identity;
 
+#[cfg(feature = "skill-market")]
+pub mod skill_market;
 #[cfg(feature = "skillhub")]
 pub mod skillhub;

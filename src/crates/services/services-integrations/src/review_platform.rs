@@ -5999,87 +5999,113 @@ async fn github_checks_and_ci(
         return (empty_checks(), Vec::new());
     }
 
-    let mut ci_items = Vec::new();
+    let (status, check_runs) = github_commit_ci_values(ctx, &sha).await;
+    let mut ci_items = github_status_items(status.as_ref());
+    ci_items.extend(github_check_run_items(check_runs.as_ref()));
+
+    let checks = summarize_ci_items(&ci_items);
+    (checks, ci_items)
+}
+
+/// Fetches the two GitHub CI sources for one commit reference (SHA or branch).
+///
+/// Each source is optional: one endpoint failing must not hide the other, and a
+/// caller that needs both can decide how loud the partial read is.
+async fn github_commit_ci_values(
+    ctx: &ProviderContext,
+    commit_ref: &str,
+) -> (Option<Value>, Option<Value>) {
+    let encoded_ref = urlencoding::encode(commit_ref);
     let status_url = format!(
         "{}/repos/{}/{}/commits/{}/status",
-        ctx.api_base_url, ctx.remote.owner, ctx.remote.repository_name, sha
+        ctx.api_base_url, ctx.remote.owner, ctx.remote.repository_name, encoded_ref
     );
-    if let Ok(status) =
-        github_api_get_json(ctx, &status_url, &[], DEFAULT_GH_OUTPUT_MAX_BYTES).await
-    {
-        let statuses = status
-            .get("statuses")
-            .and_then(Value::as_array)
-            .map(|items| items.as_slice())
-            .unwrap_or(&[]);
-        for (index, item) in statuses.iter().enumerate() {
-            ci_items.push(ReviewPlatformCiItem {
-                id: format!(
-                    "status-{}",
-                    first_non_empty(&[value_string(item, "id"), index.to_string()])
-                ),
-                name: first_non_empty(&[
-                    value_string(item, "context"),
-                    value_string(item, "description"),
-                    "Status".to_string(),
-                ]),
-                status: value_string(item, "state"),
-                conclusion: None,
-                detail: optional_string(item, "description"),
-                stage: None,
-                web_url: optional_string(item, "target_url"),
-                log: None,
-                log_truncated: false,
-                started_at: None,
-                finished_at: None,
-            });
-        }
-    }
+    let status = github_api_get_json(ctx, &status_url, &[], DEFAULT_GH_OUTPUT_MAX_BYTES)
+        .await
+        .ok();
 
     let check_runs_url = format!(
         "{}/repos/{}/{}/commits/{}/check-runs",
-        ctx.api_base_url, ctx.remote.owner, ctx.remote.repository_name, sha
+        ctx.api_base_url, ctx.remote.owner, ctx.remote.repository_name, encoded_ref
     );
-    if let Ok(check_runs) = github_api_get_json(
+    let check_runs = github_api_get_json(
         ctx,
         &check_runs_url,
         &[("per_page".to_string(), "100".to_string())],
         DEFAULT_GH_OUTPUT_MAX_BYTES,
     )
     .await
-    {
-        for (index, item) in check_runs
-            .get("check_runs")
-            .and_then(Value::as_array)
-            .map(|items| items.as_slice())
-            .unwrap_or(&[])
-            .iter()
-            .enumerate()
-        {
-            ci_items.push(ReviewPlatformCiItem {
-                id: format!(
-                    "check-run-{}",
-                    first_non_empty(&[value_string(item, "id"), index.to_string()])
-                ),
-                name: first_non_empty(&[value_string(item, "name"), "Check run".to_string()]),
-                status: value_string(item, "status"),
-                conclusion: optional_string(item, "conclusion"),
-                detail: nested_optional_string(item, &["output", "summary"])
-                    .or_else(|| nested_optional_string(item, &["output", "text"]))
-                    .or_else(|| optional_string(item, "details_url")),
-                stage: None,
-                web_url: optional_string(item, "html_url")
-                    .or_else(|| optional_string(item, "details_url")),
-                log: None,
-                log_truncated: false,
-                started_at: optional_string(item, "started_at"),
-                finished_at: optional_string(item, "completed_at"),
-            });
-        }
-    }
+    .ok();
 
-    let checks = summarize_ci_items(&ci_items);
-    (checks, ci_items)
+    (status, check_runs)
+}
+
+fn github_status_items(status: Option<&Value>) -> Vec<ReviewPlatformCiItem> {
+    let Some(status) = status else {
+        return Vec::new();
+    };
+    let statuses = status
+        .get("statuses")
+        .and_then(Value::as_array)
+        .map(|items| items.as_slice())
+        .unwrap_or(&[]);
+    statuses
+        .iter()
+        .enumerate()
+        .map(|(index, item)| ReviewPlatformCiItem {
+            id: format!(
+                "status-{}",
+                first_non_empty(&[value_string(item, "id"), index.to_string()])
+            ),
+            name: first_non_empty(&[
+                value_string(item, "context"),
+                value_string(item, "description"),
+                "Status".to_string(),
+            ]),
+            status: value_string(item, "state"),
+            conclusion: None,
+            detail: optional_string(item, "description"),
+            stage: None,
+            web_url: optional_string(item, "target_url"),
+            log: None,
+            log_truncated: false,
+            started_at: None,
+            finished_at: None,
+        })
+        .collect()
+}
+
+fn github_check_run_items(check_runs: Option<&Value>) -> Vec<ReviewPlatformCiItem> {
+    let Some(check_runs) = check_runs else {
+        return Vec::new();
+    };
+    check_runs
+        .get("check_runs")
+        .and_then(Value::as_array)
+        .map(|items| items.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+        .map(|(index, item)| ReviewPlatformCiItem {
+            id: format!(
+                "check-run-{}",
+                first_non_empty(&[value_string(item, "id"), index.to_string()])
+            ),
+            name: first_non_empty(&[value_string(item, "name"), "Check run".to_string()]),
+            status: value_string(item, "status"),
+            conclusion: optional_string(item, "conclusion"),
+            detail: nested_optional_string(item, &["output", "summary"])
+                .or_else(|| nested_optional_string(item, &["output", "text"]))
+                .or_else(|| optional_string(item, "details_url")),
+            stage: None,
+            web_url: optional_string(item, "html_url")
+                .or_else(|| optional_string(item, "details_url")),
+            log: None,
+            log_truncated: false,
+            started_at: optional_string(item, "started_at"),
+            finished_at: optional_string(item, "completed_at"),
+        })
+        .collect()
 }
 
 async fn github_actions_jobs_for_head_sha(ctx: &ProviderContext, sha: &str) -> Vec<Value> {

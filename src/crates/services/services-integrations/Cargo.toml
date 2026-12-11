@@ -496,6 +496,15 @@ product-full = [
     "web-tools",
     "workspace-search",
 ]
+skill-market = [
+    "openbitfun-services-core/tls-provider",
+    "regex",
+    "reqwest",
+    "reqwest/json",
+    "reqwest/query",
+    "reqwest/rustls-no-provider",
+    "tokio/time",
+]
 skillhub = ["openbitfun-services-core/tls-provider", "reqwest", "reqwest/json", "reqwest/query", "reqwest/rustls-no-provider", "reqwest/stream", "zip", "tempfile", "tokio/fs", "tokio/io-util"]
 ssh_config = ["dep:glob"]
 

@@ -45,6 +45,12 @@ pub(super) fn command_effect(
                                 "process.execute.read_only",
                                 &rule.action,
                                 PermissionResourceCaseSensitivity::Sensitive,
+                            ))
+                        || (!read_only
+                            && wildcard_matches(
+                                "process.execute.write",
+                                &rule.action,
+                                PermissionResourceCaseSensitivity::Sensitive,
                             ));
                     action_matches
                         && (rule.resource == "*"
