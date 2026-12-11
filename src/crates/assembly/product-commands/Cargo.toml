@@ -1,0 +1,74 @@
+[package]
+name = "openbitfun-product-commands"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Neutral product command projection shared by desktop and web hosts"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+futures-util = { workspace = true }
+regex = { workspace = true }
+url = { workspace = true }
+tokio = { workspace = true, features = [
+    "sync",
+    "rt",
+    "macros",
+    "time",
+    "process",
+    "io-util",
+    "fs",
+    "net",
+] }
+openbitfun-agent-runtime = { path = "../../execution/agent-runtime", features = [
+    "agent-runtime",
+] }
+openbitfun-core = { path = "../core", features = [
+    "agent-runtime",
+    "product-search",
+    "workspace-search",
+    "workspace-watch",
+    "ssh-remote",
+    "mcp-runtime",
+    "tools-miniapp",
+    "opencode-plugin-host",
+    "file-watch",
+    "decision-model-credentials",
+    "web-tools",
+    "scheduled-jobs",
+    "dispatch-store",
+] }
+openbitfun-core-types = { path = "../../contracts/core-types" }
+openbitfun-product-domains = { path = "../../contracts/product-domains" }
+openbitfun-runtime-ports = { path = "../../contracts/runtime-ports", features = [
+    "agent-api",
+    "permission",
+    "workspace-ports",
+] }
+openbitfun-events = { path = "../../contracts/events" }
+openbitfun-services-core = { path = "../../services/services-core" }
+openbitfun-services-integrations = { path = "../../services/services-integrations", features = [
+    "speech",
+    "skillhub",
+    "skill-market",
+] }
+
+# Temporary files back staged transfer downloads (lib code).
+tempfile = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+openbitfun-core = { path = "../core", features = ["test-support"] }
+tokio = { workspace = true, features = ["test-util"] }
+uuid = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,459 @@
+//! Neutral application state shared by product hosts.
+//!
+//! Projected from the desktop Tauri app so the GPUI web host serves the same
+//! command surface. Host-owned capabilities (window chrome, interface-layer
+//! clients such as ACP) are injected by the host instead of living here.
+
+use crate::workspace_activation::{
+    spawn_restored_workspace_auto_index, spawn_workspace_background_warmup,
+};
+use openbitfun_core::agentic::side_question::SideQuestionRuntime;
+use openbitfun_core::agentic::{agents, tools};
+use openbitfun_core::infrastructure::ai::{AIClient, AIClientFactory};
+use openbitfun_core::miniapp::{JsWorkerPool, MiniAppManager};
+use openbitfun_core::service::remote_ssh::{
+    global_port_forward_manager, PortForwardManager, RemoteFileService, RemoteTerminalManager,
+    SSHConnectionManager,
+};
+use openbitfun_core::service::{config, filesystem, mcp, search, token_usage, workspace};
+use openbitfun_core::util::errors::*;
+use openbitfun_services_integrations::speech::{SpeechService, SpeechStoragePaths};
+
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use thiserror::Error;
+use tokio::sync::RwLock;
+
+/// Edit menu presentation mode projected from the host menu bar.
+///
+/// The desktop menu bar owns the wiring; the value itself is part of the
+/// neutral state because commands set and read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EditMenuMode {
+    System,
+    Renderer,
+}
+
+/// Whether the end-to-end storage guard redirects user data into a test
+/// sandbox (`OPENBITFUN_E2E_STORAGE_GUARD=1`).
+pub fn e2e_storage_guard_enabled() -> bool {
+    std::env::var("OPENBITFUN_E2E_STORAGE_GUARD")
+        .ok()
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
+/// Errors that can occur when accessing SSH remote services
+#[derive(Error, Debug)]
+pub enum SSHServiceError {
+    #[error("SSH manager not initialized")]
+    ManagerNotInitialized,
+    #[error("Remote file service not initialized")]
+    FileServiceNotInitialized,
+    #[error("Remote terminal manager not initialized")]
+    TerminalManagerNotInitialized,
+}
+
+impl From<SSHServiceError> for String {
+    fn from(e: SSHServiceError) -> Self {
+        e.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthStatus {
+    pub status: String,
+    pub message: String,
+    pub services: HashMap<String, bool>,
+    pub uptime_seconds: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppStatistics {
+    pub sessions_created: u64,
+    pub messages_processed: u64,
+    pub tools_executed: u64,
+    pub uptime_seconds: u64,
+}
+
+/// Remote workspace information
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWorkspace {
+    pub connection_id: String,
+    pub connection_name: String,
+    pub remote_path: String,
+    #[serde(default)]
+    pub ssh_host: String,
+}
+
+pub struct AppState {
+    pub ai_client: Arc<RwLock<Option<AIClient>>>,
+    pub ai_client_factory: Arc<AIClientFactory>,
+    pub side_question_runtime: Arc<SideQuestionRuntime>,
+    pub tool_registry: Arc<Vec<Arc<dyn tools::framework::Tool>>>,
+    pub workspace_service: Arc<workspace::WorkspaceService>,
+    pub workspace_identity_watch_service: Arc<workspace::WorkspaceIdentityWatchService>,
+    pub workspace_id: Arc<RwLock<Option<String>>>,
+    pub config_service: Arc<config::ConfigService>,
+    pub filesystem_service: Arc<filesystem::FileSystemService>,
+    pub workspace_search_service: Arc<search::WorkspaceSearchService>,
+    pub speech_service: Arc<SpeechService>,
+    pub agent_registry: Arc<agents::AgentRegistry>,
+    pub mcp_service: Option<Arc<mcp::MCPService>>,
+    pub token_usage_service: Arc<token_usage::TokenUsageService>,
+    pub miniapp_manager: Arc<MiniAppManager>,
+    pub js_worker_pool: Option<Arc<JsWorkerPool>>,
+    pub statistics: Arc<RwLock<AppStatistics>>,
+    pub macos_edit_menu_mode: Arc<RwLock<EditMenuMode>>,
+    pub start_time: std::time::Instant,
+    // SSH Remote connection state
+    pub ssh_manager: Arc<RwLock<Option<SSHConnectionManager>>>,
+    pub remote_file_service: Arc<RwLock<Option<RemoteFileService>>>,
+    pub remote_terminal_manager: Arc<RwLock<Option<RemoteTerminalManager>>>,
+    /// Local (`-L`) port forwards. Unlike the services above this needs no
+    /// `Option`: it is useful before any connection exists, and its own entry
+    /// points report a missing SSH manager.
+    pub port_forward_manager: PortForwardManager,
+    pub remote_workspace: Arc<RwLock<Option<RemoteWorkspace>>>,
+    pub active_searches: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// Cancellation flags for active file transfers (download/upload), keyed by transfer_id.
+    pub active_transfers: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+impl AppState {
+    pub async fn new_async(
+        token_usage_service: Arc<token_usage::TokenUsageService>,
+        dev_worker_host_path: Option<std::path::PathBuf>,
+    ) -> OpenBitFunResult<Self> {
+        let start_time = std::time::Instant::now();
+
+        let config_service = config::get_global_config_service().await.map_err(|e| {
+            OpenBitFunError::config(format!("Failed to get global config service: {}", e))
+        })?;
+
+        let ai_client = Arc::new(RwLock::new(None));
+        let ai_client_factory = AIClientFactory::get_global().await.map_err(|e| {
+            OpenBitFunError::service(format!("Failed to get global AIClientFactory: {}", e))
+        })?;
+        let side_question_runtime = Arc::new(SideQuestionRuntime::new());
+
+        let tool_registry = {
+            let registry = tools::registry::get_global_tool_registry();
+            let lock = registry.read().await;
+            Arc::new(lock.get_all_tools())
+        };
+
+        let workspace_service = Arc::new(workspace::WorkspaceService::new().await?);
+        let workspace_identity_watch_service = Arc::new(
+            workspace::WorkspaceIdentityWatchService::new(workspace_service.clone()),
+        );
+        workspace::set_global_workspace_service(workspace_service.clone());
+        let filesystem_service = Arc::new(filesystem::FileSystemServiceFactory::create_default());
+        let workspace_search_service = Arc::new(search::WorkspaceSearchService::new());
+        search::set_global_workspace_search_service(workspace_search_service.clone());
+
+        let agent_registry = agents::get_agent_registry();
+
+        let mcp_service = match mcp::MCPService::new(config_service.clone()) {
+            Ok(service) => {
+                log::info!("MCP service initialized successfully");
+                let service = Arc::new(service);
+                mcp::set_global_mcp_service(service.clone());
+                Some(service)
+            }
+            Err(e) => {
+                log::warn!("Failed to initialize MCP service: {}", e);
+                None
+            }
+        };
+        let path_manager = workspace_service.path_manager().clone();
+
+        let miniapp_manager =
+            crate::commands::miniapp::initialize_process_miniapp_manager(path_manager.clone())
+                .await;
+
+        let speech_service = Arc::new(SpeechService::new(SpeechStoragePaths::new(
+            path_manager.speech_models_dir(),
+            path_manager.speech_model_downloads_dir(),
+            path_manager.speech_input_temp_dir(),
+        )));
+        let js_worker_pool = crate::commands::miniapp::build_worker_pool(
+            path_manager,
+            dev_worker_host_path.as_deref(),
+        );
+
+        let statistics = Arc::new(RwLock::new(AppStatistics {
+            sessions_created: 0,
+            messages_processed: 0,
+            tools_executed: 0,
+            uptime_seconds: 0,
+        }));
+
+        let initial_workspace = workspace_service.get_current_workspace().await;
+        let mut restored_workspaces = workspace_service.get_opened_workspaces().await;
+        if let Some(initial_workspace) = initial_workspace.as_ref() {
+            if !restored_workspaces
+                .iter()
+                .any(|workspace| workspace.id == initial_workspace.id)
+            {
+                restored_workspaces.push(initial_workspace.clone());
+            }
+        }
+        let initial_workspace_id = initial_workspace
+            .as_ref()
+            .map(|workspace| workspace.id.clone());
+        let mut index_budget_roots = workspace_service
+            .get_recent_workspaces()
+            .await
+            .into_iter()
+            .filter(|workspace| workspace.workspace_kind != workspace::WorkspaceKind::Remote)
+            .map(|workspace| workspace.root_path)
+            .collect::<Vec<_>>();
+        let mut known_index_roots = index_budget_roots.iter().cloned().collect::<HashSet<_>>();
+        for workspace in workspace_service.list_workspace_infos().await {
+            if workspace.workspace_kind != workspace::WorkspaceKind::Remote
+                && known_index_roots.insert(workspace.root_path.clone())
+            {
+                index_budget_roots.push(workspace.root_path);
+            }
+        }
+
+        // Initialize SSH Remote services synchronously so they're ready before app starts
+        let ssh_data_dir = if e2e_storage_guard_enabled() {
+            workspace_service.path_manager().user_data_dir().join("ssh")
+        } else {
+            dirs::data_local_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                .join("OpenBitFun")
+                .join("ssh")
+        };
+        let ssh_manager = Arc::new(RwLock::new(None));
+        let ssh_manager_clone = ssh_manager.clone();
+        let remote_file_service = Arc::new(RwLock::new(None));
+        let remote_file_service_clone = remote_file_service.clone();
+        let remote_terminal_manager = Arc::new(RwLock::new(None));
+        let remote_terminal_manager_clone = remote_terminal_manager.clone();
+        // Create remote_workspace before spawn so we can pass it in
+        let remote_workspace = Arc::new(RwLock::new(None));
+        let remote_workspace_clone = remote_workspace.clone();
+
+        // Initialize SSH services synchronously (not spawned) so they're ready before app starts
+        let manager = SSHConnectionManager::new(ssh_data_dir.clone());
+        if let Err(e) = manager.load_saved_connections().await {
+            log::error!("Failed to load saved SSH connections: {}", e);
+        } else {
+            log::info!("SSH connections loaded successfully");
+        }
+        if let Err(e) = manager.load_known_hosts().await {
+            log::error!("Failed to load known hosts: {}", e);
+        }
+
+        // Load persisted remote workspaces (may be multiple)
+        match manager.load_remote_workspace().await {
+            Ok(_) => {
+                // Do not prune restore metadata on startup. A saved connection
+                // may be temporarily unavailable because an older profile needs
+                // migration, its password vault cannot be decrypted, or its
+                // config failed to load. Explicit connection deletion already
+                // removes the corresponding workspace records.
+                let workspaces = manager.get_remote_workspaces().await;
+                if !workspaces.is_empty() {
+                    log::info!("Loaded {} persisted remote workspace(s)", workspaces.len());
+                    // Use the first one for the legacy single-workspace field
+                    let first = &workspaces[0];
+                    let app_workspace = RemoteWorkspace {
+                        connection_id: first.connection_id.clone(),
+                        remote_path: first.remote_path.clone(),
+                        connection_name: first.connection_name.clone(),
+                        ssh_host: first.ssh_host.clone(),
+                    };
+                    *remote_workspace_clone.write().await = Some(app_workspace);
+                }
+            }
+            Err(e) => {
+                log::warn!("Failed to load remote workspace: {}", e);
+            }
+        }
+
+        let manager_arc = Arc::new(manager);
+        let manager_for_fs = Arc::new(tokio::sync::RwLock::new(Some(manager_arc.as_ref().clone())));
+        let fs = RemoteFileService::new(manager_for_fs.clone());
+        let tm = RemoteTerminalManager::new(manager_arc.as_ref().clone());
+        // Share the process-wide registry rather than owning a private one: the
+        // Agent tool reaches forwards through the same global, and a mapping
+        // made in the UI has to be visible to the Agent and vice versa.
+        let port_forward_manager = global_port_forward_manager();
+        port_forward_manager
+            .set_ssh_manager(manager_arc.as_ref().clone())
+            .await;
+
+        // Clone for storing in AppState
+        let fs_for_state = fs.clone();
+        let tm_for_state = tm.clone();
+
+        *ssh_manager_clone.write().await = Some((*manager_arc).clone());
+        *remote_file_service_clone.write().await = Some(fs_for_state);
+        *remote_terminal_manager_clone.write().await = Some(tm_for_state);
+
+        // Note: We do NOT activate the global remote workspace state here because
+        // there is no live SSH connection yet. The persisted workspace info is loaded
+        // into self.remote_workspace so the frontend can query it via remote_get_workspace_info
+        // and drive the reconnection flow. The global state will be activated when the
+        // frontend successfully reconnects and calls remote_open_workspace → set_remote_workspace.
+
+        log::info!("SSH Remote services initialized with SFTP, PTY, and known hosts support");
+
+        let app_state = Self {
+            ai_client,
+            ai_client_factory,
+            side_question_runtime,
+            tool_registry,
+            workspace_service,
+            workspace_identity_watch_service,
+            workspace_id: Arc::new(RwLock::new(initial_workspace_id)),
+            config_service,
+            filesystem_service,
+            workspace_search_service,
+            speech_service,
+            agent_registry,
+            mcp_service,
+            token_usage_service,
+            miniapp_manager,
+            js_worker_pool,
+            statistics,
+            macos_edit_menu_mode: Arc::new(RwLock::new(EditMenuMode::System)),
+            start_time,
+            // SSH Remote connection state
+            ssh_manager,
+            remote_file_service,
+            remote_terminal_manager,
+            port_forward_manager,
+            remote_workspace,
+            active_searches: Arc::new(Mutex::new(HashMap::new())),
+            active_transfers: Arc::new(Mutex::new(HashMap::new())),
+        };
+
+        if let Some(workspace_info) = initial_workspace {
+            spawn_workspace_background_warmup(&app_state, workspace_info);
+        }
+        spawn_restored_workspace_auto_index(&app_state, restored_workspaces, index_budget_roots);
+
+        log::info!("AppState initialized successfully");
+        Ok(app_state)
+    }
+
+    pub async fn get_health_status(&self) -> HealthStatus {
+        let mut services = HashMap::new();
+        services.insert(
+            "ai_client".to_string(),
+            self.ai_client.read().await.is_some(),
+        );
+        services.insert("workspace_service".to_string(), true);
+        services.insert("config_service".to_string(), true);
+        services.insert("filesystem_service".to_string(), true);
+        services.insert("workspace_search_service".to_string(), true);
+
+        let all_healthy = services.values().all(|&status| status);
+
+        HealthStatus {
+            status: if all_healthy {
+                "healthy".to_string()
+            } else {
+                "degraded".to_string()
+            },
+            message: if all_healthy {
+                "All services are running normally".to_string()
+            } else {
+                "Some services are unavailable".to_string()
+            },
+            services,
+            uptime_seconds: self.start_time.elapsed().as_secs(),
+        }
+    }
+
+    pub async fn get_statistics(&self) -> AppStatistics {
+        let mut stats = self.statistics.read().await.clone();
+        stats.uptime_seconds = self.start_time.elapsed().as_secs();
+        stats
+    }
+
+    pub fn get_tool_names(&self) -> Vec<String> {
+        self.tool_registry
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect()
+    }
+
+    // SSH Remote connection methods
+
+    /// The remote-workspace slots as the shared command domain reads them
+    /// (r7 T20: the mutation logic lives in
+    /// `commands::remote_workspace::RemoteWorkspaceStore` so the GPUI web host
+    /// serves the same behavior).
+    pub fn remote_workspace_store(
+        &self,
+    ) -> crate::commands::remote_workspace::RemoteWorkspaceStore {
+        crate::commands::remote_workspace::RemoteWorkspaceStore {
+            ssh: self.ssh_manager.clone(),
+            remote_files: self.remote_file_service.clone(),
+            remote_terminals: self.remote_terminal_manager.clone(),
+            current: self.remote_workspace.clone(),
+        }
+    }
+
+    /// Get SSH connection manager synchronously (must be called within async context)
+    pub async fn get_ssh_manager_async(&self) -> Result<SSHConnectionManager, SSHServiceError> {
+        self.remote_workspace_store().ssh_manager().await
+    }
+
+    /// Get remote file service synchronously (must be called within async context)
+    pub async fn get_remote_file_service_async(
+        &self,
+    ) -> Result<RemoteFileService, SSHServiceError> {
+        self.remote_workspace_store().remote_file_service().await
+    }
+
+    /// Get remote terminal manager synchronously (must be called within async context)
+    pub async fn get_remote_terminal_manager_async(
+        &self,
+    ) -> Result<RemoteTerminalManager, SSHServiceError> {
+        self.remote_workspace_store()
+            .remote_terminal_manager()
+            .await
+    }
+
+    /// Set current remote workspace
+    pub async fn set_remote_workspace(
+        &self,
+        workspace: RemoteWorkspace,
+    ) -> Result<(), SSHServiceError> {
+        self.remote_workspace_store()
+            .set_remote_workspace(workspace)
+            .await
+    }
+
+    /// Get current remote workspace
+    pub async fn get_remote_workspace_async(&self) -> Option<RemoteWorkspace> {
+        self.remote_workspace_store().get_remote_workspace().await
+    }
+
+    /// Remove one remote workspace from persistence + registry (`connection_id` + `remote_path`).
+    pub async fn unregister_remote_workspace_entry(&self, connection_id: &str, remote_path: &str) {
+        self.remote_workspace_store()
+            .unregister_remote_workspace_entry(connection_id, remote_path)
+            .await;
+    }
+
+    /// Clear current remote pointer and remove its persisted/registry entry (legacy SSH "close").
+    pub async fn clear_remote_workspace(&self) {
+        self.remote_workspace_store().clear_remote_workspace().await;
+    }
+
+    /// Check if currently in a remote workspace
+    pub async fn is_remote_workspace(&self) -> bool {
+        self.remote_workspace_store().is_remote_workspace().await
+    }
+}

@@ -15782,7 +15782,6 @@ impl ConversationCoordinator {
             agent_profile,
             None,
             None,
-            &[],
         );
 
         Ok(ToolExecutionOptions {

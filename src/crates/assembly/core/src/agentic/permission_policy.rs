@@ -100,7 +100,6 @@ pub(crate) fn resolve_effective_permission_policy(
     agent_profile: Option<&AgentProfileConfig>,
     agent_definition_constraints: Option<&PermissionConstraintLayer>,
     parent_runtime_ceiling: Option<&PermissionRuntimeCeiling>,
-    enforced: &[PermissionRule],
 ) -> ResolvedPermissionPolicy {
     let agent_rules = agent_profile
         .map(|profile| profile.tool_permission_rules.as_slice())
@@ -115,7 +114,7 @@ pub(crate) fn resolve_effective_permission_policy(
                 project: project_rules,
                 child_agent: agent_rules,
                 parent_runtime_ceiling,
-                enforced,
+                enforced: &[],
             })
         }
         None => resolve_permission_policy(PermissionPolicyLayers {
@@ -124,7 +123,7 @@ pub(crate) fn resolve_effective_permission_policy(
             mode,
             project: project_rules,
             agent: agent_rules,
-            enforced,
+            enforced: &[],
         }),
     };
     let Some(agent_definition_constraints) =
@@ -198,7 +197,6 @@ mod tests {
             None,
             None,
             None,
-            &[],
         );
         let evaluator = PermissionEvaluator::case_sensitive();
 
@@ -272,7 +270,6 @@ mod tests {
             Some(&profile),
             None,
             None,
-            &[],
         );
 
         assert_eq!(
@@ -317,7 +314,6 @@ mod tests {
             Some(&child_profile),
             None,
             Some(&ceiling),
-            &[],
         );
         let evaluator = PermissionEvaluator::case_sensitive();
 

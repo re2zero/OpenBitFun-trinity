@@ -669,7 +669,6 @@ impl RoundExecutor {
             agent_profile,
             Some(agent_definition_constraints),
             parent_runtime_ceiling,
-            &[],
         )
     }
 

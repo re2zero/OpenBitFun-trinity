@@ -621,8 +621,12 @@ fn user_rejection_audit_reason(tool_name: &str, feedback: Option<&str>) -> Strin
 #[derive(Debug)]
 enum PermissionExecutionPlan {
     Allowed,
-    Rejected { reason: String },
-    Awaiting(Vec<PendingPermissionReceiver>),
+    Rejected {
+        reason: String,
+    },
+    Awaiting {
+        receivers: Vec<PendingPermissionReceiver>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1319,34 +1323,47 @@ impl ToolPipeline {
         let mut receivers = Vec::with_capacity(requests.len());
         for (index, request) in requests.into_iter().enumerate() {
             let decision = decisions[index].as_ref();
-            let (mut interactive, mut reply, mut source) = match (strategy, decision) {
-                (PermissionApprovalStrategy::ImmediateAllow, _) => {
-                    (false, PermissionReply::Once, PermissionReplySource::ImmediateAllow)
-                }
+            let (mut interactive, mut reply, mut source) =
+                match (strategy, decision) {
+                (PermissionApprovalStrategy::ImmediateAllow, _) => (
+                    false,
+                    PermissionReply::Once,
+                    PermissionReplySource::ImmediateAllow,
+                ),
                 (PermissionApprovalStrategy::Model, Some(decision)) => match decision.outcome {
-                    PermissionDecisionOutcome::Allow => {
-                        (false, PermissionReply::Once, PermissionReplySource::Model)
-                    }
-                    PermissionDecisionOutcome::Deny => (
+                    PermissionDecisionOutcome::Allow => (
                         false,
-                        PermissionReply::Reject {
-                            feedback: Some(if decision.reason_code
-                                == Some(PermissionReasonCode::ProviderError)
-                            {
-                                "Approval provider failed; policy is configured to reject on error"
-                            } else {
-                                "Approval model denied this request"
-                            }
-                            .into()),
-                        },
-                        if decision.reason_code == Some(PermissionReasonCode::ProviderError) {
-                            PermissionReplySource::Model
-                        } else {
-                            PermissionReplySource::ModelDeny
-                        },
+                        PermissionReply::Once,
+                        PermissionReplySource::Model,
                     ),
+                    PermissionDecisionOutcome::Deny => {
+                        let provider_error =
+                            decision.reason_code == Some(PermissionReasonCode::ProviderError);
+                        (
+                            false,
+                            PermissionReply::Reject {
+                                feedback: Some(
+                                    if provider_error {
+                                        "Approval provider failed; policy is configured to reject on error"
+                                    } else {
+                                        "Approval model denied this request"
+                                    }
+                                    .into(),
+                                ),
+                            },
+                            if provider_error {
+                                PermissionReplySource::Model
+                            } else {
+                                PermissionReplySource::ModelDeny
+                            },
+                        )
+                    }
                     PermissionDecisionOutcome::Ask => match options.permission_approval_on_ask {
-                        PermissionApprovalOnAsk::User => (true, PermissionReply::Once, PermissionReplySource::User),
+                        PermissionApprovalOnAsk::User => (
+                            true,
+                            PermissionReply::Once,
+                            PermissionReplySource::User,
+                        ),
                         PermissionApprovalOnAsk::Reject => (
                             false,
                             PermissionReply::Reject {
@@ -1363,7 +1380,11 @@ impl ToolPipeline {
                     },
                     PermissionReplySource::Model,
                 ),
-                _ => (true, PermissionReply::Once, PermissionReplySource::User),
+                _ => (
+                    true,
+                    PermissionReply::Once,
+                    PermissionReplySource::User,
+                ),
             };
             if interactive && !options.permission_user_input_available {
                 interactive = false;
@@ -1921,7 +1942,7 @@ impl ToolPipeline {
                     })?;
                     self.permission_plans.lock().await.insert(
                         task_id.clone(),
-                        PermissionExecutionPlan::Awaiting(receivers),
+                        PermissionExecutionPlan::Awaiting { receivers },
                     );
                 }
             }
@@ -1971,7 +1992,7 @@ impl ToolPipeline {
             PermissionExecutionPlan::Rejected { reason } => {
                 return Ok(PermissionAuthorization::PolicyDenied { reason });
             }
-            PermissionExecutionPlan::Awaiting(receivers) => receivers,
+            PermissionExecutionPlan::Awaiting { receivers, .. } => receivers,
         };
 
         let mut updated_input = serde_json::Map::new();
@@ -2110,7 +2131,7 @@ impl ToolPipeline {
             let Some(plan) = self.permission_plans.lock().await.remove(task_id) else {
                 continue;
             };
-            if let PermissionExecutionPlan::Awaiting(receivers) = plan {
+            if let PermissionExecutionPlan::Awaiting { receivers, .. } = plan {
                 self.cancel_permission_request_ids(
                     receivers
                         .into_iter()
@@ -2164,16 +2185,17 @@ impl ToolPipeline {
                             PermissionApprovalStrategy::Interactive;
                     }
                 }
-                PermissionExecutionPlan::Awaiting(
-                    self.register_permission_requests(
-                        requests,
-                        std::slice::from_ref(task),
-                        &task.context.dialog_turn_id,
-                        &approval_options,
-                        cancellation_token,
-                    )
-                    .await?,
-                )
+                PermissionExecutionPlan::Awaiting {
+                    receivers: self
+                        .register_permission_requests(
+                            requests,
+                            std::slice::from_ref(task),
+                            &task.context.dialog_turn_id,
+                            &approval_options,
+                            cancellation_token,
+                        )
+                        .await?,
+                }
             }
         };
 
