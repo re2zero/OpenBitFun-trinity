@@ -167,6 +167,9 @@ async fn dual_relay_rpc_persistence_and_teardown_are_independent() {
         return;
     }
     let _test_guard = sync_state_tests::ACCOUNT_CONTEXT_TEST_LOCK.lock().await;
+    // The child fixture runs without app setup, so install the desktop host
+    // glue the neutral account runtime dispatches through.
+    install_desktop_account_runtime();
     let official = FixtureHost::new("/v/1.0.2").await;
     let lan = FixtureHost::new("").await;
     let id = current_device_identity().unwrap().device_id;
@@ -882,6 +885,9 @@ async fn starting_a_connected_route_again_only_returns_its_invitation() {
         return;
     }
     let _test_guard = sync_state_tests::ACCOUNT_CONTEXT_TEST_LOCK.lock().await;
+    // The child fixture runs without app setup, so install the desktop host
+    // glue the neutral account runtime dispatches through.
+    install_desktop_account_runtime();
     let attach = serde_json::json!({"cmd":"host_invoke","command":"peer_control_attach","args":{}});
     let ping = serde_json::json!({"cmd":"ping"});
     let official = FixtureHost::new("/v/1.0.2").await;

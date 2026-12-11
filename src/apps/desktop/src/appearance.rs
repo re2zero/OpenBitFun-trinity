@@ -7,6 +7,10 @@ use dark_light::Mode;
 use log::{debug, error, warn};
 use openbitfun_core::infrastructure::try_get_path_manager_arc;
 use openbitfun_core::service::config::types::GlobalConfig;
+use openbitfun_product_commands::commands::appearance::{
+    builtin_appearance, manifest, StartupAppearanceEntry, StartupAppearanceManifest,
+    SYSTEM_APPEARANCE_ID,
+};
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, WebviewUrl};
 
@@ -21,11 +25,6 @@ const AGENT_COMPANION_WINDOW_EDGE_MARGIN: f64 = 8.0;
 static AGENT_COMPANION_WINDOW_OPS: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static AGENT_COMPANION_WINDOW_LAST_POSITION: OnceLock<RwLock<Option<tauri::LogicalPosition<f64>>>> =
     OnceLock::new();
-static STARTUP_APPEARANCE_BOOTSTRAP_MANIFEST: OnceLock<StartupAppearanceBootstrapManifest> =
-    OnceLock::new();
-
-const STARTUP_APPEARANCE_BOOTSTRAP_JSON: &str =
-    include_str!("generated/startup_appearance_bootstrap.json");
 
 fn agent_companion_window_ops() -> &'static tokio::sync::Mutex<()> {
     AGENT_COMPANION_WINDOW_OPS.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -126,41 +125,20 @@ pub struct AppearanceConfig {
     pub accent_color: String,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StartupAppearanceBootstrapManifest {
-    schema_version: u8,
-    default_light_appearance_id: String,
-    default_dark_appearance_id: String,
-    appearances: Vec<StartupAppearanceBootstrapEntry>,
-}
-
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StartupAppearanceBootstrapEntry {
-    id: String,
-    bg_primary: String,
-    bg_secondary: String,
-    bg_scene: String,
-    is_light: bool,
-    text_primary: String,
-    text_muted: String,
-    accent_color: String,
-}
-
-impl StartupAppearanceBootstrapEntry {
-    fn to_appearance_config(&self, selection_id: Option<String>) -> AppearanceConfig {
-        AppearanceConfig {
-            id: self.id.clone(),
-            selection_id,
-            bg_primary: self.bg_primary.clone(),
-            bg_secondary: self.bg_secondary.clone(),
-            bg_scene: self.bg_scene.clone(),
-            is_light: self.is_light,
-            text_primary: self.text_primary.clone(),
-            text_muted: self.text_muted.clone(),
-            accent_color: self.accent_color.clone(),
-        }
+fn to_appearance_config(
+    entry: &StartupAppearanceEntry,
+    selection_id: Option<String>,
+) -> AppearanceConfig {
+    AppearanceConfig {
+        id: entry.id.clone(),
+        selection_id,
+        bg_primary: entry.bg_primary.clone(),
+        bg_secondary: entry.bg_secondary.clone(),
+        bg_scene: entry.bg_scene.clone(),
+        is_light: entry.is_light,
+        text_primary: entry.text_primary.clone(),
+        text_muted: entry.text_muted.clone(),
+        accent_color: entry.accent_color.clone(),
     }
 }
 
@@ -176,9 +154,7 @@ const MAX_BOOTSTRAP_WORKSPACE_STATE_JSON_BYTES: usize = 64 * 1024;
 
 impl Default for AppearanceConfig {
     fn default() -> Self {
-        let default_light_appearance_id = Self::startup_appearance_bootstrap_manifest()
-            .default_light_appearance_id
-            .as_str();
+        let default_light_appearance_id = manifest().default_light_appearance_id.as_str();
         let mut appearance = Self::get_builtin_appearance(default_light_appearance_id).expect(
             "startup appearance bootstrap manifest must include the default light appearance",
         );
@@ -197,24 +173,12 @@ impl AppearanceConfig {
     }
 
     pub fn get_builtin_appearance(appearance_id: &str) -> Option<Self> {
-        Self::startup_appearance_bootstrap_manifest()
-            .appearances
-            .iter()
-            .find(|appearance| appearance.id == appearance_id)
-            .map(|appearance| appearance.to_appearance_config(Some(appearance_id.to_string())))
+        builtin_appearance(appearance_id)
+            .map(|appearance| to_appearance_config(&appearance, Some(appearance_id.to_string())))
     }
 
-    fn startup_appearance_bootstrap_manifest() -> &'static StartupAppearanceBootstrapManifest {
-        STARTUP_APPEARANCE_BOOTSTRAP_MANIFEST.get_or_init(|| {
-            let manifest: StartupAppearanceBootstrapManifest =
-                serde_json::from_str(STARTUP_APPEARANCE_BOOTSTRAP_JSON)
-                    .expect("startup appearance bootstrap manifest must be valid JSON");
-            assert_eq!(
-                manifest.schema_version, 1,
-                "startup appearance bootstrap manifest version is unsupported"
-            );
-            manifest
-        })
+    fn startup_appearance_bootstrap_manifest() -> &'static StartupAppearanceManifest {
+        manifest()
     }
 
     fn load_startup_bootstrap_config() -> StartupBootstrapConfig {
@@ -276,7 +240,7 @@ impl AppearanceConfig {
         let appearance_selection = config_value
             .pointer("/appearance/selection")
             .and_then(|value| value.as_str())
-            .unwrap_or("system")
+            .unwrap_or(SYSTEM_APPEARANCE_ID)
             .to_string();
 
         let global_config: GlobalConfig = match serde_json::from_value(config_value) {
@@ -315,7 +279,7 @@ impl AppearanceConfig {
 
     /// Resolves the selected appearance for splash and window chrome.
     fn resolve_builtin_appearance_id(appearance_id: &str) -> &str {
-        if appearance_id == "system" {
+        if appearance_id == SYSTEM_APPEARANCE_ID {
             let manifest = Self::startup_appearance_bootstrap_manifest();
             return match dark_light::detect() {
                 Mode::Dark => manifest.default_dark_appearance_id.as_str(),

@@ -1,0 +1,27 @@
+/*
+ * The spotlight window is a floating, transparent host window (r7 T17). The
+ * React surface draws its own sheet: the page itself stays transparent so the
+ * rounded frame and shadow sit on the desktop, like the pet and card windows.
+ */
+
+html.openbitfun-spotlight-window-root,
+body.openbitfun-spotlight-window-body,
+body.openbitfun-spotlight-window-body #root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent !important;
+}
+
+.openbitfun-spotlight {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  padding: var(--openbitfun-space-2);
+  border-radius: var(--openbitfun-radius-xl);
+  background: var(--openbitfun-color-surface-raised);
+  box-shadow:
+    inset 0 0 0 var(--openbitfun-border-width-default) var(--openbitfun-color-border-subtle),
+    0 24px 64px var(--openbitfun-shadow-overlay);
+  overflow: hidden;
+}

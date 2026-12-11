@@ -1,6 +1,10 @@
 [workspace]
 members = [
     "src/apps/cli",
+    "src/apps/gpui",
+    "src/apps/gpui/crates/gpui-foundation",
+    "src/apps/gpui/crates/gpui-host",
+    "src/apps/gpui/crates/gpui-shell",
     "src/apps/sdk-host",
     "src/apps/desktop",
     "src/apps/miniapp-shell",
@@ -18,6 +22,7 @@ members = [
     "src/crates/assembly/agent-content",
     "src/crates/assembly/core",
     "src/crates/assembly/external-sources",
+    "src/crates/assembly/product-commands",
     "src/crates/adapters/ai-adapters",
     "src/crates/adapters/opencode-adapter",
     "src/crates/adapters/dsh-adapter",
@@ -59,6 +64,7 @@ members = [
 exclude = [
     "OpenBitFun-Installer/src-tauri",
     "third_party/eioc",
+    "third_party/lb-wry",
     "third_party/tao",
     "third_party/wry",
 ]
@@ -189,6 +195,9 @@ git2 = { version = "0.21", default-features = false, features = ["vendored-libgi
 # Terminal
 portable-pty = "0.8"
 vte = "0.15.0"
+# VT screen model (grid/scrollback/alternate screen) on top of vte parsing.
+# gpui M7 uses it as the terminal emulator backend; serde default is off.
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 clap = { version = "4.6.1", features = ["derive"] }
 crossterm = "0.28"
 ratatui = "0.29"
@@ -225,6 +234,7 @@ tauri = { version = "2.11" }
 wry = { version = "0.56.0", default-features = false }
 tauri-plugin-opener = "2.5"
 tauri-plugin-dialog = "2.7"
+
 tauri-plugin-fs = "2.5"
 tauri-plugin-log = "2.8"
 tauri-plugin-autostart = "2.5"
@@ -235,6 +245,16 @@ tauri-plugin-single-instance = "2.4"
 # webview2-com 0.38 COM types openbitfun-webdriver is built against.
 tauri-plugin-clipboard-manager = "~2.3.3"
 notify-rust = { version = "4.18", default-features = false }
+# M22 gpui tray (StatusNotifierItem) and launch-at-login, sharing the
+# auto-launch version the desktop's tauri-plugin-autostart already pins. ksni
+# needs one of its runtime features; the shell drives it from a plain thread
+# through the blocking facade. The `async-io` flavor is load-bearing: with
+# `tokio` the workspace unifies zbus onto the tokio executor, and then
+# gpui-base's reduce-motion portal follower panics on the executor-less gpui
+# main thread ("there is no reactor running"). Both flavors run the tray the
+# same way; async-io needs no ambient reactor anywhere in the shell.
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+auto-launch = "0.5"
 tauri-build = { version = "2.6", features = [] }
 keepawake = "0.6.0"
 
@@ -314,6 +334,30 @@ russh-keys = "0.45"
 shellexpand = "3"
 rustls = { version = "0.23", default-features = false }
 
+# GPUI desktop shell (experimental native frontend in src/apps/gpui).
+# D20: single-dependency line on gpui-kit; its pinned gpui-pre (zed main
+# snapshot) carries x11/wayland/font-kit by default, so no platform features
+# are selected here.
+# r6-dtk: 0.11.0 pins gpui-pre =0.3.14. The component theme resolves the UI
+# and mono families against the installed system fonts, so the embedded fonts
+# of the retired Ely line leave no gap (D8: the font stack belongs to dtk-gpui
+# from T2 on).
+gpui-kit = "=0.11.0"
+# D20: same single dependency line for the DTK component library — dtk-gpui
+# re-exports theme/icons/widgets and pins the same gpui-kit 0.11.0, so the
+# workspace keeps one gpui-pre graph. r7 T23 replaces the path source (D3:
+# working tree as reference) with a git source: the dtk repo settled with its
+# v0.2.0 release and is pushed. The line tracks upstream `main`; the lock pins
+# the resolved commit, and `cargo update -p dtk-gpui` moves it to main's head.
+dtk-gpui = { git = "https://github.com/re2zero/dtk-gpui.git", branch = "main" }
+# r7-webview T1: the web-host train dtk-gpui's webview crate rides (its
+# workspace.dependencies pin the same gpui-webview 0.11.0 / lb-wry 0.53.3
+# resolved versions), so the workspace keeps one gpui-pre/wry graph;
+# exact-pinned like gpui-kit. Only the gpui-shell lane `webview` feature
+# activates them.
+gpui-webview = "=0.11.0"
+lb-wry = "=0.53.3"
+
 [patch.crates-io]
 # Restore compatibility with Rust's never-type fallback in the Linux D-Bus calls.
 screenshots = { path = "third_party/screenshots" }
@@ -325,6 +369,11 @@ tao = { path = "third_party/tao" }
 # Keep macOS HTML drags in WebKit while preserving native file-drop paths.
 # See third_party/wry/OPENBITFUN-PATCH.md for source and removal conditions.
 wry = { path = "third_party/wry" }
+# r7-webview T1: relax lb-wry 0.53.3's exact webkit2gtk =2.0.1 pin so the
+# gpui webview train and the desktop Tauri train (webkit2gtk =2.0.2) resolve
+# one webkit2gtk 2.0.2 in a single workspace lock. See
+# third_party/lb-wry/OPENBITFUN-PATCH.md for source and removal conditions.
+lb-wry = { path = "third_party/lb-wry" }
 # Tauri 2.11 loses keyboard focus for child webviews after Windows reactivates
 # an `unstable` multi-webview window. Use the upstream fix until released;
 # this revision also adopts tao 0.36, which includes the Windows input deadlock fix.

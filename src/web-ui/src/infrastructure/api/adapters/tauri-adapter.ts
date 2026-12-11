@@ -1,6 +1,7 @@
  
 
 import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import { hasGpuiHost } from '@/platform/gpui-host/runtime';
 import { elapsedMs, nowMs } from '@/shared/utils/timing';
 import { ITransportAdapter, type TransportRequestTiming } from './base';
 import { createLogger } from '@/shared/utils/logger';
@@ -217,8 +218,9 @@ export class TauriTransportAdapter implements ITransportAdapter {
 
   private async doInitialize() {
     try {
-      // Check if Tauri API is available
-      if (typeof window !== 'undefined' && !('__TAURI__' in window)) {
+      // T9: the gpui-webview host has no `__TAURI__` global; `window.ipc` is
+      // the native channel and the aliased @tauri-apps/api/core serves it.
+      if (typeof window !== 'undefined' && !('__TAURI__' in window) && !hasGpuiHost()) {
         log.warn('Tauri API not available, running in non-Tauri environment');
         this.invokeFn = async () => {
           throw new Error('Tauri API is not available. Make sure you are running in a Tauri environment.');

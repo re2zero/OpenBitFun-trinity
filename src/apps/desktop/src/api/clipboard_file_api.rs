@@ -760,26 +760,9 @@ fn generate_unique_path(path: &Path) -> std::path::PathBuf {
     }
 }
 
-pub(crate) fn copy_directory_recursive(source: &Path, target: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(target).map_err(|e| format!("Failed to create directory: {}", e))?;
-
-    for entry in
-        std::fs::read_dir(source).map_err(|e| format!("Failed to read directory: {}", e))?
-    {
-        let entry = entry.map_err(|e| format!("Failed to read directory entry: {}", e))?;
-        let source_path = entry.path();
-        let target_path = target.join(entry.file_name());
-
-        if source_path.is_dir() {
-            copy_directory_recursive(&source_path, &target_path)?;
-        } else {
-            std::fs::copy(&source_path, &target_path)
-                .map_err(|e| format!("Failed to copy file: {}", e))?;
-        }
-    }
-
-    Ok(())
-}
+// r7 T12: the recursive copy primitive moved to the neutral files domain
+// (export_local_file_to_path shares it); keep the desktop call site resolving.
+pub(crate) use openbitfun_product_commands::commands::files::copy_directory_recursive;
 
 #[cfg(test)]
 mod tests {

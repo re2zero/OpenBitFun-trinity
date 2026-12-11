@@ -6,7 +6,7 @@ use openbitfun_core::agentic::tools::{
     implementations::PageManageTool,
 };
 use serde_json::{json, Value};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 #[tokio::test]
 async fn desktop_page_manage_registration_reaches_the_executing_account() {

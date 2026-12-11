@@ -16,11 +16,12 @@ use crate::api::search_api::{
     SearchMetadataResponse,
 };
 use crate::api::workspace_activation::spawn_workspace_background_warmup;
+use openbitfun_product_commands::commands::files;
+
 use crate::startup_trace::DesktopStartupTrace;
 use log::{debug, error, info, warn};
 use openbitfun_core::infrastructure::{
-    BatchedFileSearchProgressSink, FileSearchResult, FileSearchResultGroup, FileTreeNode,
-    SearchMatchType,
+    BatchedFileSearchProgressSink, FileSearchResult, FileSearchResultGroup, SearchMatchType,
 };
 use openbitfun_core::service::file_watch;
 use openbitfun_core::service::remote_ssh::get_remote_workspace_manager;
@@ -29,6 +30,16 @@ use openbitfun_core::service::remote_ssh::{
 };
 use openbitfun_core::service::workspace::{ScanOptions, WorkspaceInfo, WorkspaceKind};
 use openbitfun_core_types::product_identity::hidden_data_directory;
+/// r7 T12: the files-domain request DTOs moved to the neutral projection;
+/// these re-exports keep every existing import path resolving.
+pub use openbitfun_product_commands::commands::files::{
+    CancelSearchRequest, CheckPathExistsRequest, CloseWorkspaceRequest, CreateDirectoryRequest,
+    CreateFileRequest, DeleteDirectoryRequest, DeleteFileRequest, ExplorerGetFileTreeRequest,
+    ExportLocalFileRequest, GetDirectoryChildrenPaginatedRequest, GetDirectoryChildrenRequest,
+    GetFileMetadataRequest, GetFileTreeRequest, ListDirectoryFilesRequest, ReadFileContentRequest,
+    RenameFileRequest, RevealInExplorerRequest, ScanWorkspaceInfoRequest,
+    WorkspaceFileWatchRequest, WriteFileContentRequest,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -410,22 +421,6 @@ pub struct CreateAssistantWorkspaceRequest {}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ScanWorkspaceInfoRequest {
-    #[serde(default)]
-    pub workspace_id: Option<String>,
-    /// Upgrade-only: removed after pre-ID clients are no longer supported.
-    #[serde(default)]
-    pub workspace_path: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CloseWorkspaceRequest {
-    pub workspace_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SetActiveWorkspaceRequest {
     pub workspace_id: String,
 }
@@ -499,17 +494,6 @@ pub struct UpdateAppStatusRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct ReadFileContentRequest {
-    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
-    pub workspace_id: Option<String>,
-    #[serde(rename = "filePath")]
-    pub file_path: String,
-    pub encoding: Option<String>,
-    #[serde(default, rename = "remoteConnectionId")]
-    pub remote_connection_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportAgentCompanionPetPackageRequest {
     pub path: String,
@@ -553,22 +537,6 @@ pub struct ListAgentCompanionPetsResponse {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct WriteFileContentRequest {
-    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
-    pub workspace_id: Option<String>,
-    /// Temporary legacy wire field; current clients select by ID.
-    #[serde(default, rename = "workspacePath")]
-    pub workspace_path: String,
-    #[serde(rename = "filePath")]
-    pub file_path: String,
-    pub content: String,
-    #[serde(default, rename = "remoteConnectionId")]
-    pub remote_connection_id: Option<String>,
-    #[serde(default, rename = "expectedHash")]
-    pub expected_hash: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResetWorkspacePersonaFilesRequest {
     /// Owning assistant workspace ID; authoritative when present.
@@ -579,60 +547,6 @@ pub struct ResetWorkspacePersonaFilesRequest {
     pub workspace_path: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct CheckPathExistsRequest {
-    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
-    pub workspace_id: Option<String>,
-    pub path: String,
-    #[serde(default, rename = "remoteConnectionId")]
-    pub remote_connection_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct GetFileMetadataRequest {
-    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
-    pub workspace_id: Option<String>,
-    pub path: String,
-    #[serde(default, rename = "remoteConnectionId")]
-    pub remote_connection_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct GetFileTreeRequest {
-    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
-    pub workspace_id: Option<String>,
-    pub path: String,
-    pub max_depth: Option<usize>,
-    #[serde(default, rename = "remoteConnectionId")]
-    pub remote_connection_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct GetDirectoryChildrenRequest {
-    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
-    pub workspace_id: Option<String>,
-    pub path: String,
-    #[serde(default, rename = "remoteConnectionId")]
-    pub remote_connection_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GetDirectoryChildrenPaginatedRequest {
-    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
-    pub workspace_id: Option<String>,
-    pub path: String,
-    pub offset: Option<usize>,
-    pub limit: Option<usize>,
-    #[serde(default)]
-    pub remote_connection_id: Option<String>,
-    #[serde(default)]
-    pub sort_by: Option<String>,
-    #[serde(default)]
-    pub sort_order: Option<String>,
-}
-
-pub type ExplorerGetFileTreeRequest = GetFileTreeRequest;
 pub type ExplorerGetChildrenRequest = GetDirectoryChildrenRequest;
 pub type ExplorerGetChildrenPaginatedRequest = GetDirectoryChildrenPaginatedRequest;
 
@@ -740,12 +654,6 @@ pub struct SearchFileContentsRequest {
     pub max_results: Option<usize>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CancelSearchRequest {
-    pub search_id: String,
-}
-
 const DEFAULT_FILENAME_SEARCH_RESULTS: usize = 512;
 const DEFAULT_CONTENT_SEARCH_RESULTS: usize = 1_000;
 const HARD_MAX_SEARCH_RESULTS: usize = 2_000;
@@ -758,72 +666,6 @@ fn resolve_search_limit(requested: Option<usize>, fallback: usize) -> usize {
     requested
         .unwrap_or(fallback)
         .clamp(1, HARD_MAX_SEARCH_RESULTS)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RenameFileRequest {
-    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
-    pub workspace_id: Option<String>,
-    pub old_path: String,
-    pub new_path: String,
-    #[serde(default)]
-    pub remote_connection_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExportLocalFileRequest {
-    #[serde(default)]
-    pub controller_local: bool,
-    #[serde(default)]
-    pub workspace_id: Option<String>,
-    pub source_path: String,
-    pub destination_path: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DeleteFileRequest {
-    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
-    pub workspace_id: Option<String>,
-    pub path: String,
-    #[serde(default, rename = "remoteConnectionId")]
-    pub remote_connection_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DeleteDirectoryRequest {
-    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
-    pub workspace_id: Option<String>,
-    pub path: String,
-    pub recursive: Option<bool>,
-    #[serde(default, rename = "remoteConnectionId")]
-    pub remote_connection_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CreateFileRequest {
-    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
-    pub workspace_id: Option<String>,
-    pub path: String,
-    #[serde(default, rename = "remoteConnectionId")]
-    pub remote_connection_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CreateDirectoryRequest {
-    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
-    pub workspace_id: Option<String>,
-    pub path: String,
-    #[serde(default, rename = "remoteConnectionId")]
-    pub remote_connection_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct RevealInExplorerRequest {
-    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
-    pub workspace_id: Option<String>,
-    pub path: String,
 }
 
 async fn clear_active_workspace_context(
@@ -1975,41 +1817,27 @@ pub async fn close_workspace(
     app: tauri::AppHandle,
     request: CloseWorkspaceRequest,
 ) -> Result<(), String> {
-    let closing = state
-        .workspace_service
-        .get_workspace(&request.workspace_id)
-        .await;
-
-    match state
-        .workspace_service
-        .close_workspace(&request.workspace_id)
-        .await
-    {
-        Ok(_) => {
-            if let Some(ref ws) = closing {
-                if ws.workspace_kind == WorkspaceKind::Remote {
-                    if let Some(rw) = remote_workspace_from_info(ws) {
-                        state
-                            .unregister_remote_workspace_entry(&rw.connection_id, &rw.remote_path)
-                            .await;
-                    }
-                }
+    // The neutral part is the catalog mutation; the desktop side effects
+    // (remote unregistration, selection context) stay in this wrapper.
+    let closing =
+        files::close_workspace(&crate::api::path_target::files_services(&state), request).await?;
+    if let Some(ref ws) = closing {
+        if ws.workspace_kind == WorkspaceKind::Remote {
+            if let Some(rw) = remote_workspace_from_info(ws) {
+                state
+                    .unregister_remote_workspace_entry(&rw.connection_id, &rw.remote_path)
+                    .await;
             }
-
-            if let Some(workspace_info) = state.workspace_service.get_current_workspace().await {
-                apply_active_workspace_context(&state, &app, &workspace_info, None).await;
-            } else {
-                clear_active_workspace_context(&state, &app, None).await;
-            }
-
-            info!("Workspace closed: workspace_id={}", request.workspace_id);
-            Ok(())
-        }
-        Err(e) => {
-            error!("Failed to close workspace: {}", e);
-            Err(format!("Failed to close workspace: {}", e))
         }
     }
+
+    if let Some(workspace_info) = state.workspace_service.get_current_workspace().await {
+        apply_active_workspace_context(&state, &app, &workspace_info, None).await;
+    } else {
+        clear_active_workspace_context(&state, &app, None).await;
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -2408,235 +2236,40 @@ pub async fn scan_workspace_info(
     state: State<'_, AppState>,
     request: ScanWorkspaceInfoRequest,
 ) -> Result<Option<WorkspaceInfoDto>, String> {
-    let service = &state.workspace_service;
-    let record = if let Some(id) = request.workspace_id.as_deref() {
-        service.require_workspace(id).await
-    } else {
-        service
-            .resolve_legacy_workspace_reference(None, &request.workspace_path, None, None)
-            .await
-            .and_then(|record| {
-                record.ok_or_else(|| {
-                    openbitfun_core::OpenBitFunError::service(
-                        "Workspace ID is required for scanning",
-                    )
-                })
-            })
-    }
-    .map_err(|error| error.to_string())?;
-    service
-        .rescan_workspace(&record.id)
-        .await
-        .map(|workspace| Some(WorkspaceInfoDto::from_workspace_info(&workspace)))
-        .map_err(|error| error.to_string())
-}
-
-async fn ensure_directory_request_path(
-    path: &str,
-    remote_connection_id: Option<&str>,
-) -> Result<(), String> {
-    use std::path::Path;
-
-    if let Some(id) = remote_connection_id.filter(|id| !id.trim().is_empty()) {
-        openbitfun_core::service::filesystem::path_operations::resolve_explicit_path_connection(
-            path,
-            id.trim(),
-        )
-        .await?;
-        return Ok(());
-    }
-
-    let path_buf = Path::new(path);
-    if !path_buf.exists() {
-        return Err("Directory does not exist".to_string());
-    }
-    if !path_buf.is_dir() {
-        return Err("Path is not a directory".to_string());
-    }
-
-    Ok(())
-}
-
-fn file_tree_node_to_json(node: FileTreeNode) -> serde_json::Value {
-    let mut json = serde_json::json!({
-        "path": node.path,
-        "name": node.name,
-        "isDirectory": node.is_directory,
-        "size": node.size,
-        "extension": node.extension,
-        "lastModified": node.last_modified
-    });
-
-    if let Some(children) = node.children {
-        json["children"] =
-            serde_json::Value::Array(children.into_iter().map(file_tree_node_to_json).collect());
-    }
-
-    json
-}
-
-fn directory_nodes_to_json(nodes: Vec<FileTreeNode>) -> Vec<serde_json::Value> {
-    nodes
-        .into_iter()
-        .map(|node| {
-            serde_json::json!({
-                "path": node.path,
-                "name": node.name,
-                "isDirectory": node.is_directory,
-                "size": node.size,
-                "extension": node.extension,
-                "lastModified": node.last_modified
-            })
-        })
-        .collect()
-}
-
-async fn directory_connection(
-    state: &State<'_, AppState>,
-    workspace_id: Option<&str>,
-    path: &str,
-    legacy_connection: Option<&str>,
-) -> Result<Option<String>, String> {
-    if let Some(id) = workspace_id {
-        let record = state
-            .workspace_service
-            .require_workspace(id)
-            .await
-            .map_err(|e| e.to_string())?;
-        return record
-            .filesystem_connection_id()
-            .map(|id| id.map(str::to_owned));
-    }
-    state
-        .workspace_service
-        .upgrade_legacy_file_connection(path, None, legacy_connection)
-        .await
-        .map_err(|e| e.to_string())
+    files::scan_workspace_info(&crate::api::path_target::files_services(&state), request).await
 }
 
 async fn get_file_tree_response(
     state: &State<'_, AppState>,
     request: &GetFileTreeRequest,
 ) -> Result<serde_json::Value, String> {
-    use std::path::Path;
-
-    let connection = directory_connection(
-        state,
-        request.workspace_id.as_deref(),
-        &request.path,
-        request.remote_connection_id.as_deref(),
+    files::get_file_tree(
+        &crate::api::path_target::files_services(state),
+        request.clone(),
     )
-    .await?;
-    let preferred = connection.as_deref();
-    ensure_directory_request_path(&request.path, preferred).await?;
-    let filesystem_service = &state.filesystem_service;
-    match filesystem_service
-        .build_file_tree_on_connection(&request.path, preferred)
-        .await
-    {
-        Ok(nodes) => {
-            let root_name = Path::new(&request.path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&request.path);
-
-            let root_node = serde_json::json!({
-                "path": request.path,
-                "name": root_name,
-                "isDirectory": true,
-                "size": null,
-                "extension": null,
-                "lastModified": null,
-                "children": nodes.into_iter().map(file_tree_node_to_json).collect::<Vec<_>>()
-            });
-
-            Ok(serde_json::json!([root_node]))
-        }
-        Err(e) => {
-            error!("Failed to build file tree: {}", e);
-            Err(format!("Failed to build file tree: {}", e))
-        }
-    }
+    .await
 }
 
 async fn get_directory_children_response(
     state: &State<'_, AppState>,
     request: &GetDirectoryChildrenRequest,
 ) -> Result<serde_json::Value, String> {
-    let connection = directory_connection(
-        state,
-        request.workspace_id.as_deref(),
-        &request.path,
-        request.remote_connection_id.as_deref(),
+    files::get_directory_children(
+        &crate::api::path_target::files_services(state),
+        request.clone(),
     )
-    .await?;
-    let preferred = connection.as_deref();
-    ensure_directory_request_path(&request.path, preferred).await?;
-    let filesystem_service = &state.filesystem_service;
-    match filesystem_service
-        .get_directory_contents_on_connection(&request.path, preferred)
-        .await
-    {
-        Ok(nodes) => Ok(serde_json::json!(directory_nodes_to_json(nodes))),
-        Err(e) => {
-            error!("Failed to get directory children: {}", e);
-            Err(format!("Failed to get directory children: {}", e))
-        }
-    }
+    .await
 }
 
 async fn get_directory_children_paginated_response(
     state: &State<'_, AppState>,
     request: &GetDirectoryChildrenPaginatedRequest,
 ) -> Result<serde_json::Value, String> {
-    let offset = request.offset.unwrap_or(0);
-    let limit = request.limit.unwrap_or(100);
-
-    let connection = directory_connection(
-        state,
-        request.workspace_id.as_deref(),
-        &request.path,
-        request.remote_connection_id.as_deref(),
+    files::get_directory_children_paginated(
+        &crate::api::path_target::files_services(state),
+        request.clone(),
     )
-    .await?;
-    let preferred = connection.as_deref();
-    ensure_directory_request_path(&request.path, preferred).await?;
-    let filesystem_service = &state.filesystem_service;
-    match filesystem_service
-        .get_directory_contents_on_connection(&request.path, preferred)
-        .await
-    {
-        Ok(mut nodes) => {
-            openbitfun_core::service::filesystem::sort_directory_nodes(
-                &mut nodes,
-                request.sort_by.as_deref(),
-                request.sort_order.as_deref(),
-            )?;
-            let total = nodes.len();
-            debug!(
-                "Directory page read: explicit_local={}, remote_scope={}, offset={}, limit={}, total={}",
-                preferred == Some(""),
-                preferred.is_some_and(|value| !value.is_empty()),
-                offset,
-                limit,
-                total
-            );
-            let has_more = total > offset.saturating_add(limit);
-            let page_nodes: Vec<_> = nodes.into_iter().skip(offset).take(limit).collect();
-
-            Ok(serde_json::json!({
-                "children": directory_nodes_to_json(page_nodes),
-                "total": total,
-                "hasMore": has_more,
-                "offset": offset,
-                "limit": limit
-            }))
-        }
-        Err(e) => {
-            error!("Failed to get paginated directory children: {}", e);
-            Err(format!("Failed to get paginated directory children: {}", e))
-        }
-    }
+    .await
 }
 
 #[tauri::command]
@@ -3222,40 +2855,7 @@ pub async fn write_file_content(
     state: State<'_, AppState>,
     request: WriteFileContentRequest,
 ) -> Result<(), String> {
-    let target = resolve_desktop_path_target(
-        &state,
-        &request.file_path,
-        request.remote_connection_id.as_deref(),
-        request.workspace_id.as_deref(),
-    )
-    .await?;
-    use openbitfun_core::service::filesystem::path_operations::{
-        write_local_text_checked, write_text_checked,
-    };
-    match target {
-        DesktopPathTarget::Local { resolved_path, .. } => {
-            write_local_text_checked(
-                &state.filesystem_service,
-                &resolved_path.to_string_lossy(),
-                &request.content,
-                request.expected_hash.as_deref(),
-            )
-            .await
-        }
-        DesktopPathTarget::Remote {
-            requested_path,
-            entry,
-        } => {
-            write_text_checked(
-                &state.filesystem_service,
-                &requested_path,
-                &request.content,
-                Some(&entry.connection_id),
-                request.expected_hash.as_deref(),
-            )
-            .await
-        }
-    }
+    files::write_file_content(&crate::api::path_target::files_services(&state), request).await
 }
 
 #[tauri::command]
@@ -3356,48 +2956,8 @@ pub async fn get_file_editor_sync_hash(
     state: State<'_, AppState>,
     request: GetFileMetadataRequest,
 ) -> Result<serde_json::Value, String> {
-    match resolve_desktop_path_target(
-        &state,
-        &request.path,
-        request.remote_connection_id.as_deref(),
-        request.workspace_id.as_deref(),
-    )
-    .await?
-    {
-        DesktopPathTarget::Remote {
-            requested_path,
-            entry,
-        } => {
-            let remote_fs = state
-                .get_remote_file_service_async()
-                .await
-                .map_err(|e| format!("Remote file service not available: {}", e))?;
-            let bytes = remote_fs
-                .read_file(&entry.connection_id, &requested_path)
-                .await
-                .map_err(|e| format!("Failed to read remote file: {}", e))?;
-            let hash = state
-                .filesystem_service
-                .editor_sync_sha256_hex_from_raw_bytes(&bytes);
-            Ok(serde_json::json!({
-                "path": requested_path,
-                "hash": hash,
-                "is_remote": true
-            }))
-        }
-        DesktopPathTarget::Local { resolved_path, .. } => {
-            let hash = state
-                .filesystem_service
-                .editor_sync_content_sha256_hex(&resolved_path.to_string_lossy())
-                .await
-                .map_err(|e| e.to_string())?;
-
-            Ok(serde_json::json!({
-                "path": request.path,
-                "hash": hash
-            }))
-        }
-    }
+    files::get_file_editor_sync_hash(&crate::api::path_target::files_services(&state), request)
+        .await
 }
 
 #[tauri::command]
@@ -3421,86 +2981,7 @@ pub async fn rename_file(
 /// remote workspace path is refused rather than served from a same-looking controller path.
 #[tauri::command]
 pub async fn export_local_file_to_path(request: ExportLocalFileRequest) -> Result<(), String> {
-    for (role, path) in [
-        ("source", request.source_path.as_str()),
-        ("destination", request.destination_path.as_str()),
-    ] {
-        if openbitfun_core::service::workspace::remote_io_for_legacy_or_id(
-            request.workspace_id.as_deref(),
-            request.controller_local,
-            path.trim(),
-        )
-        .await
-        .map_err(|e| e.to_string())?
-        {
-            return Err(format!(
-                "export_local_file_to_path cannot use remote workspace path '{}' as {}: this command only copies between controller-local paths; local filesystem fallback was not attempted",
-                path, role
-            ));
-        }
-    }
-
-    let src = request.source_path;
-    let dst = request.destination_path;
-    tokio::task::spawn_blocking(move || {
-        let dst_path = Path::new(&dst);
-        if let Some(parent) = dst_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-        }
-        let src_path = Path::new(&src);
-        let src_metadata = std::fs::metadata(src_path).map_err(|e| {
-            format!(
-                "Failed to inspect export source '{}': {e}",
-                src_path.display()
-            )
-        })?;
-        if src_metadata.is_dir() {
-            let canonical_source = std::fs::canonicalize(src_path).map_err(|e| {
-                format!(
-                    "Failed to resolve export source '{}': {e}",
-                    src_path.display()
-                )
-            })?;
-            let destination_parent = dst_path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let canonical_parent = std::fs::canonicalize(destination_parent).map_err(|e| {
-                format!(
-                    "Failed to resolve export destination '{}': {e}",
-                    destination_parent.display()
-                )
-            })?;
-            let resolved_destination = if dst_path.exists() {
-                std::fs::canonicalize(dst_path).map_err(|e| {
-                    format!(
-                        "Failed to resolve existing export destination '{}': {e}",
-                        dst_path.display()
-                    )
-                })?
-            } else {
-                canonical_parent.join(
-                    dst_path
-                        .file_name()
-                        .ok_or_else(|| "Export destination has no directory name".to_string())?,
-                )
-            };
-            if resolved_destination == canonical_source
-                || resolved_destination.starts_with(&canonical_source)
-            {
-                return Err("Cannot export a directory into itself".to_string());
-            }
-            super::clipboard_file_api::copy_directory_recursive(src_path, dst_path)?;
-        } else {
-            std::fs::copy(src_path, dst_path)
-                .map_err(|e| format!("Failed to copy export file: {e}"))?;
-        }
-        Ok::<(), String>(())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    files::export_local_file_to_path(request).await
 }
 
 #[tauri::command]
@@ -4761,92 +4242,12 @@ mod archive_tests {
     }
 }
 
-#[derive(Debug, Deserialize)]
-pub struct ListDirectoryFilesRequest {
-    #[serde(default, rename = "workspaceId", alias = "workspace_id")]
-    pub workspace_id: Option<String>,
-    pub path: String,
-    pub extensions: Option<Vec<String>>,
-}
-
 #[tauri::command]
 pub async fn list_directory_files(
     state: State<'_, AppState>,
     request: ListDirectoryFilesRequest,
 ) -> Result<Vec<String>, String> {
-    use std::path::Path;
-
-    match resolve_desktop_path_target(&state, &request.path, None, request.workspace_id.as_deref())
-        .await?
-    {
-        DesktopPathTarget::Remote {
-            requested_path,
-            entry,
-        } => {
-            let remote_fs = state
-                .get_remote_file_service_async()
-                .await
-                .map_err(|e| format!("Remote file service not available: {}", e))?;
-            let entries = remote_fs
-                .read_dir(&entry.connection_id, &requested_path)
-                .await
-                .map_err(|e| format!("Failed to read remote directory: {}", e))?;
-            let mut files: Vec<String> = entries
-                .into_iter()
-                .filter(|e| !e.is_dir)
-                .filter(|e| {
-                    if let Some(ref extensions) = request.extensions {
-                        if let Some(ext) = Path::new(&e.name).extension().and_then(|x| x.to_str()) {
-                            extensions.iter().any(|x| x.eq_ignore_ascii_case(ext))
-                        } else {
-                            false
-                        }
-                    } else {
-                        true
-                    }
-                })
-                .map(|e| e.name)
-                .collect();
-            files.sort();
-            Ok(files)
-        }
-        DesktopPathTarget::Local { resolved_path, .. } => {
-            let dir_path = resolved_path.as_path();
-            if !dir_path.exists() {
-                return Ok(Vec::new());
-            }
-
-            if !dir_path.is_dir() {
-                return Err("Path is not a directory".to_string());
-            }
-
-            let mut files = Vec::new();
-            let entries = std::fs::read_dir(dir_path)
-                .map_err(|e| format!("Failed to read directory: {}", e))?;
-
-            for entry in entries {
-                let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-                let path = entry.path();
-
-                if path.is_file() {
-                    if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-                        if let Some(ref extensions) = request.extensions {
-                            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                                if extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
-                                    files.push(file_name.to_string());
-                                }
-                            }
-                        } else {
-                            files.push(file_name.to_string());
-                        }
-                    }
-                }
-            }
-
-            files.sort();
-            Ok(files)
-        }
-    }
+    files::list_directory_files(&crate::api::path_target::files_services(&state), request).await
 }
 
 #[tauri::command]
@@ -5740,11 +5141,7 @@ pub async fn cancel_search(
     state: State<'_, AppState>,
     request: CancelSearchRequest,
 ) -> Result<(), String> {
-    let mut active_searches = lock_active_searches(&state);
-    if let Some(cancel_flag) = active_searches.remove(&request.search_id) {
-        cancel_flag.store(true, Ordering::Relaxed);
-    }
-
+    files::cancel_search_in_registry(&state.active_searches, request);
     Ok(())
 }
 
@@ -5757,22 +5154,10 @@ pub async fn get_global_config_status() -> Result<bool, String> {
 pub async fn get_model_configs(
     state: State<'_, AppState>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let config_service = &state.config_service;
-
-    match config_service.get_ai_models().await {
-        Ok(models) => {
-            let model_configs: Vec<serde_json::Value> = models
-                .into_iter()
-                .map(|model| serde_json::to_value(model).unwrap_or_default())
-                .collect();
-
-            Ok(model_configs)
-        }
-        Err(e) => {
-            error!("Failed to get AI model configs: {}", e);
-            Err(format!("Failed to get model configurations: {}", e))
-        }
-    }
+    openbitfun_product_commands::commands::agents::get_model_configs(
+        &crate::api::subagent_api::agents_services(&state),
+    )
+    .await
 }
 
 /// Model catalog of the host that renders the current surface.
@@ -5847,49 +5232,6 @@ pub async fn report_ide_control_result(request: IdeControlResultRequest) -> Resu
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceFileWatchRequest {
-    pub workspace_id: String,
-    pub path: String,
-    pub recursive: Option<bool>,
-}
-
-fn ensure_workspace_watch_supported(kind: WorkspaceKind) -> Result<(), String> {
-    if kind == WorkspaceKind::Remote {
-        return Err("Filesystem watching is not available for remote workspaces".into());
-    }
-    Ok(())
-}
-
-async fn file_watch_target(
-    state: &State<'_, AppState>,
-    request: Option<WorkspaceFileWatchRequest>,
-    legacy_path: Option<String>,
-) -> Result<(String, Option<bool>), String> {
-    if let Some(request) = request {
-        let record = state
-            .workspace_service
-            .require_workspace(&request.workspace_id)
-            .await
-            .map_err(|e| e.to_string())?;
-        ensure_workspace_watch_supported(record.workspace_kind)?;
-        return Ok((request.path, request.recursive));
-    }
-    // Temporary 1.0.0 wire ingress; current callers must send the structured ID request.
-    let path = legacy_path.ok_or("Workspace ID is required for filesystem watching")?;
-    if state
-        .workspace_service
-        .upgrade_legacy_file_connection(&path, None, None)
-        .await
-        .map_err(|e| e.to_string())?
-        .is_some()
-    {
-        return Err("Filesystem watching is not available for remote workspaces".into());
-    }
-    Ok((path, None))
-}
-
 #[tauri::command]
 pub async fn start_file_watch(
     state: State<'_, AppState>,
@@ -5897,8 +5239,13 @@ pub async fn start_file_watch(
     path: Option<String>,
     recursive: Option<bool>,
 ) -> Result<(), String> {
-    let (path, scoped_recursive) = file_watch_target(&state, request, path).await?;
-    file_watch::start_file_watch(path, scoped_recursive.or(recursive)).await
+    files::start_file_watch(
+        &crate::api::path_target::files_services(&state),
+        request,
+        path,
+        recursive,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -5907,13 +5254,17 @@ pub async fn stop_file_watch(
     request: Option<WorkspaceFileWatchRequest>,
     path: Option<String>,
 ) -> Result<(), String> {
-    let (path, _) = file_watch_target(&state, request, path).await?;
-    file_watch::stop_file_watch(path).await
+    files::stop_file_watch(
+        &crate::api::path_target::files_services(&state),
+        request,
+        path,
+    )
+    .await
 }
 
 #[tauri::command]
 pub async fn get_watched_paths() -> Result<Vec<String>, String> {
-    file_watch::get_watched_paths().await
+    files::get_watched_paths().await
 }
 
 /// Whether filesystem changes still reach product surfaces, and why not.
@@ -5921,14 +5272,14 @@ pub async fn get_watched_paths() -> Result<Vec<String>, String> {
 /// workspaces, which do their own remote IO.
 #[tauri::command]
 pub async fn get_file_watch_status() -> Result<file_watch::FileWatchStatus, String> {
-    Ok(file_watch::get_file_watch_status())
+    Ok(files::get_file_watch_status())
 }
 
 /// Re-registers every watched root on a fresh native watcher so a surface can
 /// recover from a backend failure after the user fixes its cause.
 #[tauri::command]
 pub async fn retry_file_watch() -> Result<(), String> {
-    file_watch::retry_file_watch().await
+    files::retry_file_watch().await
 }
 
 #[derive(Debug, Deserialize)]
@@ -6231,8 +5582,8 @@ pub async fn refresh_subscription_account(
 #[cfg(test)]
 mod remote_guard_tests {
     use super::{
-        ensure_workspace_watch_supported, export_local_file_to_path, CheckPathExistsRequest,
-        ExportLocalFileRequest, GetFileMetadataRequest, OpenWorkspaceRequest, SearchFilesRequest,
+        export_local_file_to_path, CheckPathExistsRequest, ExportLocalFileRequest,
+        GetFileMetadataRequest, OpenWorkspaceRequest, SearchFilesRequest,
     };
     use openbitfun_core::service::remote_ssh::workspace_state::init_remote_workspace_manager;
 
@@ -6326,13 +5677,6 @@ mod remote_guard_tests {
     }
 
     #[test]
-    fn file_watch_routing_uses_record_kind() {
-        ensure_workspace_watch_supported(super::WorkspaceKind::Normal).unwrap();
-        let error = ensure_workspace_watch_supported(super::WorkspaceKind::Remote).unwrap_err();
-        assert!(error.contains("not available for remote workspaces"));
-    }
-
-    #[test]
     fn legacy_search_files_payload_without_remote_scope_remains_readable() {
         let request: SearchFilesRequest = serde_json::from_value(serde_json::json!({
             "rootPath": "/workspace",
@@ -6417,7 +5761,7 @@ mod file_workspace_id_contract_tests {
         }))
         .unwrap();
         assert_eq!(write.workspace_id.as_deref(), Some("workspace-1"));
-        assert!(write.workspace_path.is_empty());
+        assert!(write.workspace_path.is_none());
         let read: super::ReadFileContentRequest = serde_json::from_value(serde_json::json!({
             "workspaceId":"workspace-1", "filePath":"openbitfun-runtime://current/plans/plan.md"
         }))
@@ -6427,7 +5771,7 @@ mod file_workspace_id_contract_tests {
             "workspacePath":"/legacy/project", "filePath":"/legacy/project/file.txt", "content":"old", "remoteConnectionId":"ssh-old"
         })).unwrap();
         assert!(legacy.workspace_id.is_none());
-        assert_eq!(legacy.workspace_path, "/legacy/project");
+        assert_eq!(legacy.workspace_path.as_deref(), Some("/legacy/project"));
         assert_eq!(legacy.remote_connection_id.as_deref(), Some("ssh-old"));
     }
 }

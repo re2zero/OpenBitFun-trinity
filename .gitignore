@@ -20,9 +20,11 @@ node_modules
 # Build outputs - Frontend
 dist
 dist-ssr
+dist-gpui-host
 *.local
 **/dist
 **/dist-ssr
+**/dist-gpui-host
 !src/crates/contracts/product-domains/src/miniapp/builtin/assets/ppt-live/dist/
 !src/crates/contracts/product-domains/src/miniapp/builtin/assets/ppt-live/dist/ui.bundle.js
 
@@ -154,3 +156,6 @@ AGENTS.override.md
 /src/crates/assembly/core/builtin_skills/visualize/authoring/
 
 /.visualize-runtime/
+
+# Session-relay lane state (plans, journals, archives) stays local to each checkout.
+/.relay/

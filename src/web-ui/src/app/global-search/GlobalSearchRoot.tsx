@@ -57,6 +57,7 @@ import {
   type GlobalSearchItem,
   type GlobalSearchScope,
   type GlobalSearchSnapshot,
+  type GlobalSearchTarget,
 } from './types';
 import './GlobalSearchRoot.scss';
 
@@ -149,6 +150,12 @@ export interface GlobalSearchContentProps {
   initialQuery?: string;
   /** Runs before a result is activated, for example to dismiss a modal. */
   onBeforeActivate?: () => void;
+  /**
+   * Overrides result activation. The spotlight window forwards targets to the
+   * main window (it owns no product stores of its own); the in-app surfaces
+   * keep the default activation.
+   */
+  onActivateTarget?: (target: GlobalSearchTarget) => Promise<void> | void;
   /** Adapts the shared search content to its host surface. */
   variant?: 'modal' | 'embedded';
 }
@@ -158,6 +165,7 @@ export const GlobalSearchContent: React.FC<GlobalSearchContentProps> = ({
   autoFocus = false,
   initialQuery = '',
   onBeforeActivate,
+  onActivateTarget,
   variant = 'embedded',
 }) => {
   const { t: tCommon } = useI18n('common');
@@ -325,12 +333,16 @@ export const GlobalSearchContent: React.FC<GlobalSearchContentProps> = ({
   const activateItem = useCallback(async (item: GlobalSearchItem) => {
     onBeforeActivate?.();
     try {
-      await activateGlobalSearchTarget(item.target, {
-        setActiveWorkspace,
-        selectAssistantWorkspace,
-        openAssistant,
-        tCommon,
-      });
+      if (onActivateTarget) {
+        await onActivateTarget(item.target);
+      } else {
+        await activateGlobalSearchTarget(item.target, {
+          setActiveWorkspace,
+          selectAssistantWorkspace,
+          openAssistant,
+          tCommon,
+        });
+      }
     } catch (error) {
       log.warn('Failed to activate global search target', {
         providerId: item.providerId,
@@ -339,7 +351,7 @@ export const GlobalSearchContent: React.FC<GlobalSearchContentProps> = ({
       });
       notificationService.error(tCommon('nav.search.errors.activationFailed'), { duration: 5000 });
     }
-  }, [onBeforeActivate, openAssistant, selectAssistantWorkspace, setActiveWorkspace, tCommon]);
+  }, [onActivateTarget, onBeforeActivate, openAssistant, selectAssistantWorkspace, setActiveWorkspace, tCommon]);
 
   const handleInputKeyDown = useCallback((event: React.KeyboardEvent<HTMLInputElement>) => {
     if (

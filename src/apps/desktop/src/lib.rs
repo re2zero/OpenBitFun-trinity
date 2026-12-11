@@ -116,8 +116,9 @@ use api::system_api::*;
 use api::tool_api::*;
 use startup_trace::{DesktopStartupTrace, DesktopStartupTraceSnapshot};
 
-pub(crate) const PLUGIN_HOST_LAUNCH_POLICY: openbitfun_core::plugin_host::PluginHostLaunchPolicy =
-    openbitfun_core::plugin_host::PluginHostLaunchPolicy::Enabled;
+// Neutral product facts projected from openbitfun-product-commands (r7 T6);
+// the const lives there so the session application boundary can share it.
+pub(crate) use openbitfun_product_commands::PLUGIN_HOST_LAUNCH_POLICY;
 
 pub(crate) fn ensure_rustls_crypto_provider() {
     openbitfun_core::service::remote_connect::ensure_rustls_crypto_provider();
@@ -362,11 +363,7 @@ fn handle_secondary_launch(app: &tauri::AppHandle) {
     }
 }
 
-pub(crate) fn e2e_storage_guard_enabled() -> bool {
-    std::env::var("OPENBITFUN_E2E_STORAGE_GUARD")
-        .ok()
-        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-}
+pub(crate) use openbitfun_product_commands::state::e2e_storage_guard_enabled;
 
 fn persist_main_window_state(app: &tauri::AppHandle, reason: &str) -> Result<(), String> {
     window_state_support::save(app, reason)
@@ -696,7 +693,14 @@ pub async fn run() {
     );
 
     let step_started = Instant::now();
-    let app_state = match AppState::new_async(token_usage_service).await {
+    // Dev-mode worker_host.js lives in this manifest's resources; bundled
+    // layouts resolve through the shared candidates in the projection crate.
+    let dev_worker_host_path = Some(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("worker_host.js"),
+    );
+    let app_state = match AppState::new_async(token_usage_service, dev_worker_host_path).await {
         Ok(state) => state,
         Err(e) => {
             log::error!("Failed to initialize AppState: {}", e);
@@ -724,13 +728,44 @@ pub async fn run() {
         }
     });
     let step_started = Instant::now();
+    // ACP is an interface-layer client (openbitfun-acp): the desktop host owns
+    // the concrete service and adapts it into the neutral host-effects port
+    // (r7 T6). The shared journal bridges ACP projection replay.
+    let acp_client_service = {
+        let path_manager = get_path_manager_arc();
+        match openbitfun_acp::AcpClientService::new(
+            app_state.config_service.clone(),
+            path_manager.clone(),
+        ) {
+            // `AcpClientService::new` already returns the shared handle.
+            Ok(service) => Some(service),
+            Err(e) => {
+                log::error!("Failed to initialize ACP client service: {}", e);
+                show_fatal_startup_error(&format!(
+                    "OpenBitFun could not initialize its ACP client service and cannot continue.\n\n{e}\n\nSee {} for details.",
+                    logging::early_startup_log_path(&session_log_dir).display()
+                ));
+                return;
+            }
+        }
+    };
+    if let Some(service) = acp_client_service.as_ref() {
+        if let Err(error) = service.configure_execution_journal(Arc::new(
+            runtime::AcpJournalAdapter(session_event_journal.clone()),
+        )) {
+            log::error!("Failed to attach the ACP execution journal: {}", error);
+            return;
+        }
+    }
     let desktop_runtime = match runtime::DesktopRuntimeContext::build(
         coordinator.clone(),
         scheduler.clone(),
         app_state.token_usage_service.clone(),
         app_state.workspace_service.clone(),
         app_state.ssh_manager.clone(),
-        app_state.acp_client_service.clone(),
+        Arc::new(runtime::ProductionDesktopSessionHostEffects::new(
+            acp_client_service.clone(),
+        )),
         session_event_journal.clone(),
     ) {
         Ok(runtime) => runtime,
@@ -738,6 +773,9 @@ pub async fn run() {
             log::error!("Failed to initialize Desktop Agent Runtime: {}", error);
             return;
         }
+    };
+    let acp_client_state = api::acp_client_api::AcpClientState {
+        service: acp_client_service,
     };
     startup_timings.record_elapsed("initialize_desktop_agent_runtime", step_started);
     startup_trace.record_elapsed_step(
@@ -824,6 +862,7 @@ pub async fn run() {
         // window-state: its exit hook can overwrite repairs with stale cached data.
         .manage(window_state_support::MainWindowState::default())
         .manage(app_state)
+        .manage(acp_client_state)
         .manage(miniapp_desktop::DesktopMiniApps::new(miniapp_host_channel))
         .manage(sleep_prevention::SleepPreventionState::default())
         .manage(desktop_runtime)
@@ -1189,6 +1228,11 @@ pub async fn run() {
                 "start_event_loop_with_transport",
                 step_started,
             );
+
+            // Install the desktop glue for the neutral account runtime before
+            // any account runtime use (events and host-invoked behaviors below
+            // route through it).
+            api::remote_connect_api::install_desktop_account_runtime();
 
             // Eagerly initialize the remote connect service so previously
             // paired bots start listening immediately on app startup.
@@ -2299,8 +2343,8 @@ fn init_mcp_servers(app_handle: tauri::AppHandle) {
 
 fn init_acp_clients(app_handle: tauri::AppHandle) {
     tokio::spawn(async move {
-        let state: tauri::State<'_, api::AppState> = app_handle.state();
-        if let Some(service) = state.acp_client_service.as_ref() {
+        let state: tauri::State<'_, api::acp_client_api::AcpClientState> = app_handle.state();
+        if let Some(service) = state.service.as_ref() {
             if let Err(error) = service.initialize_all().await {
                 log::warn!("Failed to initialize ACP clients: {}", error);
             }
@@ -2547,195 +2591,26 @@ pub(crate) async fn deliver_projected_event(
     // demand. Do not duplicate every payload on the per-controller ephemeral channel.
 }
 
-/// Update the rate EMA from a flush that produced `flushed_chars` characters.
+/// Drive the agentic event queue and deliver merged events to the WebView.
 ///
-/// `arm_time` is when the flushed window was armed (the first buffered chunk).
-/// When there is a recorded previous flush, the elapsed interval is measured
-/// from that point so that an idle gap longer than `RATE_EMA_RESET_MS` resets
-/// the estimate instead of blending the old stream's rate into the new one.
-fn update_rate_after_flush(
-    rate_ema: &mut f64,
-    flushed_chars: usize,
-    arm_time: tokio::time::Instant,
-    last_flush_time: &mut Option<tokio::time::Instant>,
-) {
-    let now = tokio::time::Instant::now();
-    let elapsed = last_flush_time
-        .map(|t| now - t)
-        .unwrap_or_else(|| arm_time.elapsed());
-    *rate_ema = crate::api::event_coalescer::update_rate_ema(*rate_ema, flushed_chars, elapsed);
-    *last_flush_time = Some(now);
-}
-
-/// Flush all buffered chunks as merged events and feed the flushed content
-/// volume back into the rate estimate that sizes the next window.
-async fn flush_coalesced<D, F>(
-    deliver: &mut D,
-    coalescer: &mut crate::api::event_coalescer::TextChunkCoalescer,
-    rate_ema: &mut f64,
-    arm_time: tokio::time::Instant,
-    last_flush_time: &mut Option<tokio::time::Instant>,
-) where
-    D: FnMut(AgenticEvent) -> F,
-    F: std::future::Future<Output = ()>,
-{
-    let flushed_chars = coalescer.buffered_chars();
-    update_rate_after_flush(rate_ema, flushed_chars, arm_time, last_flush_time);
-    for event in coalescer.flush() {
-        deliver(event).await;
-    }
-}
-
-/// Drive the agentic event queue: route raw events to internal subscribers,
-/// coalesce streamed text chunks, and deliver merged events through `deliver`.
-///
-/// Scheduling contract:
-/// - The coalescing window is armed as soon as the first chunk is buffered
-///   (even while the queue is still being drained), so the window counts from
-///   the first chunk, not from the end of the drain.
-/// - The window timer is only polled at the outer `select!`. Under sustained
-///   load the queue may stay non-empty and the drain loop never exits, so an
-///   expired deadline is also honored inside the drain: the buffered text is
-///   flushed in place before processing continues. Text therefore waits at
-///   most one window regardless of queue pressure.
+/// The scheduling loop itself (coalescing windows, rate EMA, deadline-in-drain
+/// semantics) is the neutral `openbitfun_product_commands::event_delivery`
+/// implementation shared with the GPUI web face (r7-webview T8); this host
+/// only supplies the Tauri deliver closure.
 async fn event_loop_driver<D, F>(
     event_queue: Arc<openbitfun_core::agentic::events::EventQueue>,
     event_router: Arc<openbitfun_core::agentic::events::EventRouter>,
-    mut deliver: D,
+    deliver: D,
 ) where
     D: FnMut(AgenticEvent) -> F,
     F: std::future::Future<Output = ()>,
 {
-    use crate::api::event_coalescer::{
-        next_flush_deadline, next_window, TextChunkCoalescer, INITIAL_RATE_EMA_CPS,
-    };
-    use tokio::time::{sleep_until, Instant};
-
-    let mut coalescer = TextChunkCoalescer::new();
-    let mut flush_deadline: Option<Instant> = None;
-    // Instant at which the current `flush_deadline` was armed. Kept in sync
-    // with the deadline so flushes can measure the actual window elapsed.
-    let mut flush_arm_time: Option<Instant> = None;
-    // Instant of the previous flush. Used to detect idle gaps that should
-    // reset the stream-rate EMA.
-    let mut last_flush_time: Option<Instant> = None;
-    // Measured stream rate (chars/sec), blended per window flush. Starts at
-    // the reference rate so the first window matches the previous fixed
-    // 50ms behavior.
-    let mut rate_ema = INITIAL_RATE_EMA_CPS;
-    let mut last_window = next_window(rate_ema);
-
-    loop {
-        let window_timer = async {
-            match flush_deadline {
-                Some(deadline) => sleep_until(deadline).await,
-                // No buffered chunks: wait for the queue without a timer.
-                None => std::future::pending::<()>().await,
-            }
-        };
-
-        tokio::select! {
-            _ = event_queue.wait_for_events() => {
-                loop {
-                    let batch = event_queue.dequeue_configured_batch().await;
-                    if batch.is_empty() {
-                        break;
-                    }
-
-                    for envelope in batch {
-                        // Route to internal subscribers (e.g. RemoteSessionStateTracker)
-                        // sequentially so that text chunks are appended in order.
-                        // Internal routing stays on the raw events; only the
-                        // WebView / peer delivery below is coalesced.
-                        if let Err(e) = event_router.route(envelope.clone()).await {
-                            log::warn!("Internal event routing failed: {:?}", e);
-                        }
-
-                        // A non-chunk event flushes pending text immediately.
-                        // Capture the flushed volume and the arm time before the
-                        // coalescer drains, then feed it into the rate estimate
-                        // through the same path as a timer-driven flush.
-                        let pre_flush_chars = coalescer.buffered_chars();
-                        let arm_time = flush_arm_time;
-                        let pushed = coalescer.push(envelope.event);
-                        let did_flush = !pushed.is_empty();
-
-                        for event in pushed {
-                            deliver(event).await;
-                        }
-
-                        if did_flush && pre_flush_chars > 0 {
-                            if let Some(arm) = arm_time {
-                                update_rate_after_flush(
-                                    &mut rate_ema,
-                                    pre_flush_chars,
-                                    arm,
-                                    &mut last_flush_time,
-                                );
-                            }
-                        }
-
-                        // Arm the coalescing window as soon as the first chunk
-                        // is buffered so the window counts while the drain is
-                        // still running; clear a stale deadline when a flush
-                        // (e.g. a non-chunk event) drained the buffer.
-                        if coalescer.is_pending() && flush_deadline.is_none() {
-                            last_window = next_window(rate_ema);
-                        }
-                        let now = Instant::now();
-                        let new_deadline = next_flush_deadline(
-                            coalescer.is_pending(),
-                            flush_deadline,
-                            now,
-                            last_window,
-                        );
-                        // Keep the arm time in sync with the deadline: record
-                        // it when the window is armed, clear it when drained.
-                        match (flush_deadline, new_deadline) {
-                            (None, Some(_)) => flush_arm_time = Some(now),
-                            (Some(_), None) => flush_arm_time = None,
-                            _ => {}
-                        }
-                        flush_deadline = new_deadline;
-                    }
-
-                    // The window timer is only polled at the outer select, but
-                    // the queue may stay non-empty under sustained load. Honor
-                    // an expired deadline here so the throttle semantics hold
-                    // (text waits at most one window) no matter how busy the
-                    // queue is.
-                    if flush_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                        let arm_time = flush_arm_time
-                            .expect("arm_time must be set when a deadline is armed");
-                        flush_deadline = None;
-                        flush_arm_time = None;
-                        flush_coalesced(
-                            &mut deliver,
-                            &mut coalescer,
-                            &mut rate_ema,
-                            arm_time,
-                            &mut last_flush_time,
-                        )
-                        .await;
-                    }
-                }
-            }
-            _ = window_timer => {
-                let arm_time = flush_arm_time
-                    .expect("arm_time must be set when a deadline is armed");
-                flush_deadline = None;
-                flush_arm_time = None;
-                flush_coalesced(
-                    &mut deliver,
-                    &mut coalescer,
-                    &mut rate_ema,
-                    arm_time,
-                    &mut last_flush_time,
-                )
-                .await;
-            }
-        }
-    }
+    openbitfun_product_commands::event_delivery::event_loop_driver(
+        event_queue,
+        event_router,
+        deliver,
+    )
+    .await;
 }
 
 fn start_event_loop_with_transport(

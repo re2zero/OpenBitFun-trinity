@@ -1,0 +1,146 @@
+[package]
+name = "gpui-shell"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "Main window shell of the OpenBitFun GPUI desktop: window chrome, session views, task board, and in-window pages"
+
+[dependencies]
+openbitfun-core = { path = "../../../../../src/crates/assembly/core", features = [
+    "i18n-runtime",
+    # Embedded runtime closure, aligned with `src/apps/cli/Cargo.toml` (PLAN M3):
+    # the reviewed CLI owner-feature closure plus the Code Agent atomic tool
+    # owners. Do not replace with `product-full`.
+    "agent-runtime",
+    "product-search",
+    "workspace-search",
+    "document-read",
+    "subscription-auth",
+    "remote-connect",
+    "external-sources",
+    # r9: workspace row icons — the web face renders the same workspace rows
+    # as the desktop, backed by the shared WorkspaceService icon store.
+    "workspace-icons",
+    "plugin-runtime",
+    "opencode-plugin-host",
+    "ssh-remote",
+    # r7-webview T20: the detached-dispatch controller (SSH targets).
+    "dispatch-store",
+    "tools-pages",
+    "tools-basic",
+    "tools-git",
+    "tools-mcp",
+    "tools-browser-web",
+    "tools-computer-use",
+    "tools-image-analysis",
+    # Upstream main folds image generation and office documents into the
+    # `core.basic` provider group, so the Cli delivery profile rejects a host
+    # that ships the group without these owners (the CLI closure carries both).
+    "tools-image-generation",
+    "tools-office-documents",
+    "tools-agent-control",
+    # G-G2: the AI commit-message generator goes through the core GitFunctionAgent.
+    "function-agents",
+    "review-platform",
+    # r7-webview T19: the MiniApp manager/worker own the same app catalog,
+    # drafts and host primitives the desktop host serves.
+    "tools-miniapp",
+] }
+# E3 batch 5: the ACP agents page reads and writes the external-agent config
+# through the core ACP client service (the same service the desktop host
+# serves). Only the client role is needed here; the server role stays with the
+# hosts that embed OpenBitFun as an agent.
+openbitfun-acp = { path = "../../../../../src/crates/interfaces/acp", default-features = false, features = [
+    "client",
+] }
+openbitfun-agent-runtime = { path = "../../../../../src/crates/execution/agent-runtime", features = ["agent-runtime"] }
+openbitfun-core-types = { path = "../../../../../src/crates/contracts/core-types" }
+openbitfun-events = { path = "../../../../../src/crates/contracts/events" }
+openbitfun-product-domains = { path = "../../../../../src/crates/contracts/product-domains", features = [
+    "external-sources",
+    # r7-webview T19: the host-owned MiniApp presentation registry.
+    "miniapp",
+] }
+# r7-webview T8: the web-face event pump drives the same neutral delivery
+# pipeline (coalescer + scheduling) as the desktop host. Command domains
+# follow through this crate with T9.
+openbitfun-product-commands = { path = "../../../../../src/crates/assembly/product-commands" }
+# r7-webview T19: the presentation registry (instances/views/leases) is a
+# portable services owner; the web face keeps it in-process for tabs.
+openbitfun-services-integrations = { path = "../../../../../src/crates/services/services-integrations", features = [
+    "miniapp-runtime",
+] }
+openbitfun-runtime-ports = { path = "../../../../../src/crates/contracts/runtime-ports", features = [
+    "agent-api",
+] }
+openbitfun-services-core = { path = "../../../../../src/crates/services/services-core", features = [
+    "process-runtime",
+    "tls-provider",
+] }
+gpui-foundation = { path = "../gpui-foundation" }
+gpui-host = { path = "../gpui-host" }
+gpui-kit = { workspace = true }
+# The DTK line: the web face mounts `dtk_gpui::webview::DtkWebView` and the
+# bootstrap installs the DTK palette the webview's `--dtk-*` CSS variables read
+# (git-rev pinned in the workspace root, r7 T23). Only the lane crates
+# reference dtk-gpui.
+dtk-gpui = { workspace = true }
+# r7-webview T1: the web-host face. DtkWebView's public API re-exposes the
+# upstream wry types (WebViewBuilder in, Entity<WebView> out), so the shell
+# lists gpui-webview/lb-wry directly at the same exact-pinned train versions.
+# Both are optional: default builds stay webview-free and keep compiling on
+# hosts without the GTK/webkit dev packages.
+gpui-webview = { workspace = true, optional = true }
+lb-wry = { workspace = true, optional = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
+# M22 tray icon (StatusNotifierItem) and launch-at-login; auto-launch shares
+# the version the desktop's tauri-plugin-autostart already pulls. `image`
+# decodes the embedded brand PNG into the SNI icon pixmap.
+image = { workspace = true, features = ["png"] }
+ksni = { workspace = true }
+auto-launch = { workspace = true }
+serde = { workspace = true }
+# r7-webview T7: system dark/light pick for the bootstrap appearance.
+dark-light = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "rt-multi-thread", "sync", "time"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+# G-SE1: the OS sleep inhibitor behind the prevent-sleep toggle; the same
+# workspace version and backend the desktop host uses (logind D-Bus on Linux).
+keepawake = { workspace = true }
+
+# r9: the X11 web-host details the GPUI platform API does not expose.
+# `gtk` (same 0.18 train dtk-gpui's webview links), `gdkx11` and `x11` give the
+# title-bar move the GDK path tao/Tauri use. They only exist in the `webview`
+# lane.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18", optional = true }
+gdkx11 = { version = "0.18", optional = true }
+x11 = { version = "2.21", features = ["xlib"], optional = true }
+
+[features]
+# r7-webview T1: opt-in web hosting face (Linux X11/XWayland only — upstream
+# hard rule 4). Pulls dtk-gpui's webview crate (DtkWebView + the dtkasset
+# bridge) plus the upstream wry types its API re-exposes. Default builds keep
+# the adaptive Wayland/X11 entry and never touch the webkit stack.
+webview = [
+    "dtk-gpui/webview",
+    "dep:gpui-webview",
+    "dep:lb-wry",
+    "dep:gtk",
+    "dep:gdkx11",
+    "dep:x11",
+]
+
+[dev-dependencies]
+# gpui-kit's test-support forwards to gpui/gpui-platform/gpui-base/
+# gpui-component test features, covering `#[gpui_kit::test]` headless windows.
+gpui-kit = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

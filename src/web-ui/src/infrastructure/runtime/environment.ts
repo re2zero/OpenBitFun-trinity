@@ -1,3 +1,8 @@
+// T9: gpui-webview host detection (`window.ipc` is installed by lb-wry). This
+// is not a Tauri mechanism emulation: the host speaks native wry IPC, and this
+// function only answers whether we are running inside the native webview host.
+import { hasGpuiHost } from '@/platform/gpui-host/runtime';
+
 type TauriInternals = {
   invoke?: unknown;
   metadata?: {
@@ -13,11 +18,13 @@ const getTauriInternals = (): TauriInternals | undefined => {
 };
 
 export const isTauriRuntime = (): boolean => {
+  if (hasGpuiHost()) return true;
   const internals = getTauriInternals();
   return typeof internals?.invoke === 'function';
 };
 
 export const supportsNativeWindowControls = (): boolean => {
+  if (hasGpuiHost()) return true;
   // Tauri window APIs read metadata.currentWindow; browser builds must not call them without it.
   const currentWindow = getTauriInternals()?.metadata?.currentWindow;
   return isTauriRuntime() && typeof currentWindow?.label === 'string';

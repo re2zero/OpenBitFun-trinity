@@ -337,6 +337,9 @@ async function startApplication(): Promise<void> {
   const windowKind = new URLSearchParams(window.location.search).get('openbitfunWindow');
   const isAgentCompanionWindow = windowKind === 'agent-companion';
   const isDesktopCardWindow = windowKind === 'desktop-card';
+  // r7 T17: the spotlight quick-search sheet (host-only surface; the Tauri
+  // desktop keeps global search inside the main window).
+  const isSpotlightWindow = windowKind === 'spotlight';
   // Select the dependency graph before importing either window. Start loading
   // alongside appearance initialization, avoiding another startup waterfall.
   // Keep separate import statements: a conditional import expression can be
@@ -346,6 +349,8 @@ async function startApplication(): Promise<void> {
     windowModule = import('./app/components/AgentCompanionDesktopPet/AgentCompanionDesktopPet');
   } else if (isDesktopCardWindow) {
     windowModule = import('./app/components/DesktopCard/DesktopCardWindow');
+  } else if (isSpotlightWindow) {
+    windowModule = import('./app/components/SpotlightWindow/SpotlightWindow');
   } else {
     windowModule = import('./app/startup/MainApplicationRoot');
   }
@@ -364,9 +369,17 @@ async function startApplication(): Promise<void> {
   });
   const { default: WindowContent } = await windowModule;
   const renderStartedAt = nowMs();
-  if (isAgentCompanionWindow || isDesktopCardWindow) {
-    const windowStep = isDesktopCardWindow ? 'scheduleDesktopCardRender' : 'scheduleAgentCompanionRender';
-    const windowPhase = isDesktopCardWindow ? 'desktop_card_render_scheduled' : 'agent_companion_render_scheduled';
+  if (isAgentCompanionWindow || isDesktopCardWindow || isSpotlightWindow) {
+    const windowStep = isSpotlightWindow
+      ? 'scheduleSpotlightRender'
+      : isDesktopCardWindow
+        ? 'scheduleDesktopCardRender'
+        : 'scheduleAgentCompanionRender';
+    const windowPhase = isSpotlightWindow
+      ? 'spotlight_render_scheduled'
+      : isDesktopCardWindow
+        ? 'desktop_card_render_scheduled'
+        : 'agent_companion_render_scheduled';
     ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
       <AppErrorBoundary>
         <I18nProvider>
