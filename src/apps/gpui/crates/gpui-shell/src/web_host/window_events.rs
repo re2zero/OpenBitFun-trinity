@@ -2,9 +2,9 @@
 //!
 //! The T7 surface answered `window.*` requests; this module pushes the event
 //! direction the web-ui adapter subscribes to (`window:resized`, `window:moved`,
-//! `window:focus`, `window:scale`, `window:theme` — the gpui-host `window.ts`
-//! `onResized`/`onMoved`/`onFocusChanged`/`onScaleChanged`/`onThemeChanged`
-//! contracts). Payloads carry the Tauri shapes (physical pixels); the
+//! `window:focus`, `window:scale` — the gpui-host `window.ts`
+//! `onResized`/`onMoved`/`onFocusChanged`/`onScaleChanged` contracts).
+//! Payloads carry the Tauri shapes (physical pixels); the
 //! dedup key is physical too, so a pure scale change does not read as a
 //! resize.
 //!
@@ -13,7 +13,6 @@
 //! (`window:resized:agent-companion-pet`); the main face keeps the plain
 //! names and the `window.ts` shim derives the same suffix from its own label.
 
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{Context, Entity, Pixels, Size, Subscription, Window, WindowBounds};
 use serde_json::{json, Value};
 
@@ -44,27 +43,15 @@ fn bounds_pushes(
     pushes
 }
 
-/// The scale/theme events an appearance or display change carries, keyed on
-/// (scale factor, dark mode) in physical terms.
-fn appearance_pushes(
-    last: Option<(f64, bool)>,
-    scale: f64,
-    dark: bool,
-    size: (f64, f64),
-) -> Vec<(&'static str, Value)> {
+/// The scale event an appearance or display change carries, in physical terms.
+fn appearance_pushes(last: Option<f64>, scale: f64, size: (f64, f64)) -> Vec<Value> {
     let mut pushes = Vec::new();
-    if let Some((last_scale, last_dark)) = last {
+    if let Some(last_scale) = last {
         if scale != last_scale {
-            pushes.push((
-                "window:scale",
-                json!({
-                    "scaleFactor": scale,
-                    "size": { "width": size.0, "height": size.1 },
-                }),
-            ));
-        }
-        if dark != last_dark {
-            pushes.push(("window:theme", json!(if dark { "dark" } else { "light" })));
+            pushes.push(json!({
+                "scaleFactor": scale,
+                "size": { "width": size.0, "height": size.1 },
+            }));
         }
     }
     pushes
@@ -125,7 +112,6 @@ pub(crate) fn install(
     let moved_event = scoped("window:moved");
     let focus_event = scoped("window:focus");
     let scale_event = scoped("window:scale");
-    let theme_event = scoped("window:theme");
 
     // Resize + move share one bounds observer, deduped per axis.
     let last_bounds = std::cell::Cell::new(None::<((f64, f64), (f64, f64))>);
@@ -157,26 +143,20 @@ pub(crate) fn install(
         }),
     );
 
-    // Appearance (system theme/scale) and display (cross-monitor moves) both
-    // run the same diff through one shared baseline (Rc so the closure is
-    // clonable); whichever fires first updates it.
-    let last_appearance: std::rc::Rc<std::cell::Cell<Option<(f64, bool)>>> = Default::default();
+    // Appearance (scale) and display (cross-monitor moves) both run the same
+    // diff through one shared baseline (Rc so the closure is clonable);
+    // whichever fires first updates it.
+    let last_appearance: std::rc::Rc<std::cell::Cell<Option<f64>>> = Default::default();
     let appearance_diff = {
         let last_appearance = last_appearance.clone();
         let web = web.clone();
         move |window: &mut Window, cx: &mut gpui_kit::App| {
             let scale = window.scale_factor() as f64;
-            let dark = cx.theme().mode.is_dark();
             let physical = physical_size_tuple(window.viewport_size(), window.scale_factor());
-            for (name, payload) in appearance_pushes(last_appearance.get(), scale, dark, physical) {
-                let event = if name == "window:scale" {
-                    &scale_event
-                } else {
-                    &theme_event
-                };
-                dispatch_to_face(Some(&web), event, &payload, cx);
+            for payload in appearance_pushes(last_appearance.get(), scale, physical) {
+                dispatch_to_face(Some(&web), &scale_event, &payload, cx);
             }
-            last_appearance.set(Some((scale, dark)));
+            last_appearance.set(Some(scale));
         }
     };
     subscriptions.push(window.observe_window_appearance(appearance_diff.clone()));
@@ -222,19 +202,15 @@ mod tests {
     }
 
     #[test]
-    fn appearance_diffs_are_keyed_on_scale_and_mode() {
-        assert!(appearance_pushes(None, 1.25, false, (1475.0, 950.0)).is_empty());
-        // Theme flip only.
-        let pushes = appearance_pushes(Some((1.25, false)), 1.25, true, (1475.0, 950.0));
-        assert_eq!(pushes.len(), 1);
-        assert_eq!(pushes[0].0, "window:theme");
-        assert_eq!(pushes[0].1, json!("dark"));
+    fn appearance_diffs_are_keyed_on_scale() {
+        assert!(appearance_pushes(None, 1.25, (1475.0, 950.0)).is_empty());
+        // Same scale: nothing to push.
+        assert!(appearance_pushes(Some(1.25), 1.25, (1475.0, 950.0)).is_empty());
         // Scale change only.
-        let pushes = appearance_pushes(Some((1.0, true)), 2.0, true, (2360.0, 1520.0));
+        let pushes = appearance_pushes(Some(1.0), 2.0, (2360.0, 1520.0));
         assert_eq!(pushes.len(), 1);
-        assert_eq!(pushes[0].0, "window:scale");
-        assert_eq!(pushes[0].1["scaleFactor"], 2.0);
-        assert_eq!(pushes[0].1["size"]["width"], 2360.0);
+        assert_eq!(pushes[0]["scaleFactor"], 2.0);
+        assert_eq!(pushes[0]["size"]["width"], 2360.0);
     }
 
     #[test]

@@ -90,7 +90,6 @@ export interface Window {
   onMoved(handler: () => void): Promise<UnlistenFn>;
   onFocusChanged(handler: (focused: boolean) => void): Promise<UnlistenFn>;
   onScaleChanged(handler: (payload: { scaleFactor: number; size: PhysicalSize }) => void): Promise<UnlistenFn>;
-  onThemeChanged(handler: (theme: 'light' | 'dark' | null) => void): Promise<UnlistenFn>;
   onCloseRequested(handler: () => void): Promise<UnlistenFn>;
 }
 
@@ -165,7 +164,6 @@ const windowApi: Window = {
   onFocusChanged: async handler =>
     listenWindowEvent('window:focus', (payload) => handler(Boolean((payload as { focused?: boolean })?.focused))),
   onScaleChanged: async handler => listenWindowEvent('window:scale', handler as (payload: unknown) => void),
-  onThemeChanged: async handler => listenWindowEvent('window:theme', handler as (payload: unknown) => void),
   onCloseRequested: async handler => listenWindowEvent('window:close-requested', handler),
 };
 
