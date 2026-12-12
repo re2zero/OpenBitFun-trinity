@@ -25,6 +25,7 @@ pub mod acp_commands;
 pub mod assets;
 pub mod bootstrap;
 pub mod browser_views;
+pub mod clipboard_commands;
 pub mod commands;
 pub mod desktop_cards;
 pub mod dispatch_commands;
@@ -116,7 +117,11 @@ impl WebFace {
                 false
             }
         });
-        let bootstrap_script = bootstrap::startup_bootstrap_script(cx);
+        // The native-frame attribute is a main-window fact: the page's #root
+        // paints the opaque canvas frame for it. Auxiliary faces (pet, cards,
+        // spotlight) are transparent floating windows, so advertising a native
+        // frame would paint an opaque rounded square behind them.
+        let bootstrap_script = bootstrap::startup_bootstrap_script(cx, role.is_main());
         let window_script = windows::window_bootstrap_script(&role);
         let scripts = vec![bootstrap_script, window_script];
         let outcome = match assets::resolve() {
@@ -290,11 +295,15 @@ fn spawn_bootstrap_readiness(
                     tracing::error!("Embedded runtime bootstrap failed: {reason}");
                 }
                 RuntimeEvent::TrayShowWindow => {
-                    // r8 close-to-tray: the tray is also the restore path —
-                    // un-hide the main window (no-op when it was merely in
-                    // the background), then raise and focus it.
-                    let _ = cx.update(|_, cx| {
-                        windows::show_main_window(cx);
+                    // r8 close-to-tray: the tray is also the restore path -
+                    // un-hide the main window (no-op when it was merely in the
+                    // background), then raise and focus it. This drain runs
+                    // inside the main window's own update, so the restore uses
+                    // that window directly: a nested update of the same window
+                    // is refused by GPUI, which left the withdrawn window
+                    // unmapped while the log still said "shown".
+                    let _ = cx.update(|window, cx| {
+                        windows::show_main_window_from(window, cx);
                         cx.activate(true);
                     });
                 }

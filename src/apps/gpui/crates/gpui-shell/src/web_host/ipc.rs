@@ -628,6 +628,17 @@ fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
             return Some(value);
         }
     }
+    // The WebKitGTK paste path never sees OS clipboard content in-band, so
+    // the page reads pasted images and files through these host commands.
+    if let Some(outcome) = super::clipboard_commands::dispatch(cmd) {
+        return match outcome {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
+                None
+            }
+        };
+    }
     match cmd {
         "startup_window_control" => startup_window_control(args, cx),
         "app.getName" => Some(json!("OpenBitFun")),

@@ -125,7 +125,10 @@ fn workspace_startup_state() -> Value {
 }
 
 /// Builds the bootstrap initialization script (runs before the bundle).
-pub(crate) fn startup_bootstrap_script(cx: &App) -> String {
+/// `native_frame` is true only for the main window: the page's #root paints
+/// the opaque canvas frame for it, while auxiliary faces (pet, cards,
+/// spotlight) are transparent floating windows and must not advertise one.
+pub(crate) fn startup_bootstrap_script(cx: &App, native_frame: bool) -> String {
     let (appearance, appearance_selection) = startup_appearance();
     let appearance_mode = if appearance.is_light { "light" } else { "dark" };
     let locale = face_config()
@@ -159,7 +162,10 @@ pub(crate) fn startup_bootstrap_script(cx: &App) -> String {
     // The Linux shell paints the frame radius itself (same contract as the
     // desktop bootstrap); the web face window is Opaque (r7 T4 leftover), so
     // the page background still goes transparent on Linux like the desktop's.
-    let native_frame_attribute = if cfg!(target_os = "linux") {
+    // Only the main window owns that frame: auxiliary faces are transparent
+    // floating windows, and the attribute would make their #root paint the
+    // opaque canvas square behind the pet.
+    let native_frame_attribute = if cfg!(target_os = "linux") && native_frame {
         "root.setAttribute('data-openbitfun-native-frame', 'client');"
     } else {
         ""
@@ -290,11 +296,16 @@ mod tests {
             cx.set_global(gpui_foundation::i18n::fallback_text(
                 openbitfun_core::service::i18n::LocaleId::ZhCN,
             ));
-            let script = startup_bootstrap_script(cx);
+            let script = startup_bootstrap_script(cx, true);
             assert!(
                 script.contains("window.__TAURI__ = window.__TAURI__ || {};"),
                 "desktop-only frontend flows gate on a plain __TAURI__ check"
             );
+            // The main window owns the native frame; an auxiliary face (pet,
+            // card, spotlight) must stay transparent.
+            assert!(script.contains("data-openbitfun-native-frame"));
+            let aux = startup_bootstrap_script(cx, false);
+            assert!(!aux.contains("data-openbitfun-native-frame"), "{aux}");
             let trimmed = script.trim();
             assert!(trimmed.starts_with("(function()"), "{trimmed}");
             assert!(trimmed.ends_with("})();"), "{trimmed}");

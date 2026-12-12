@@ -242,6 +242,23 @@ pub(crate) fn hide_main_window(window: &mut gpui_kit::Window, cx: &App) {
 /// fallback viewport, clear the hidden flag and raise it. Safe when the window
 /// is simply in the background (nothing was hidden).
 pub(crate) fn show_main_window(cx: &mut App) {
+    if with_window(MAIN_LABEL, cx, show_main_window_from).is_none() {
+        // A nested update of the same window is refused by GPUI (the window is
+        // already taken out for the outer update), so callers that already
+        // hold it must use `show_main_window_from` directly. Keep the failure
+        // visible instead of a silent no-op restore.
+        tracing::warn!(
+            target: "web_host",
+            "show_main_window: main window handle is unavailable in this update context"
+        );
+    }
+}
+
+/// The body of [`show_main_window`] against a window that is already being
+/// updated: the tray event drain runs inside the main window's own update, so
+/// it passes that window in instead of asking for a nested update (which
+/// GPUI refuses, leaving the withdrawn window unmapped).
+pub(crate) fn show_main_window_from(window: &mut gpui_kit::Window, cx: &mut App) {
     if let Some(web) = webview_of(MAIN_LABEL) {
         web.read(cx).show(cx);
     }
@@ -250,16 +267,14 @@ pub(crate) fn show_main_window(cx: &mut App) {
         Err(poisoned) => poisoned.into_inner().take(),
     };
     let withdrawn = MAIN_WITHDRAWN.swap(false, std::sync::atomic::Ordering::Relaxed);
-    let _ = with_window(MAIN_LABEL, cx, |window, _| {
-        if withdrawn {
-            show_window_native(window, true);
-        } else if let Some(viewport) = restore {
-            window.resize(viewport);
-            window.activate_window();
-        } else {
-            window.activate_window();
-        }
-    });
+    if withdrawn {
+        show_window_native(window, true);
+    } else if let Some(viewport) = restore {
+        window.resize(viewport);
+        window.activate_window();
+    } else {
+        window.activate_window();
+    }
     set_hidden(MAIN_LABEL, false);
     tracing::info!(target: "web_host", "main window shown from tray");
 }

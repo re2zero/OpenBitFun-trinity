@@ -80,6 +80,10 @@ openbitfun-services-core = { path = "../../../../../src/crates/services/services
 gpui-foundation = { path = "../gpui-foundation" }
 gpui-host = { path = "../gpui-host" }
 gpui-kit = { workspace = true }
+# The web face's paste path: WebKitGTK delivers pasted OS clipboard content
+# with empty DataTransfer items, so the host reads images/files itself
+# (webview lane only).
+arboard = { workspace = true, optional = true }
 # The DTK line: the web face mounts `dtk_gpui::webview::DtkWebView` and the
 # bootstrap installs the DTK palette the webview's `--dtk-*` CSS variables read
 # (git-rev pinned in the workspace root, r7 T23). Only the lane crates
@@ -135,6 +139,7 @@ webview = [
     "dep:gtk",
     "dep:gdkx11",
     "dep:x11",
+    "dep:arboard",
 ]
 
 [dev-dependencies]

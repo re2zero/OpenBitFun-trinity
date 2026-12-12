@@ -5240,6 +5240,7 @@ name = "gpui-shell"
 version = "1.0.13"
 dependencies = [
  "anyhow",
+ "arboard",
  "async-trait",
  "auto-launch",
  "base64 0.22.1",
