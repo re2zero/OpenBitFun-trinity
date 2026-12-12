@@ -385,11 +385,13 @@
     max-width: 100%;
     box-sizing: border-box;
     /* Both themes use an 80% opaque neutral surface. Task color belongs to the
-       status glyph; a neutral inset edge keeps the bubble clear on any desktop. */
+       status glyph; a neutral inset edge keeps the bubble clear on any desktop.
+       The shadow is an overlay lift, not a raised one: over a transparent
+       desktop window the tight raised shadow reads as a black border. */
     --_bubble-light: var(--openbitfun-color-accent-default);
     --_bubble-edge:
       inset 0 0 0 var(--openbitfun-border-width-default) var(--openbitfun-color-border-subtle),
-      var(--openbitfun-shadow-raised);
+      var(--openbitfun-shadow-overlay);
     padding: 9px 12px;
     border: none;
     border-radius: 14px 14px 4px 14px;

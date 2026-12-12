@@ -70,7 +70,7 @@ describe('AgentCompanionDesktopPet styles', () => {
     expect(bubble).not.toMatch(/^\s*opacity\s*:/m);
     expect(bubble).not.toMatch(/gradient\(|background-image:|backdrop-filter:/);
     expect(bubble).toContain('var(--openbitfun-color-border-subtle)');
-    expect(bubble).toContain('var(--openbitfun-shadow-raised)');
+    expect(bubble).toContain('var(--openbitfun-shadow-overlay)');
     expect(stylesheet).not.toContain('--_bubble-glow');
 
     for (const [selector, contentToken] of [
