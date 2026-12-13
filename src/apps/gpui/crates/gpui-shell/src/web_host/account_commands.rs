@@ -38,7 +38,7 @@ use openbitfun_core::service::remote_connect::host_runtime::{
 };
 use openbitfun_core::service::remote_connect::session_store::load_credential_hint;
 use openbitfun_core::service::remote_connect::{
-    bot, ConnectionMethod, ConnectionResult, RemoteConnectConfig, RemoteConnectService,
+    bot, device, ConnectionMethod, ConnectionResult, RemoteConnectConfig, RemoteConnectService,
 };
 use openbitfun_product_domains::account::{
     relay_endpoint_base, GitHubAuthPollRequest, DEFAULT_RELAY_URL,
@@ -270,6 +270,26 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
             }
             Some(account_result(cmd, block_on(remote_connect_start())))
         }
+        "remote_connect_set_allowed" => {
+            let allowed = request(args).get("allowed").and_then(Value::as_bool);
+            let Some(allowed) = allowed else {
+                return Some(Err(format!("{cmd}: invalid request: allowed is required")));
+            };
+            Some(account_result(
+                cmd,
+                block_on(async move {
+                    device::set_remote_control_allowed(allowed)
+                        .map_err(|error| error.to_string())?;
+                    // The desktop's permission monitor stops the routes when the
+                    // setting turns off; this host has no monitor, so the same
+                    // transition happens inline for a local toggle.
+                    if !allowed {
+                        remote_connect_stop().await?;
+                    }
+                    Ok(())
+                }),
+            ))
+        }
         "remote_connect_stop" => {
             let stop: Option<StopRemoteConnectRequest> = match parse(cmd, request(args)) {
                 Ok(value) => value,
@@ -358,6 +378,8 @@ async fn remote_connect_status() -> Result<Value, String> {
     };
     let relay_url = serde_json::to_value(service.device_relay_url().await).unwrap_or(Value::Null);
     let active_method = serde_json::to_value(service.active_method().await).unwrap_or(Value::Null);
+    let remote_control_allowed =
+        device::remote_control_allowed().map_err(|error| error.to_string())?;
     Ok(json!({
         "connections": [{
             "method": "openbitfun_server",
@@ -371,6 +393,7 @@ async fn remote_connect_status() -> Result<Value, String> {
         "clients": clients,
         "bot_connected": null,
         "bot_verbose_mode": false,
+        "remote_control_allowed": remote_control_allowed,
     }))
 }
 

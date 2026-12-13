@@ -2804,6 +2804,7 @@ mod tests {
             "remote_connect_get_form_state",
             "remote_connect_start",
             "remote_connect_stop",
+            "remote_connect_set_allowed",
         ] {
             assert!(
                 dispatch(cmd, &Value::Null).is_none(),
@@ -2874,6 +2875,12 @@ mod tests {
                 Some(Ok(_)) => {}
                 None => panic!("{cmd} should be owned by the account surface"),
             }
+        }
+        // The permission switch answers a missing field explicitly instead of
+        // a fake success.
+        match super::super::account_commands::dispatch("remote_connect_set_allowed", &Value::Null) {
+            Some(Err(message)) => assert!(message.contains("allowed is required"), "{message}"),
+            other => panic!("set_allowed without a field should refuse, got {other:?}"),
         }
     }
 
