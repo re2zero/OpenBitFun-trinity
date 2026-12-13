@@ -2891,10 +2891,28 @@ mod tests {
             "remote_connect_get_lan_network_info",
         ] {
             match super::super::account_commands::dispatch(cmd, &Value::Null) {
-                Some(Err(message)) => assert!(
-                    message.contains("embedded LAN Relay"),
-                    "{cmd}: {message}"
-                ),
+                Some(Err(message)) => {
+                    assert!(message.contains("embedded LAN Relay"), "{cmd}: {message}")
+                }
+                other => panic!("{cmd} should refuse explicitly, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn bot_connection_methods_refuse_explicitly() {
+        for cmd in [
+            "remote_connect_configure_bot",
+            "remote_connect_stop_bot",
+            "remote_connect_weixin_qr_start",
+            "remote_connect_weixin_qr_poll",
+            "remote_connect_get_bot_verbose_mode",
+            "remote_connect_set_bot_verbose_mode",
+        ] {
+            match super::super::account_commands::dispatch(cmd, &Value::Null) {
+                Some(Err(message)) => {
+                    assert!(message.contains("IM bot control plane"), "{cmd}: {message}")
+                }
                 other => panic!("{cmd} should refuse explicitly, got {other:?}"),
             }
         }

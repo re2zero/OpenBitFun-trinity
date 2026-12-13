@@ -306,6 +306,14 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         "remote_connect_get_lan_ip" | "remote_connect_get_lan_network_info" => Some(Err(format!(
             "{cmd} is not available on the gpui webview host: it needs the embedded LAN Relay server"
         ))),
+        "remote_connect_configure_bot"
+        | "remote_connect_stop_bot"
+        | "remote_connect_weixin_qr_start"
+        | "remote_connect_weixin_qr_poll"
+        | "remote_connect_get_bot_verbose_mode"
+        | "remote_connect_set_bot_verbose_mode" => Some(Err(format!(
+            "{cmd} is not available on the gpui webview host: it needs the IM bot control plane"
+        ))),
         // ── Honest unsupported: the controller plane ──
         "account_execute_on_device"
         | "account_subscribe_session"
