@@ -302,6 +302,10 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
             }
             Some(account_result(cmd, block_on(remote_connect_stop())))
         }
+        // ── Honest unsupported: connection methods this host cannot serve ──
+        "remote_connect_get_lan_ip" | "remote_connect_get_lan_network_info" => Some(Err(format!(
+            "{cmd} is not available on the gpui webview host: it needs the embedded LAN Relay server"
+        ))),
         // ── Honest unsupported: the controller plane ──
         "account_execute_on_device"
         | "account_subscribe_session"

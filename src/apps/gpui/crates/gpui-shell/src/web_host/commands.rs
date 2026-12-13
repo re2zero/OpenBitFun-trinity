@@ -2885,6 +2885,22 @@ mod tests {
     }
 
     #[test]
+    fn lan_connection_methods_refuse_explicitly() {
+        for cmd in [
+            "remote_connect_get_lan_ip",
+            "remote_connect_get_lan_network_info",
+        ] {
+            match super::super::account_commands::dispatch(cmd, &Value::Null) {
+                Some(Err(message)) => assert!(
+                    message.contains("embedded LAN Relay"),
+                    "{cmd}: {message}"
+                ),
+                other => panic!("{cmd} should refuse explicitly, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn main_loop_persistence_commands_stay_in_this_domain() {
         // These commands must reach the context guard (Some(Err)) instead of
         // falling through to the bridge's unhandled path.
