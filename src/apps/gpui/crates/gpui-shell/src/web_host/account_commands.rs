@@ -13,8 +13,9 @@
 //!   `account://login-state` / `account-identity-changed` over the face hop
 //!   (the same `event.listen` stream every other host push rides);
 //! - the official route's `RemoteConnectService` is created client-side: this
-//!   host connects out to the cloud relay and never serves an embedded relay,
-//!   an invitation, or IM bots;
+//!   host connects out to the cloud relay, serves the official invitation
+//!   (`remote_connect_start` / `remote_connect_stop`), and never serves an
+//!   embedded LAN relay or IM bots;
 //! - GitHub authorization opens in the system browser through the opener seam,
 //!   exactly like the desktop.
 //!
@@ -22,8 +23,10 @@
 //! controller-plane commands — `account_execute_on_device`,
 //! `account_subscribe_session`, `account_unsubscribe_session`,
 //! `account_load_older_session`, `account_device_rpc` — need the peer-device
-//! controller runtime only desktop/CLI hosts carry. The update installer and
-//! diagnostics family stay in the `commands.rs` unsupported arm.
+//! controller runtime only desktop/CLI hosts carry, and the LAN / IM bot
+//! connection methods need the embedded Relay server and bot control plane
+//! this host does not carry. The update installer and diagnostics family stay
+//! in the `commands.rs` unsupported arm.
 
 use std::sync::{Arc, OnceLock};
 
@@ -34,8 +37,12 @@ use openbitfun_core::service::remote_connect::host_runtime::{
     self, AccountRuntimeEventSink, AccountUpdateDeviceAliasRequest, RelayRoute,
 };
 use openbitfun_core::service::remote_connect::session_store::load_credential_hint;
-use openbitfun_core::service::remote_connect::{RemoteConnectConfig, RemoteConnectService};
-use openbitfun_product_domains::account::{GitHubAuthPollRequest, DEFAULT_RELAY_URL};
+use openbitfun_core::service::remote_connect::{
+    bot, ConnectionMethod, ConnectionResult, RemoteConnectConfig, RemoteConnectService,
+};
+use openbitfun_product_domains::account::{
+    relay_endpoint_base, GitHubAuthPollRequest, DEFAULT_RELAY_URL,
+};
 use openbitfun_services_integrations::account_identity::{self, AccountIdentityClient};
 
 use super::commands::{block_on, parse, request, to_json};
@@ -68,6 +75,24 @@ impl AccountRuntimeEventSink for WebFaceAccountRuntimeSink {
 }
 
 static ACCOUNT_SURFACE: OnceLock<()> = OnceLock::new();
+
+/// Serializes Relay start/stop on the official route; the desktop holds the
+/// same guard around `remote_connect_start` / `remote_connect_stop`.
+static REMOTE_START_STOP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Wire shape of `remote_connect_start` (`{ request: { method, lan_ip } }`;
+/// `lan_ip` is ignored because the LAN method is refused here).
+#[derive(Debug, serde::Deserialize)]
+struct StartRemoteConnectRequest {
+    method: String,
+}
+
+/// Wire shape of `remote_connect_stop` (`{ request: { method } }`); an
+/// omitted request keeps the desktop stop-all contract.
+#[derive(Debug, serde::Deserialize)]
+struct StopRemoteConnectRequest {
+    method: String,
+}
 
 /// Upper bound for one credential-store / account-backend hop of the startup
 /// identity probe (see `account_github_info`).
@@ -220,6 +245,43 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         // ── Local device facts ──
         "remote_connect_get_device_info" => Some(account_result(cmd, block_on(device_info()))),
         "remote_connect_status" => Some(account_result(cmd, block_on(remote_connect_status()))),
+        // ── Official Relay invitation ──
+        // The dialog persists its form fields before asking for a code; the
+        // bot credentials are stored by the same owner code as the desktop
+        // even though this host serves no bot.
+        "remote_connect_get_form_state" => {
+            Some(to_json(cmd, bot::load_bot_persistence().form_state))
+        }
+        "remote_connect_set_form_state" => {
+            let state: bot::RemoteConnectFormState = match parse(cmd, request(args)) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            bot::update_bot_persistence(|data| data.form_state = state);
+            Some(Ok(Value::Null))
+        }
+        "remote_connect_start" => {
+            let start: StartRemoteConnectRequest = match parse(cmd, request(args)) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            if let Some(error) = refused_start_method(&start.method) {
+                return Some(Err(error));
+            }
+            Some(account_result(cmd, block_on(remote_connect_start())))
+        }
+        "remote_connect_stop" => {
+            let stop: Option<StopRemoteConnectRequest> = match parse(cmd, request(args)) {
+                Ok(value) => value,
+                Err(error) => return Some(Err(error)),
+            };
+            if let Some(method) = stop.as_ref().map(|stop| stop.method.as_str()) {
+                if let Some(error) = refused_stop_method(method) {
+                    return Some(Err(error));
+                }
+            }
+            Some(account_result(cmd, block_on(remote_connect_stop())))
+        }
         // ── Honest unsupported: the controller plane ──
         "account_execute_on_device"
         | "account_subscribe_session"
@@ -310,4 +372,125 @@ async fn remote_connect_status() -> Result<Value, String> {
         "bot_connected": null,
         "bot_verbose_mode": false,
     }))
+}
+
+/// The connection methods this host cannot serve, refused before any Relay
+/// state is touched. `None` means the official method, the only one wired.
+fn refused_start_method(method: &str) -> Option<String> {
+    match method {
+        "openbitfun_server" => None,
+        "lan" => Some(
+            "LAN connection is not available on the gpui webview host: serving it needs the embedded Relay server"
+                .to_string(),
+        ),
+        "bot_feishu" | "bot_telegram" | "bot_weixin" => Some(
+            "IM bot connection is not available on the gpui webview host".to_string(),
+        ),
+        other => Some(format!("unknown connection method: {other}")),
+    }
+}
+
+/// `remote_connect_stop` accepts a route name; the LAN route does not exist
+/// here, so only the official route (or the omitted stop-all form) is valid.
+fn refused_stop_method(method: &str) -> Option<String> {
+    match method {
+        "openbitfun_server" => None,
+        "lan" => Some("LAN connection is not available on the gpui webview host".to_string()),
+        other => Some(format!("unknown Relay connection method: {other}")),
+    }
+}
+
+/// Start the official Relay route and return its invitation.
+///
+/// Mirrors the desktop official path: a route that already serves the signed-in
+/// account only hands out the invitation again (no sign-in, no reconnect, no
+/// disturbance of attached controllers); otherwise this signs in on the
+/// endpoint when the stored session belongs to another one, connects device
+/// routing, and then builds the invitation. A failure tears the route down so
+/// the next attempt starts clean.
+async fn remote_connect_start() -> Result<ConnectionResult, String> {
+    let _start_stop = REMOTE_START_STOP_LOCK.lock().await;
+    let holder = host_runtime::get_service_holder();
+    let guard = holder.read().await;
+    let service = guard
+        .as_ref()
+        .ok_or("remote connect service not initialized")?;
+    let method = ConnectionMethod::OpenBitFunServer;
+    let relay_url = service
+        .prepare_relay(&method)
+        .await
+        .map_err(|error| error.to_string())?;
+    if official_route_is_serving(&relay_url).await {
+        return service
+            .start(method)
+            .await
+            .map_err(|error| format!("start remote connect: {error}"));
+    }
+    let result = async {
+        let current_url = host_runtime::read_account_context()
+            .await
+            .ok()
+            .map(|(_, url)| url);
+        if relay_requires_account_login(current_url.as_deref(), &relay_url) {
+            host_runtime::login_account_on_relay(relay_url.clone()).await?;
+        }
+        host_runtime::connect_route_devices(RelayRoute::Official).await?;
+        service
+            .start(method)
+            .await
+            .map_err(|error| format!("start remote connect: {error}"))
+    }
+    .await;
+    if result.is_err() {
+        host_runtime::stop_and_clear_device_routing("Relay connection failed").await;
+        service.stop_relay().await;
+    }
+    result
+}
+
+/// Stop the official Relay route (the omitted method is the desktop stop-all
+/// contract, and this host has only that route).
+async fn remote_connect_stop() -> Result<(), String> {
+    let _start_stop = REMOTE_START_STOP_LOCK.lock().await;
+    host_runtime::stop_and_clear_device_routing("Relay stopped").await;
+    if let Some(service) = host_runtime::get_service_holder().read().await.as_ref() {
+        service.stop_relay().await;
+    }
+    Ok(())
+}
+
+/// Whether the official route already serves the signed-in account on the
+/// endpoint of `prepared_relay_url` (desktop parity).
+///
+/// Presence is deliberately not consulted: it arrives after the connection and
+/// is empty while the transport reconnects, and neither is a reason to replace
+/// a route that controllers may be attached to.
+async fn official_route_is_serving(prepared_relay_url: &str) -> bool {
+    let generation = host_runtime::account_context_generation();
+    let Ok((session, relay_url)) =
+        host_runtime::read_account_context_for_generation(generation).await
+    else {
+        return false;
+    };
+    if relay_requires_account_login(Some(&relay_url), prepared_relay_url) {
+        return false;
+    }
+    let Some(owner) = host_runtime::device_routing_owner_for_account(generation, &session.token)
+    else {
+        return false;
+    };
+    if !host_runtime::device_routing_owner_is_current(&owner).await {
+        return false;
+    }
+    match host_runtime::get_service_holder().read().await.as_ref() {
+        Some(service) => service.is_device_connected().await,
+        None => false,
+    }
+}
+
+/// Whether showing an invitation must sign in again on `target`: the endpoint
+/// base differs (the `?v=` version parameter is not part of the identity). An
+/// unneeded login rotates the token and drops device routing.
+fn relay_requires_account_login(current: Option<&str>, target: &str) -> bool {
+    current.map(relay_endpoint_base) != Some(relay_endpoint_base(target))
 }

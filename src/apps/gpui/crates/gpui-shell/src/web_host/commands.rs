@@ -2801,6 +2801,9 @@ mod tests {
             "account_status",
             "account_github_start",
             "remote_connect_status",
+            "remote_connect_get_form_state",
+            "remote_connect_start",
+            "remote_connect_stop",
         ] {
             assert!(
                 dispatch(cmd, &Value::Null).is_none(),
@@ -2820,6 +2823,58 @@ mod tests {
             dispatch("get_app_version", &Value::Null),
             Some(Ok(_))
         ));
+    }
+
+    #[test]
+    fn relay_invitation_is_official_only() {
+        // LAN and IM bot methods refuse before any Relay state is touched.
+        for (cmd, args, expected) in [
+            (
+                "remote_connect_start",
+                json!({ "request": { "method": "lan" } }),
+                "LAN connection is not available",
+            ),
+            (
+                "remote_connect_start",
+                json!({ "request": { "method": "bot_telegram" } }),
+                "IM bot connection is not available",
+            ),
+            (
+                "remote_connect_start",
+                json!({ "request": { "method": "nope" } }),
+                "unknown connection method",
+            ),
+            (
+                "remote_connect_stop",
+                json!({ "request": { "method": "lan" } }),
+                "LAN connection is not available",
+            ),
+            (
+                "remote_connect_stop",
+                json!({ "request": { "method": "nope" } }),
+                "unknown Relay connection method",
+            ),
+        ] {
+            match super::super::account_commands::dispatch(cmd, &args) {
+                Some(Err(message)) => assert!(message.contains(expected), "{cmd}: {message}"),
+                other => panic!("{cmd} with {args} should refuse explicitly, got {other:?}"),
+            }
+        }
+        // The official method passes the gate and reaches the runtime guard:
+        // without an assembled context it answers a context error, never the
+        // bridge's unhandled path.
+        for cmd in ["remote_connect_start", "remote_connect_stop"] {
+            let args = json!({ "request": { "method": "openbitfun_server" } });
+            match super::super::account_commands::dispatch(cmd, &args) {
+                Some(Err(message)) => assert!(
+                    !message.contains("not available on the gpui webview host")
+                        && !message.contains("unknown"),
+                    "{cmd}: {message}"
+                ),
+                Some(Ok(_)) => {}
+                None => panic!("{cmd} should be owned by the account surface"),
+            }
+        }
     }
 
     #[test]
