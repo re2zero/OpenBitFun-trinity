@@ -470,16 +470,6 @@ pub struct UpdateWorkspaceInfoRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct TestAIConfigConnectionRequest {
-    pub config: openbitfun_core::service::config::types::AIModelConfig,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ListAIModelsByConfigRequest {
-    pub config: openbitfun_core::service::config::types::AIModelConfig,
-}
-
-#[derive(Debug, Deserialize)]
 pub struct TestImageGenerationServiceRequest {
     /// Draft service, not necessarily saved yet.
     pub service: openbitfun_core::service::config::types::ImageServiceConfig,
@@ -951,165 +941,29 @@ pub async fn initialize_ai(state: State<'_, AppState>) -> Result<String, String>
     ))
 }
 
+/// A client for a model configuration that is not saved yet; the body is the
+/// shared projection the GPUI web host answers through as well.
 async fn create_transient_ai_client_for_config(
     state: &State<'_, AppState>,
     model_config: openbitfun_core::service::config::types::AIModelConfig,
 ) -> Result<openbitfun_core::infrastructure::ai::AIClient, String> {
-    let auth = model_config.auth.clone();
-
-    let global_config: openbitfun_core::service::config::GlobalConfig = state
-        .config_service
-        .get_config(None)
-        .await
-        .map_err(|e| format!("Failed to get configuration: {}", e))?;
-    let stream_options = openbitfun_core::infrastructure::ai::build_stream_options_for_model(
-        &global_config.ai,
-        Some(&model_config),
-    );
-
-    let mut ai_config: openbitfun_core::util::types::AIConfig = model_config
-        .clone()
-        .try_into()
-        .map_err(|e| format!("Failed to convert configuration: {}", e))?;
-    let skip_ssl_verify = ai_config.skip_ssl_verify;
-
-    let proxy_config = if global_config.ai.proxy.enabled {
-        Some(global_config.ai.proxy.clone())
-    } else {
-        None
-    };
-    let subscription_options =
-        openbitfun_core::infrastructure::subscription_auth::SubscriptionHttpOptions::new(
-            proxy_config.clone(),
-            skip_ssl_verify,
-        );
-
-    openbitfun_core::infrastructure::ai::client_factory::apply_subscription_auth_with_options(
-        &auth,
-        &mut ai_config,
-        &subscription_options,
+    openbitfun_product_commands::commands::ai_models::create_transient_ai_client_for_config(
+        &state.config_service,
+        model_config,
     )
     .await
-    .map_err(|e| format!("Failed to resolve subscription auth: {}", e))?;
-
-    let client =
-        openbitfun_core::infrastructure::ai::client_factory::apply_subscription_request_profile(
-            &auth,
-            openbitfun_core::infrastructure::ai::AIClient::new_with_runtime_options(
-                ai_config,
-                proxy_config,
-                stream_options,
-            ),
-        );
-    Ok(
-        openbitfun_core::infrastructure::ai::client_factory::apply_model_default_reasoning(
-            client,
-            &model_config,
-        )
-        .await,
-    )
 }
 
 #[tauri::command]
 pub async fn test_ai_config_connection(
     state: State<'_, AppState>,
-    request: TestAIConfigConnectionRequest,
+    request: openbitfun_product_commands::commands::ai_models::ModelConfigRequest,
 ) -> Result<openbitfun_core::util::types::ConnectionTestResult, String> {
-    let model_name = request.config.name.clone();
-    if let Some(result) = openbitfun_core::agentic::execution::round_model_routing::configuration::test_configured_router_connection(&request.config)
-        .await.map_err(|error| error.to_string())?
-    {
-        info!("Router model connection test completed: model={}, success={}, response_time={}ms",
-            model_name, result.success, result.response_time_ms);
-        return Ok(result);
-    }
-    let supports_image_input = request.config.capabilities.iter().any(|cap| {
-        matches!(
-            cap,
-            openbitfun_core::service::config::types::ModelCapability::ImageUnderstanding
-        )
-    }) || matches!(
-        request.config.category,
-        openbitfun_core::service::config::types::ModelCategory::Multimodal
-    );
-
-    let ai_client = create_transient_ai_client_for_config(&state, request.config)
-        .await
-        .map_err(|e| {
-            error!("Failed to create AI client during test: {}", e);
-            e
-        })?;
-
-    match ai_client.test_connection().await {
-        Ok(result) => {
-            if !result.success {
-                info!(
-                    "AI config connection test completed: model={}, success={}, response_time={}ms",
-                    model_name, result.success, result.response_time_ms
-                );
-                return Ok(result);
-            }
-
-            if supports_image_input {
-                match ai_client.test_image_input_connection().await {
-                    Ok(image_result) => {
-                        let response_time_ms =
-                            result.response_time_ms + image_result.response_time_ms;
-
-                        if !image_result.success {
-                            let merged = openbitfun_core::util::types::ConnectionTestResult {
-                                success: false,
-                                response_time_ms,
-                                model_response: image_result
-                                    .model_response
-                                    .or(result.model_response),
-                                message_code: image_result.message_code,
-                                error_details: image_result.error_details,
-                            };
-                            info!(
-                                "AI config connection test completed: model={}, success={}, response_time={}ms",
-                                model_name, merged.success, merged.response_time_ms
-                            );
-                            return Ok(merged);
-                        }
-
-                        let merged = openbitfun_core::util::types::ConnectionTestResult {
-                            success: true,
-                            response_time_ms,
-                            model_response: image_result.model_response.or(result.model_response),
-                            message_code: result.message_code,
-                            error_details: result.error_details,
-                        };
-                        info!(
-                            "AI config connection test completed: model={}, success={}, response_time={}ms",
-                            model_name, merged.success, merged.response_time_ms
-                        );
-                        return Ok(merged);
-                    }
-                    Err(e) => {
-                        error!(
-                            "AI config multimodal image input test failed unexpectedly: model={}, error={}",
-                            model_name, e
-                        );
-                        return Err(format!("Connection test failed: {}", e));
-                    }
-                }
-            }
-
-            info!(
-                "AI config connection test completed: model={}, success={}, response_time={}ms",
-                model_name, result.success, result.response_time_ms
-            );
-            Ok(result)
-        }
-        Err(e) => {
-            error!(
-                "AI config connection test failed: model={}, error={}",
-                model_name, e
-            );
-            Err(format!("Connection test failed: {}", e))
-        }
-    }
+    openbitfun_product_commands::commands::ai_models::test_config_connection(
+        &state.config_service,
+        request,
+    )
+    .await
 }
 
 /// Runs one real generation against an image service draft so the settings page
@@ -1144,18 +998,13 @@ pub async fn test_image_generation_service(
 #[tauri::command]
 pub async fn list_ai_models_by_config(
     state: State<'_, AppState>,
-    request: ListAIModelsByConfigRequest,
+    request: openbitfun_product_commands::commands::ai_models::ModelConfigRequest,
 ) -> Result<Vec<openbitfun_core::util::types::RemoteModelInfo>, String> {
-    let config_name = request.config.name.clone();
-    let ai_client = create_transient_ai_client_for_config(&state, request.config).await?;
-
-    ai_client.list_models().await.map_err(|e| {
-        error!(
-            "Failed to list models for config: name={}, error={}",
-            config_name, e
-        );
-        format!("Failed to list models: {}", e)
-    })
+    openbitfun_product_commands::commands::ai_models::list_models_by_config(
+        &state.config_service,
+        request,
+    )
+    .await
 }
 
 #[tauri::command]
