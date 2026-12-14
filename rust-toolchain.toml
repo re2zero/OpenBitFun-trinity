@@ -1,0 +1,5 @@
+[toolchain]
+# gpui-kit 0.13 (via dtk-gpui) builds gpui-pre-macros 0.3.16, which uses
+# `str::trim_prefix` - stable from 1.100.0 on. dtk-gpui pins the same version.
+channel = "1.100.0"
+components = ["rustfmt"]

@@ -74,7 +74,6 @@ windows = { version = "=${version('windows', '0.61.')}", features = [
 tauri-build = "=${version('tauri-build')}"
 [patch.crates-io]
 tao = { path = ${source('third_party/tao')} }
-wry = { path = ${source('third_party/wry')} }
 ${runtimePatches.join('\n')}
 [profile.dev]
 debug = 0

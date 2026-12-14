@@ -24,7 +24,7 @@
 //! `Drop` hides and releases the native subview); the main window keeps the
 //! shell close semantics ([`super::window_bridge::close_requested`]).
 //!
-//! Tranparency: lb-wry's builder-time `with_transparent` flag is not exposed
+//! Tranparency: wry's builder-time `with_transparent` flag is not exposed
 //! through the dtk bridge options, but the same GTK call is reachable at
 //! runtime (`WebView::raw().set_background_color`), so the aux faces clear the
 //! webview background right after construction instead of forking the bridge.
@@ -177,7 +177,7 @@ pub(crate) fn is_visible(label: &str) -> bool {
 static MAIN_WITHDRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Hide a window natively: X11 withdraw (the WM removes it from screen and
-/// taskbar, size and maximized state preserved for the map-back). gpui-pre
+/// taskbar, size and maximized state preserved for the map-back). GPUI
 /// Linux has no `PlatformWindow::hide`, and under a real WM the old 1x1
 /// shrink is clamped to the window's minimum size, leaving a visible
 /// leftover window. Non-X11 sessions (no XID) fall back to the 1x1 shrink.
@@ -301,7 +301,7 @@ fn webview_of(label: &str) -> Option<gpui_kit::Entity<DtkWebView>> {
 /// grabbing the pointer for the move (KWin) refuses and the window never
 /// moves. GDK releases its own pointer grab before sending the message; its
 /// public `begin_move_drag` does exactly that, but bails for the foreign
-/// wrapper window lb-wry adopts (`WINDOW_IS_TOPLEVEL` excludes
+/// wrapper window wry adopts (`WINDOW_IS_TOPLEVEL` excludes
 /// `GDK_WINDOW_FOREIGN`). So this repeats GDK's two steps on GDK's connection:
 /// `XUngrabPointer`, then `_NET_WM_MOVERESIZE` (move, button 1, application
 /// source) for the GPUI host window - the WM-managed toplevel, not the GTK
@@ -314,8 +314,8 @@ pub(crate) fn begin_move_drag(label: &str, cx: &mut App) -> bool {
     use gtk::glib::translate::ToGlibPtr as _;
     use gtk::glib::Cast as _;
     use gtk::prelude::*;
-    use lb_wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use lb_wry::WebViewExtUnix as _;
+    use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use wry::WebViewExtUnix as _;
 
     let Some(web) = webview_of(label) else {
         return false;
@@ -650,13 +650,9 @@ fn aux_window_options(role: &WindowRole, placement: AuxPlacement) -> WindowOptio
 
 /// Open (or focus) an auxiliary window. Called from IPC command handlers on
 /// the GPUI main thread; the window is built with the role's `WebFace`.
-pub(crate) fn open(
-    role: WindowRole,
-    placement: AuxPlacement,
-    cx: &mut App,
-) -> Result<AnyWindowHandle, String> {
+pub(crate) fn open(role: WindowRole, placement: AuxPlacement, cx: &mut App) -> Result<(), String> {
     let label = role.label();
-    if let Some(handle) = live_handle(&label) {
+    if live_handle(&label).is_some() {
         // Hidden aux windows are reused (the bridge keeps its native view for
         // the process lifetime; see the module header): show the webview,
         // map the withdrawn window back, restore the role's bounds and raise
@@ -674,19 +670,28 @@ pub(crate) fn open(
         tracing::info!(target: "web_host", "aux window shown: {label}");
         set_hidden(&label, false);
         focus(&label, cx);
-        return Ok(handle);
+        return Ok(());
     }
     let options = aux_window_options(&role, placement);
     let build_role = role.clone();
-    let (handle, _view) = gpui_kit::open_window(options, cx, move |window, cx| {
+    let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| super::WebFace::new_aux(build_role.clone(), window, cx))
+    });
+    // gpui-kit 0.13 opens windows asynchronously; report the outcome from the
+    // task instead of returning it to the IPC caller.
+    cx.spawn(async move |_cx| match open_task.await {
+        Ok(_) => {
+            tracing::info!(target: "web_host", "aux window opened: {label}");
+        }
+        Err(error) => {
+            tracing::error!(target: "web_host", "failed to open window {label}: {error:#}");
+        }
     })
-    .map_err(|error| format!("failed to open window {label}: {error:#}"))?;
-    tracing::info!(target: "web_host", "aux window opened: {label}");
-    Ok(handle)
+    .detach();
+    Ok(())
 }
 
-/// The dtk bridge does not expose lb-wry's builder-time transparency flag;
+/// The dtk bridge does not expose wry's builder-time transparency flag;
 /// the same GTK call is available at runtime, so auxiliary faces clear their
 /// webview background right after construction.
 pub(crate) fn apply_transparent_background(web: &gpui_kit::Entity<DtkWebView>, cx: &App) {
@@ -738,7 +743,7 @@ fn page_zoom_correction(gpui_scale: f32, gdk_scale: i32) -> Option<f64> {
 #[cfg(all(feature = "webview", target_os = "linux"))]
 pub(crate) fn apply_webview_page_scale(view: &gpui_webview::WebView, window_scale: f32) {
     use gtk::prelude::*;
-    use lb_wry::WebViewExtUnix as _;
+    use wry::WebViewExtUnix as _;
 
     let Some(toplevel) = view
         .raw()

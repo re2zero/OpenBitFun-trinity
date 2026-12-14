@@ -326,9 +326,9 @@ test('Agent Runtime leaf capabilities have one managed feature and source contra
     'native-hook-runtime',
     'native-hook-settings',
   ]);
-  // Stale on HEAD since `openbitfun-services-integrations` was registered as a
-  // consumer in the rules; the inventory just keeps count and rules in step.
-  assert.equal(rule.consumers.size, 12);
+  // The inventory and this count move together: services-integrations
+  // (hook-import), gpui-shell and product-commands are registered consumers.
+  assert.equal(rule.consumers.size, 13);
   assert.ok(rule.consumers.has('openbitfun-legacy-migration-adapters'));
   assert.ok(
     guardedEmptyInternalDefaultManifestPaths.includes(
@@ -5116,26 +5116,6 @@ test('vendored Tao is external only at its reviewed version and stays in feature
   assert.ok(collect({ ...vendor, version: '0.37.0' }).packages.some(pkg => pkg.name === 'tao'));
   assert.ok(collect({ ...vendor, name: 'product-owner' }).packages.some(pkg => pkg.name === 'product-owner'));
 });
-
-test('vendored Wry is external only at its reviewed version and stays in feature audits', () => {
-  const owner = packageAt('owner', 'src/apps/example/Cargo.toml');
-  const vendor = { ...packageAt('wry', 'third_party/wry/Cargo.toml'), version: '0.56.0' };
-  const collect = (pkg = vendor, members = [owner.id]) => collectCargoMetadataGraph({
-    root: TEST_ROOT,
-    manifestPaths: [join(TEST_ROOT, 'Cargo.toml')],
-    loadMetadata: () => ({
-      packages: [owner, pkg], workspace_members: members,
-      resolve: { nodes: [{ id: pkg.id, features: ['os-webview'], deps: [] }] },
-    }),
-  });
-  const graph = collect();
-  assert.deepEqual(graph.packages.map(pkg => pkg.name), ['owner']);
-  assert.ok(graph.resolvedPackageFeatures.some(record => record.name === 'wry'));
-  assert.ok(collect(vendor, [owner.id, vendor.id]).packages.some(pkg => pkg.name === 'wry'));
-  assert.ok(collect({ ...vendor, version: '0.57.0' }).packages.some(pkg => pkg.name === 'wry'));
-  assert.ok(collect({ ...vendor, name: 'product-owner' }).packages.some(pkg => pkg.name === 'product-owner'));
-});
-
 
 test('workspace transfer admits IO without process or networking capabilities', () => {
   const pkg = {

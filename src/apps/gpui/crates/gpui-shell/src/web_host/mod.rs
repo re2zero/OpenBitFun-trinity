@@ -164,12 +164,12 @@ impl WebFace {
             // requests from this face resolve against its own window.
             windows::register(role.clone(), window, web);
             // The web face draws its own window chrome: drop the WM titlebar
-            // even where gpui-pre's client decorations fall back to server
+            // even where GPUI's client decorations fall back to server
             // (deepin advertises no _GTK_FRAME_EXTENTS) — motif hints, which
             // real WMs honor.
             dtk_gpui::webview::undecorate_host_window(window);
             if !role.is_main() {
-                // lb-wry's builder-time transparency flag is not exposed
+                // wry's builder-time transparency flag is not exposed
                 // through the dtk bridge; clear the webview background (and
                 // the wry GTK container, which paints an opaque theme color
                 // that black-boxes transparent faces like the desktop pet)

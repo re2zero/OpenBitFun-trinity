@@ -114,10 +114,9 @@ pane separator are hidden, the secondary tabs occupy the full row, and restoring
 split mode returns both headers to their saved sides without closing any tabs.
 
 Desktop must deliver HTML drag events to these platform-independent targets.
-On macOS, the Wry adapter routes non-file gestures to WKWebView and retains the
-native receiver for Finder paths; see `third_party/wry/OPENBITFUN-PATCH.md`.
-Frontend drag-event tests do not prove native dispatch, and changes to that
-adapter require a Desktop rebuild rather than HMR.
+On macOS, Wry retains the native receiver for Finder paths. Frontend
+drag-event tests do not prove native dispatch, and changes to the native drag
+adapters require a Desktop rebuild rather than HMR.
 
 Inline pop-out promotes a canvas tab into a workbench resource and keeps its
 EditorDocument reference, captured origin, pinned state and dirty status. Further

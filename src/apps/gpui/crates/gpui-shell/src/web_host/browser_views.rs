@@ -38,9 +38,9 @@ use std::sync::{Mutex, OnceLock};
 
 use gpui_kit::{App, AppContext as _, Entity};
 use gpui_webview::WebView;
-use lb_wry::PageLoadEvent;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use wry::PageLoadEvent;
 
 use super::commands;
 use super::event_pump;
@@ -111,18 +111,18 @@ pub(crate) struct BrowserBounds {
 }
 
 impl BrowserBounds {
-    fn device_rect(self, scale_factor: f32) -> lb_wry::Rect {
+    fn device_rect(self, scale_factor: f32) -> wry::Rect {
         // Same conversion gpui-webview applies to the face's own webview
         // (`PhysicalPosition<f64> → dpi::Position`, which stores i32), so the
         // initial child geometry matches what its prepaint will enforce.
         let scale = f64::from(scale_factor);
-        lb_wry::Rect {
-            position: lb_wry::dpi::PhysicalPosition::new(
+        wry::Rect {
+            position: wry::dpi::PhysicalPosition::new(
                 f64::from(self.x) * scale,
                 f64::from(self.y) * scale,
             )
             .into(),
-            size: lb_wry::dpi::PhysicalSize::new(
+            size: wry::dpi::PhysicalSize::new(
                 f64::from(self.width) * scale,
                 f64::from(self.height) * scale,
             )
@@ -439,7 +439,7 @@ fn create(args: &Value, cx: &mut App) -> Result<Value, String> {
     let title_label = label.clone();
     let web = windows::with_window(windows::MAIN_LABEL, cx, move |window, cx| {
         let script = internals_shim_script(&build_label);
-        let builder = lb_wry::WebViewBuilder::new()
+        let builder = wry::WebViewBuilder::new()
             .with_url(url)
             .with_visible(false)
             .with_bounds(bounds.device_rect(window.scale_factor()))
@@ -466,7 +466,7 @@ fn create(args: &Value, cx: &mut App) -> Result<Value, String> {
                     json!({ "label": page_label, "event": event_name, "url": url }),
                 );
             })
-            .with_ipc_handler(move |request: lb_wry::http::Request<String>| {
+            .with_ipc_handler(move |request: wry::http::Request<String>| {
                 if let Some((event, payload)) = parse_child_event(request.body()) {
                     let _ = event_pump::push_frontend_event(&event, payload);
                 }
@@ -661,9 +661,9 @@ fn close_browser(label: &str, cx: &mut App) {
         // browser target is the idempotent no-op Tauri's handle path implies.
         return;
     };
-    // Dropping the entity releases the native child (the vendored lb-wry
-    // teardown registers the adopted GdkWindow so destroying it from this
-    // IPC turn no longer aborts GTK; see third_party/lb-wry patch notes).
+    // Dropping the entity releases the native child; the registry no longer
+    // holds a handle to it, and wry tears down the GTK window owned by
+    // the webview on drop.
     drop(view);
     cx.refresh_windows();
     tracing::info!(target: "web_host", "browser webview closed: {label}");
@@ -878,7 +878,7 @@ mod tests {
 
     #[test]
     fn device_bounds_scale_the_logical_rectangle() {
-        use lb_wry::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
+        use wry::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
         let bounds = BrowserBounds {
             x: 10.0,
             y: 20.0,

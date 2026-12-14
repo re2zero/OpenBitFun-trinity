@@ -242,29 +242,35 @@ fn launch_web_face(tokio_handle: tokio::runtime::Handle, cx: &mut App) {
     let open_result = gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| WebFace::new(view_event_tx, event_rx, window, cx))
     });
-    match open_result {
+    // gpui-kit 0.13 opens windows asynchronously; the task resolves once the
+    // window exists, so log from the task instead of the call.
+    cx.spawn(async move |cx| match open_result.await {
         Ok(_) => {
             tracing::info!("Main window opened (web face)");
-            cx.activate(true);
+            cx.update(|cx| cx.activate(true));
         }
         Err(err) => {
             tracing::error!("Failed to open the web face window: {}", err);
         }
-    }
+    })
+    .detach();
 }
 
 /// Opens the explicit unsupported-build notice (no web face, no native pages).
 fn launch_unsupported_face(cx: &mut App) {
     let message = unsupported_message();
     tracing::error!("{message}");
-    let open_result = gpui_kit::open_window(main_window_options(), cx, |_window, cx| {
+    let open_result = gpui_kit::open_window(main_window_options(), cx, move |_window, cx| {
         cx.new(|_cx| UnsupportedFace {
             message: message.clone(),
         })
     });
-    if let Err(err) = open_result {
-        tracing::error!("Failed to open the unsupported-build window: {}", err);
-    }
+    cx.spawn(async move |_cx| {
+        if let Err(err) = open_result.await {
+            tracing::error!("Failed to open the unsupported-build window: {}", err);
+        }
+    })
+    .detach();
 }
 
 /// Why this build cannot host the web face, in one honest line.
@@ -325,6 +331,9 @@ mod tests {
         assert!(!parse_close_behavior("minimize_to_tray"));
         assert!(!parse_close_behavior("minimize"));
         assert!(!parse_close_behavior(""), "empty keeps the shared default");
-        assert!(!parse_close_behavior("something-else"), "unknown values minimize");
+        assert!(
+            !parse_close_behavior("something-else"),
+            "unknown values minimize"
+        );
     }
 }

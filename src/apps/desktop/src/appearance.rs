@@ -649,9 +649,8 @@ pub fn create_main_window(
     // target and disables every HTML5 drag/drop interaction in the page. Keep
     // the browser handler there. The frontend keeps dropped File wrappers alive
     // briefly while the Desktop host resolves their original paths through
-    // WebView2, without copying file contents. The reviewed Wry macOS adapter
-    // delegates non-file drags to WebKit; its native file handler and WebKitGTK's
-    // remain enabled to supply original paths. See third_party/wry/OPENBITFUN-PATCH.md.
+    // WebView2. On macOS and Linux the native file handler and WebKitGTK's stay
+    // enabled to supply original paths.
     #[cfg(target_os = "windows")]
     {
         builder = builder.disable_drag_drop_handler();

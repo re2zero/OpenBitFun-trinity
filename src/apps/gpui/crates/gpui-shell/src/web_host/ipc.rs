@@ -43,7 +43,7 @@ use super::windows;
 /// Page-side debug forwarder: console warn/error, uncaught errors and
 /// unhandled rejections go to `host.log`; `dtk:event` echoes keep the
 /// host→page channel observable in the host logs. `window.ipc` is installed
-/// by lb-wry before initialization scripts run (T6 regression class: the
+/// by wry before initialization scripts run (T6 regression class: the
 /// script must stay a valid IIFE or it silently no-ops).
 pub(crate) const CONSOLE_FORWARD_SCRIPT: &str = r#"
 (function () {

@@ -98,11 +98,13 @@ arboard = { workspace = true, optional = true }
 dtk-gpui = { workspace = true }
 # r7-webview T1: the web-host face. DtkWebView's public API re-exposes the
 # upstream wry types (WebViewBuilder in, Entity<WebView> out), so the shell
-# lists gpui-webview/lb-wry directly at the same exact-pinned train versions.
-# Both are optional: default builds stay webview-free and keep compiling on
-# hosts without the GTK/webkit dev packages.
+# lists gpui-webview and the matching wry directly. Both are optional: default
+# builds stay webview-free and keep compiling on hosts without the GTK/webkit
+# dev packages.
 gpui-webview = { workspace = true, optional = true }
-lb-wry = { workspace = true, optional = true }
+# Not the workspace line: Tauri stays on patched wry 0.56, while
+# gpui-webview 0.13 links wry 0.57.
+wry = { version = "0.57", optional = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
@@ -154,7 +156,7 @@ x11 = { version = "2.21", features = ["xlib"], optional = true }
 webview = [
     "dtk-gpui/webview",
     "dep:gpui-webview",
-    "dep:lb-wry",
+    "dep:wry",
     "dep:gtk",
     "dep:gdkx11",
     "dep:x11",
