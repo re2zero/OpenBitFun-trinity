@@ -8,6 +8,7 @@
 //! channel events, ACP cancellation); the behavior below is the shared part.
 
 pub mod agents;
+pub mod ai_models;
 pub mod appearance;
 pub mod config;
 pub mod cron;
@@ -26,3 +27,4 @@ pub mod skills;
 pub mod terminal;
 pub mod tools;
 pub mod workspace;
+pub mod worktree;

@@ -21,26 +21,38 @@
 //! history (dd5c71378 / 0ca149348 / b18f673fe) and `.relay/findings.md`.
 
 pub mod account_commands;
+pub mod accounts_commands;
 pub mod acp_commands;
 pub mod assets;
 pub mod bootstrap;
+pub mod browser_control_commands;
 pub mod browser_views;
 pub mod clipboard_commands;
 pub mod commands;
+pub mod deferred;
 pub mod desktop_cards;
 pub mod dispatch_commands;
 pub mod event_pump;
+pub mod external_sources_commands;
 pub mod ipc;
 pub mod miniapp_commands;
 pub mod miniapp_surface;
+pub mod parity;
 pub mod product_control;
 pub mod remote_workspace_commands;
 pub mod seams;
 pub mod session_commands;
+pub mod session_control_commands;
+pub mod snapshot_commands;
+pub mod speech_commands;
+pub mod unsupported;
 pub mod window_bridge;
 pub mod window_commands;
 pub mod window_events;
 pub mod windows;
+pub mod workspace_admin_commands;
+pub mod workspace_search_commands;
+pub mod worktree_commands;
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{div, prelude::*, px, App, Context, Entity, IntoElement, Render, Styled, Window};

@@ -29,14 +29,34 @@ use openbitfun_core::service::config::ConfigService;
 use openbitfun_core::service::workspace::manager::WorkspaceInfo;
 use openbitfun_core::service::workspace::WorkspaceService;
 use openbitfun_product_commands::commands::{
-    agents, config, cron, files, git, i18n, insights, mcp, permissions, session, settings, skills,
-    terminal, workspace,
+    agents, ai_models, config, cron, files, git, i18n, insights, mcp, permissions, session,
+    settings, skills, terminal, workspace,
 };
 use openbitfun_product_commands::dto::WorkspaceKindDto;
 use openbitfun_product_commands::runtime::{DesktopRuntimeContext, DesktopSessionHostEffects};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
+
+/// Services the desktop keeps on `AppState` that ported command bodies read
+/// directly (desktop `AppState::new_async` constructs the same ones). The
+/// rest of the desktop state stays with the services this host already owns.
+pub(crate) struct ParityServices {
+    pub(crate) filesystem_service: Arc<openbitfun_core::service::filesystem::FileSystemService>,
+    pub(crate) side_question_runtime:
+        Arc<openbitfun_core::agentic::side_question::SideQuestionRuntime>,
+    /// The chat client `initialize_ai` selected, once the page asked for one.
+    pub(crate) ai_client:
+        Arc<tokio::sync::RwLock<Option<openbitfun_core::infrastructure::ai::AIClient>>>,
+    /// Workspace identity watcher (desktop
+    /// `AppState::workspace_identity_watch_service`): the assistant-workspace
+    /// and cleanup commands re-sync its registrations.
+    pub(crate) workspace_identity_watch_service:
+        Arc<openbitfun_core::service::workspace::WorkspaceIdentityWatchService>,
+    /// When this host's command context was assembled, for the health status
+    /// uptime.
+    pub(crate) started: std::time::Instant,
+}
 
 /// Process-lifetime handles the core command domains need. Assembled by the
 /// runtime bootstrap once the agentic system and the shared workspace/config
@@ -65,6 +85,12 @@ pub(crate) struct WebCommandContext {
     /// The custom-agent / sub-agent / profile domain (T15), over the same
     /// agent registry, tool registry and config store the shell runtime uses.
     pub(crate) agents: agents::AgentsCommandServices,
+    /// Local voice input and the speech model inventory (desktop
+    /// `AppState::speech_service` parity), built by the bootstrap over the
+    /// shared path manager's speech directories.
+    pub(crate) speech: Arc<openbitfun_services_integrations::speech::SpeechService>,
+    /// Desktop `AppState` services the ported command bodies read directly.
+    pub(crate) parity: ParityServices,
     /// Shell workspace record chosen at bootstrap; the fallback when the
     /// shared catalog has no current selection and the runtime handle is not
     /// installed yet.
@@ -166,7 +192,7 @@ fn activate_host_workspace(root_path: &str) {
 /// leaves the shell runtime on its local workspace: the web face routes remote
 /// file/terminal/session commands by workspace id and connection, exactly like
 /// the desktop's remote-workspace flows.
-fn activate_workspace(
+pub(crate) fn activate_workspace(
     cmd: &str,
     workspace: &openbitfun_product_commands::dto::WorkspaceInfoDto,
 ) -> Result<(), String> {
@@ -257,6 +283,14 @@ pub(crate) fn dispatch(cmd: &str, args: &Value) -> Option<Result<Value, String>>
         "get_session_permission_mode" => Some(get_session_permission_mode(args)),
         "get_session_model_target" => Some(get_session_model_target(args)),
         "manage_dialog_queue" => Some(manage_dialog_queue(args)),
+        // User question cards (AskUserQuestion).
+        "start_user_question_interaction" => Some(start_user_question_interaction(args)),
+        "submit_user_answers" => Some(submit_user_answers(args)),
+        // Model Settings drafts: provider model list and connection test.
+        // Both wait on the network, so the ipc hook answers them deferred
+        // (`web_host::deferred`).
+        "list_ai_models_by_config" => Some(list_ai_models_by_config(args)),
+        "test_ai_config_connection" => Some(test_ai_config_connection(args)),
         // Insights domain (T16): the core InsightsService (same reports the
         // desktop insights page reads and writes).
         "generate_insights" => Some(insights_generate(args)),
@@ -731,6 +765,11 @@ pub(crate) fn dispatch_with_cx(
         // the same product-control catalog (T9 note: the settings domain
         // landing here owns that boundary).
         "set_config" => Some(set_config(args, cx)),
+        // The external source directory opens in the file manager through the
+        // GPUI platform API, so it stays on this thread.
+        "reveal_external_source_location" => {
+            Some(super::external_sources_commands::reveal_external_source_location(args, cx))
+        }
         _ => dispatch(cmd, args),
     }
 }
@@ -761,6 +800,111 @@ fn reveal_in_explorer(args: &Value, cx: &mut App) -> Result<Value, String> {
         })?
         .to_path_buf();
     cx.reveal_path(&path);
+    Ok(Value::Null)
+}
+
+/// Desktop `open_html_file_in_browser` (system_api.rs): validate the HTML file
+/// and hand it to the OS opener.
+pub(crate) fn open_html_file_in_browser(args: &Value, cx: &mut App) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        path: String,
+    }
+    let request: Request = parse("open_html_file_in_browser", request(args))?;
+    let path = std::path::Path::new(&request.path);
+    let is_html = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| {
+            extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
+        })
+        .unwrap_or(false);
+    if !is_html {
+        return Err("Only HTML files can be opened in the browser".to_string());
+    }
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| format!("Failed to read HTML file metadata: {error}"))?;
+    if !metadata.is_file() {
+        return Err("HTML path is not a file".to_string());
+    }
+    cx.open_with_system(path);
+    Ok(Value::Null)
+}
+
+/// Desktop `reveal_models_dev_cache_directory` (commands.rs): create the
+/// models.dev cache directory and open it in the file manager.
+pub(crate) fn reveal_models_dev_cache_directory(cx: &mut App) -> Result<Value, String> {
+    let status = block_on(openbitfun_core::get_models_dev_catalog_status())?;
+    let cache_path = std::path::PathBuf::from(&status.cache_path);
+    let directory = cache_path
+        .parent()
+        .ok_or_else(|| "Models.dev cache directory is unavailable".to_string())?
+        .to_path_buf();
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("Failed to create models.dev cache directory: {error}"))?;
+    cx.reveal_path(&directory);
+    Ok(Value::Null)
+}
+
+/// The desktop `prepare_storage_directory`: the sessions root, or one stored
+/// session's directory (which must already exist).
+async fn prepare_session_storage_directory(
+    sessions_root: &std::path::Path,
+    session_id: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    use openbitfun_core::service::session::SessionStorageLayout;
+    if let Some(session_id) = session_id {
+        openbitfun_core_types::validate_session_id(session_id)?;
+        let directory =
+            SessionStorageLayout::new(sessions_root.to_path_buf()).session_dir(session_id);
+        if !directory.is_dir() {
+            return Err("The session has no stored directory in this workspace".to_string());
+        }
+        return Ok(directory);
+    }
+    // Empty workspaces still need a directory for backups and manual recovery.
+    tokio::fs::create_dir_all(sessions_root)
+        .await
+        .map_err(|error| format!("Failed to create session storage directory: {error}"))?;
+    Ok(sessions_root.to_path_buf())
+}
+
+/// Desktop `reveal_session_storage_directory` (session_storage_directory.rs):
+/// the owning workspace's managed session storage, or one stored session's
+/// directory, opened in the file manager.
+pub(crate) fn reveal_session_storage_directory(
+    args: &Value,
+    cx: &mut App,
+) -> Result<Value, String> {
+    use openbitfun_core::agentic::session::CoreSessionStorePort;
+    use openbitfun_runtime_ports::SessionStorePort;
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        workspace_id: String,
+        #[serde(default)]
+        session_id: Option<String>,
+    }
+    let request: Request = parse("reveal_session_storage_directory", request(args))?;
+    let context = require_context()?;
+    let workspace_id = request.workspace_id.trim();
+    if workspace_id.is_empty() {
+        return Err("Workspace ID is required".to_string());
+    }
+    // Resolve the owning project and its managed storage; execution paths and
+    // controller-side paths must never be used as session-storage fallbacks.
+    block_on(context.workspace_service.require_workspace(workspace_id))?
+        .map_err(|error| error.to_string())?;
+    let storage =
+        block_on(CoreSessionStorePort::default().resolve_workspace_storage(workspace_id))?
+            .map_err(|error| error.to_string())?;
+    let directory = block_on(prepare_session_storage_directory(
+        &storage.effective_storage_path,
+        request.session_id.as_deref(),
+    ))??;
+    cx.reveal_path(&directory);
     Ok(Value::Null)
 }
 
@@ -1768,6 +1912,89 @@ fn manage_dialog_queue(args: &Value) -> Result<Value, String> {
         request,
     ))??;
     to_json("manage_dialog_queue", snapshot)
+}
+
+/// Desktop `start_user_question_interaction` parity (tool_api.rs): the page
+/// reports that the user started answering a question card, which settles the
+/// interaction countdown.
+fn start_user_question_interaction(args: &Value) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        session_id: String,
+        tool_id: String,
+    }
+    let context = require_context()?;
+    let request: Request = parse("start_user_question_interaction", request(args))?;
+    context
+        .runtime
+        .agent_runtime()
+        .start_user_question_interaction(&request.session_id, &request.tool_id)
+        .map_err(|error| error.to_string())?;
+    Ok(Value::Null)
+}
+
+/// Desktop `submit_user_answers` parity. The page sends its arguments flat
+/// (`{toolId, answers, sessionId?}`); the session id only scopes the card and
+/// the runtime stays the arbiter of which question is still pending.
+fn submit_user_answers(args: &Value) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        tool_id: String,
+        answers: Value,
+        #[serde(default)]
+        session_id: Option<String>,
+    }
+    let context = require_context()?;
+    let request: Request = parse("submit_user_answers", request(args))?;
+    block_on(context.runtime.agent_runtime().submit_user_answers(
+        openbitfun_agent_runtime::sdk::AgentUserAnswersRequest {
+            tool_id: request.tool_id.clone(),
+            answers: request.answers,
+        },
+    ))?
+    .map_err(|error| {
+        // The runtime prefixes tool failures; the desktop strips it before the
+        // page shows the text.
+        let message = error.into_message();
+        let message = message
+            .strip_prefix("Tool error: ")
+            .unwrap_or(&message)
+            .to_string();
+        tracing::error!(
+            target: "web_host",
+            "Failed to send user answer: tool_id={}, error={}",
+            request.tool_id,
+            message
+        );
+        message
+    })?;
+    Ok(Value::Null)
+}
+
+/// Desktop `list_ai_models_by_config` parity: the provider's model list for a
+/// draft configuration (Model Settings resolves OpenCode routes before save).
+fn list_ai_models_by_config(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: ai_models::ModelConfigRequest = parse("list_ai_models_by_config", request(args))?;
+    let models = block_on(ai_models::list_models_by_config(
+        &context.config_service,
+        request,
+    ))??;
+    to_json("list_ai_models_by_config", models)
+}
+
+/// Desktop `test_ai_config_connection` parity: the connection test a saved
+/// model runs on its own.
+fn test_ai_config_connection(args: &Value) -> Result<Value, String> {
+    let context = require_context()?;
+    let request: ai_models::ModelConfigRequest = parse("test_ai_config_connection", request(args))?;
+    let result = block_on(ai_models::test_config_connection(
+        &context.config_service,
+        request,
+    ))??;
+    to_json("test_ai_config_connection", result)
 }
 
 fn list_pending_permission_requests() -> Result<Value, String> {

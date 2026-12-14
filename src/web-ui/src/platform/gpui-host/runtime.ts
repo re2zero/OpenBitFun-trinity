@@ -35,6 +35,22 @@ let requestSeq = 0;
 const pending = new Map<number, Pending>();
 let repliesInstalled = false;
 
+/**
+ * The sole key of the acknowledgement the host answers a deferred command
+ * with: the command runs off the UI thread, so the first reply only carries
+ * the token the real outcome arrives under.
+ */
+const DEFERRED_REPLY_KEY = '__gpuiHostDeferred__';
+
+/**
+ * Host → page delivery of a deferred reply (`{token, result}` or
+ * `{token, error}`). A transport control event, never a product event.
+ */
+export const INVOKE_RESULT_EVENT = 'host:invoke-result';
+
+const deferredReplies = new Map<number, Pending>();
+let deferredListenerInstalled = false;
+
 function toError(value: unknown): Error {
   if (value instanceof Error) return value;
   if (typeof value === 'string') return new Error(value);
@@ -43,6 +59,19 @@ function toError(value: unknown): Error {
   } catch {
     return new Error(String(value));
   }
+}
+
+function isToken(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** A reply whose only content is the deferred token; any other shape is a result. */
+function deferredTokenOf(value: unknown): number | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length !== 1 || keys[0] !== DEFERRED_REPLY_KEY) return undefined;
+  return isToken(record[DEFERRED_REPLY_KEY]) ? record[DEFERRED_REPLY_KEY] : undefined;
 }
 
 function installReplyListener(): void {
@@ -58,6 +87,42 @@ function installReplyListener(): void {
     if (!entry) return;
     pending.delete(id);
     // `result: null` is a valid reply; only the presence of `error` matters.
+    if (Object.prototype.hasOwnProperty.call(detail, 'error')) {
+      entry.reject(toError(detail.error));
+      return;
+    }
+    // The host took the command to a worker thread: hold this promise until
+    // the outcome event names the token.
+    const token = deferredTokenOf(detail.result);
+    if (token !== undefined) {
+      installDeferredListener();
+      deferredReplies.set(token, entry);
+      return;
+    }
+    entry.resolve(detail.result);
+  });
+}
+
+/**
+ * Register the outcome handler before the host can finish the background
+ * command. The host delivers this event without a subscription, so the
+ * handler must exist by the time the acknowledgement was processed.
+ */
+function installDeferredListener(): void {
+  if (deferredListenerInstalled) return;
+  deferredListenerInstalled = true;
+  let group = listeners.get(INVOKE_RESULT_EVENT);
+  if (!group) {
+    group = new Set();
+    listeners.set(INVOKE_RESULT_EVENT, group);
+  }
+  installEventListener();
+  group.add(payload => {
+    const detail = payload as { token?: unknown; result?: unknown; error?: unknown } | undefined;
+    if (!detail || !isToken(detail.token)) return;
+    const entry = deferredReplies.get(detail.token);
+    if (!entry) return;
+    deferredReplies.delete(detail.token);
     if (Object.prototype.hasOwnProperty.call(detail, 'error')) {
       entry.reject(toError(detail.error));
     } else {

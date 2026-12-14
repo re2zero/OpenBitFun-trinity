@@ -69,6 +69,9 @@ openbitfun-product-commands = { path = "../../../../../src/crates/assembly/produ
 # portable services owner; the web face keeps it in-process for tabs.
 openbitfun-services-integrations = { path = "../../../../../src/crates/services/services-integrations", features = [
     "miniapp-runtime",
+    # r7-webview: local voice input and the speech model inventory over the
+    # shared SpeechService (desktop `speech_api.rs` parity).
+    "speech",
 ] }
 openbitfun-runtime-ports = { path = "../../../../../src/crates/contracts/runtime-ports", features = [
     "agent-api",
@@ -76,6 +79,10 @@ openbitfun-runtime-ports = { path = "../../../../../src/crates/contracts/runtime
 openbitfun-services-core = { path = "../../../../../src/crates/services/services-core", features = [
     "process-runtime",
     "tls-provider",
+    # Companion pet package catalogs and imports (desktop `pet-packages`).
+    "pet-packages",
+    # The workspace diff service behind `compute_diff` (desktop `diff_api.rs`).
+    "diff",
 ] }
 gpui-foundation = { path = "../gpui-foundation" }
 gpui-host = { path = "../gpui-host" }
@@ -108,6 +115,18 @@ image = { workspace = true, features = ["png"] }
 ksni = { workspace = true }
 auto-launch = { workspace = true }
 serde = { workspace = true }
+# Project permission rule revisions hash the rules file (desktop parity).
+sha1 = { workspace = true }
+# Archive formats the file explorer compresses and decompresses
+# (desktop `compress_path` / `decompress_path`).
+bzip2 = { workspace = true }
+flate2 = { workspace = true }
+tar = { workspace = true }
+xz2 = { workspace = true }
+zip = { workspace = true }
+zstd = { workspace = true }
+# Stream polling for the editor AI reply (`editor_ai_stream`).
+futures = { workspace = true }
 # r7-webview T7: system dark/light pick for the bootstrap appearance.
 dark-light = { workspace = true }
 serde_json = { workspace = true }

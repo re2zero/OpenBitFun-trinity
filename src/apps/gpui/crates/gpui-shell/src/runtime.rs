@@ -497,6 +497,17 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
         if !crate::web_host::dispatch_commands::install(dispatch_services) {
             tracing::warn!("Dispatch services installed twice; keeping the first");
         }
+        // Local speech (desktop `AppState::speech_service` parity): the same
+        // path-manager speech directories the desktop host stores models in.
+        let speech_service = Arc::new(
+            openbitfun_services_integrations::speech::SpeechService::new(
+                openbitfun_services_integrations::speech::SpeechStoragePaths::new(
+                    path_manager.speech_models_dir(),
+                    path_manager.speech_model_downloads_dir(),
+                    path_manager.speech_input_temp_dir(),
+                ),
+            ),
+        );
         let desktop_runtime = openbitfun_product_commands::runtime::DesktopRuntimeContext::build(
             agentic_system.coordinator.clone(),
             scheduler.clone(),
@@ -548,6 +559,20 @@ async fn bootstrap(tx: mpsc::UnboundedSender<RuntimeEvent>) -> Result<()> {
             terminal: terminal_state.clone(),
             skills: skills_services,
             agents: agent_services,
+            speech: speech_service,
+            parity: crate::web_host::commands::ParityServices {
+                filesystem_service: filesystem_service.clone(),
+                side_question_runtime: Arc::new(
+                    openbitfun_core::agentic::side_question::SideQuestionRuntime::new(),
+                ),
+                ai_client: Arc::new(tokio::sync::RwLock::new(None)),
+                workspace_identity_watch_service: Arc::new(
+                    openbitfun_core::service::workspace::WorkspaceIdentityWatchService::new(
+                        workspace_service.clone(),
+                    ),
+                ),
+                started: std::time::Instant::now(),
+            },
             initial_workspace: workspace.clone(),
             tokio: tokio::runtime::Handle::current(),
         }) {

@@ -47,6 +47,9 @@ openbitfun-core = { path = "../core", features = [
     "web-tools",
     "scheduled-jobs",
     "dispatch-store",
+    # Model Settings drafts resolve a subscription auth profile for their
+    # transient client (`commands::ai_models`).
+    "subscription-auth",
 ] }
 openbitfun-core-types = { path = "../../contracts/core-types" }
 openbitfun-product-domains = { path = "../../contracts/product-domains" }

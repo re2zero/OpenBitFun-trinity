@@ -339,6 +339,13 @@ impl DesktopSessionApplication {
         &self.agent_runtime
     }
 
+    /// The conversation coordinator the application was built over; product
+    /// hosts reach it for the operations the Agent Runtime SDK does not
+    /// project yet (session manager reads, background-command control).
+    pub fn coordinator(&self) -> &Arc<ConversationCoordinator> {
+        &self.coordinator
+    }
+
     pub fn compatibility(&self) -> &CoreAgentRuntimeCompatibility {
         &self.compatibility
     }

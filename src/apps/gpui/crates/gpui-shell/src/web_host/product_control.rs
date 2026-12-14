@@ -90,6 +90,20 @@ fn apply_native_option(option: NativeOption, value: &Value) -> Result<Value, Str
     Ok(json!(enabled))
 }
 
+/// The desktop `set_prevent_sleep_enabled` command (sleep_prevention.rs): the
+/// same native option write the settings surface performs, addressed directly.
+pub(crate) fn set_prevent_sleep_enabled(args: &Value) -> Result<Value, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        enabled: bool,
+    }
+    let request: Request = serde_json::from_value(request_value(args).clone())
+        .map_err(|error| format!("set_prevent_sleep_enabled: invalid request: {error}"))?;
+    apply_native_option(NativeOption::PreventSleep, &json!(request.enabled))?;
+    Ok(Value::Null)
+}
+
 fn request_value(args: &Value) -> &Value {
     match args.get("request") {
         Some(value) if !value.is_null() => value,

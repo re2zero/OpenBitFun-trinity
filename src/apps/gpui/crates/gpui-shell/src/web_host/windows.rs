@@ -487,9 +487,11 @@ pub(crate) fn close_aux_windows(cx: &mut App) -> bool {
 /// Tauri `emit` reaches every window (including the emitting one, but the page
 /// adapter already delivered locally); `except` filters the emitter to avoid a
 /// duplicate local delivery. The subscription registry is process-wide, and a
-/// page without a listener drops the event on its side.
+/// page without a listener drops the event on its side. Transport control
+/// events (`host:`) pair with a request the page already made and are never
+/// gated on a subscription.
 pub(crate) fn broadcast_event(name: &str, payload: &Value, except: Option<&str>, cx: &App) {
-    if !ipc::is_subscribed(name) {
+    if !ipc::is_control_event(name) && !ipc::is_subscribed(name) {
         return;
     }
     let faces: Vec<WeakEntity<DtkWebView>> = {

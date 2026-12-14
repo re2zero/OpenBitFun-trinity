@@ -1006,6 +1006,11 @@ pub struct CoreAgentRuntimeCompatibility {
 }
 
 impl CoreAgentRuntimeCompatibility {
+    /// The dialog scheduler this compatibility surface was built over.
+    pub fn scheduler(&self) -> &Arc<DialogScheduler> {
+        &self.scheduler
+    }
+
     pub async fn retry_model_pool_member(&self, model_id: &str) -> OpenBitFunResult<()> {
         self.coordinator.retry_model_pool_member(model_id).await
     }

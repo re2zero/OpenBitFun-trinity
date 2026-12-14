@@ -79,6 +79,11 @@ impl DesktopRuntimeContext {
         &self.session_application
     }
 
+    /// The conversation coordinator behind the session application.
+    pub fn coordinator(&self) -> &Arc<ConversationCoordinator> {
+        self.session_application.coordinator()
+    }
+
     /// Start forwarding permission events to the host projection.
     ///
     /// `pump` is the async runtime that owns the forwarding task; hosts pass

@@ -8,7 +8,9 @@
 //!   the T7 wiring (`startup_window_control`, `app.*`); every command outside
 //!   it answers the bridge error path (`None` → `unhandled by host hook`) and
 //!   is logged with its name — visible degradation, never a null fake success
-//!   (r7 design D-decision).
+//!   (r7 design D-decision). Commands that wait on the network, a download or
+//!   Git are acknowledged at once and answered from a worker thread
+//!   ([`super::deferred`]).
 //! - `host.log` — page console/panic forwarding to tracing.
 //! - `event.listen` / `event.emit` — intent registration (T8): the registry
 //!   now feeds the event pump's dispatch filter
@@ -33,6 +35,8 @@ use serde_json::{json, Value};
 use dtk_gpui::webview::bridge::capability::IpcRequest;
 use dtk_gpui::webview::bridge::{BridgeOptions, IpcHook};
 
+use super::deferred;
+use super::unsupported;
 use super::window_bridge::{self, physical_point, physical_size, resize_edge};
 use super::windows;
 
@@ -106,6 +110,13 @@ pub(crate) fn is_subscribed(event: &str) -> bool {
         .read()
         .map(|guard| guard.iter().any(|known| known == event))
         .unwrap_or(false)
+}
+
+/// Transport control events (`host:`): a reply to something the page already
+/// asked for (a deferred command outcome, a dialog result). The page cannot
+/// subscribe before requesting, so delivery is never gated on a listener.
+pub(crate) fn is_control_event(event: &str) -> bool {
+    event.starts_with("host:")
 }
 
 /// Per-window bridge options (r7 T17): the hook captures the hosting window's
@@ -491,6 +502,18 @@ pub(crate) fn startup_workspace_snapshot() -> Value {
 /// The startup splash is a main-window surface, so these route to the main
 /// face; `close` follows the same close-button setting as the native close
 /// button.
+/// Answer one fallible command from the synchronous chain: a failure is
+/// logged and takes the bridge error path, like the domain tables.
+fn answer(cmd: &str, outcome: Result<Value, String>) -> Option<Value> {
+    match outcome {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
+            None
+        }
+    }
+}
+
 fn startup_window_control(args: &Value, cx: &mut App) -> Option<Value> {
     let action = args
         .get("request")
@@ -520,7 +543,60 @@ fn startup_window_control(args: &Value, cx: &mut App) -> Option<Value> {
     }
 }
 
-/// `invoke` dispatch: the host window commands first (r7 T17: pet/cards/
+/// The cx-free half of the `invoke` chain: every domain that needs neither
+/// the GPUI `App` nor the UI thread. A deferred command runs exactly this on
+/// its worker thread, so a domain added here must be thread-safe.
+pub(crate) fn invoke_plain(cmd: &str, args: &Value) -> Option<Result<Value, String>> {
+    // A command this host cannot serve answers its registered reason; the
+    // check runs first so a later table cannot quietly take it over.
+    if let Some(refusal) = unsupported::refusal(cmd) {
+        return Some(Err(refusal));
+    }
+    // The desktop-parity domains (changes panel, session control, external
+    // ecosystems, workspace administration and search, accounts).
+    if let Some(outcome) = super::parity::dispatch(cmd, args) {
+        return Some(outcome);
+    }
+    // r7 T19: the MiniApp domain (catalog, drafts, JS workers, host
+    // primitives, AI bridge and the in-product tab presentation registry).
+    if let Some(outcome) = super::miniapp_commands::dispatch(cmd, args) {
+        return Some(outcome);
+    }
+    // r7 T20: SSH connection management, remote file IO/transfers, remote
+    // workspace state and port forwarding (shared bodies with the desktop).
+    if let Some(outcome) = super::remote_workspace_commands::dispatch(cmd, args) {
+        return Some(outcome);
+    }
+    // r7 T20: detached-dispatch controller (SSH targets; device targets need
+    // the relay account surface this host does not own).
+    if let Some(outcome) = super::dispatch_commands::dispatch(cmd, args) {
+        return Some(outcome);
+    }
+    if let Some(outcome) = super::commands::dispatch(cmd, args) {
+        return Some(outcome);
+    }
+    // r7 T16: session management, goal/memory mode, tool catalog and the
+    // memory store project onto the same neutral application the T9 session
+    // loop uses.
+    if let Some(outcome) = super::session_commands::dispatch(cmd, args) {
+        return Some(outcome);
+    }
+    // r8: the relay account surface (GitHub identity, relay session, device
+    // directory/presence) projects the neutral host_runtime bodies.
+    if let Some(outcome) = super::account_commands::dispatch(cmd, args) {
+        return Some(outcome);
+    }
+    // Managed Git worktrees (desktop `worktree_api.rs` parity) and local
+    // speech (desktop `speech_api.rs` parity), both deferred by family.
+    if let Some(outcome) = super::worktree_commands::dispatch(cmd, args) {
+        return Some(outcome);
+    }
+    super::speech_commands::dispatch(cmd, args)
+}
+
+/// `invoke` dispatch: a deferred command is acknowledged at once and answered
+/// from a worker thread ([`super::deferred`]). Everything else keeps the
+/// synchronous chain: the host window commands first (r7 T17: pet/cards/
 /// spotlight/main-window controls), then the r7 T9 core command domains
 /// (startup snapshot, config, workspace, session main loop, permission
 /// mailbox — projected through `openbitfun-product-commands`), then the r7 T11
@@ -529,6 +605,19 @@ fn startup_window_control(args: &Value, cx: &mut App) -> Option<Value> {
 /// host hook` and the frontend rejects the promise visibly while the host log
 /// records the name.
 fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
+    // A registered unsupported command also takes the deferred path: its
+    // reason can only reach the page as a deferred error.
+    if deferred::is_deferred(cmd) || unsupported::is_registered(cmd) {
+        // A thread that cannot start acknowledged nothing: fall through and
+        // answer on this thread.
+        match deferred::spawn(cmd, args, invoke_plain) {
+            Ok((acknowledgement, _worker)) => return Some(acknowledgement),
+            Err(error) => tracing::warn!(
+                target: "web_host",
+                "Deferred command worker could not start; answering inline: {error}"
+            ),
+        }
+    }
     if let Some(outcome) = super::window_commands::dispatch(cmd, args, cx) {
         return match outcome {
             Ok(value) => Some(value),
@@ -558,63 +647,18 @@ fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
             }
         };
     }
-    // r7 T19: the MiniApp domain (catalog, drafts, JS workers, host
-    // primitives, AI bridge and the in-product tab presentation registry).
-    if let Some(outcome) = super::miniapp_commands::dispatch(cmd, args) {
-        return match outcome {
-            Ok(value) => Some(value),
-            Err(error) => {
-                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
-                None
-            }
-        };
+    match invoke_plain(cmd, args) {
+        Some(Ok(value)) => return Some(value),
+        Some(Err(error)) => {
+            tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
+            return None;
+        }
+        None => {}
     }
-    // r7 T20: SSH connection management, remote file IO/transfers, remote
-    // workspace state and port forwarding (shared bodies with the desktop).
-    if let Some(outcome) = super::remote_workspace_commands::dispatch(cmd, args) {
-        return match outcome {
-            Ok(value) => Some(value),
-            Err(error) => {
-                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
-                None
-            }
-        };
-    }
-    // r7 T20: detached-dispatch controller (SSH targets; device targets need
-    // the relay account surface this host does not own).
-    if let Some(outcome) = super::dispatch_commands::dispatch(cmd, args) {
-        return match outcome {
-            Ok(value) => Some(value),
-            Err(error) => {
-                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
-                None
-            }
-        };
-    }
+    // The commands that must reach the GPUI platform API (the compatibility
+    // config write, language writes, the reveal entry, the settings surface
+    // control) stay on this thread.
     if let Some(outcome) = super::commands::dispatch_with_cx(cmd, args, cx) {
-        return match outcome {
-            Ok(value) => Some(value),
-            Err(error) => {
-                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
-                None
-            }
-        };
-    }
-    // r7 T16: session management, goal/memory mode, tool catalog and the
-    // memory store project onto the same neutral application the T9 session
-    // loop uses.
-    if let Some(outcome) = super::session_commands::dispatch(cmd, args) {
-        return match outcome {
-            Ok(value) => Some(value),
-            Err(error) => {
-                tracing::warn!(target: "web_host", "command {cmd} failed: {error}");
-                None
-            }
-        };
-    }
-    // r8: the relay account surface (GitHub identity, relay session, device
-    // directory/presence) projects the neutral host_runtime bodies.
-    if let Some(outcome) = super::account_commands::dispatch(cmd, args) {
         return match outcome {
             Ok(value) => Some(value),
             Err(error) => {
@@ -700,6 +744,35 @@ fn handle_invoke_for(cmd: &str, args: &Value, cx: &mut App) -> Option<Value> {
         }
         // The unready twin (page teardown/reload) mirrors the same ack.
         "mark_openbitfun_control_surface_unready" => Some(Value::Null),
+        // Desktop system commands (system_api.rs) mapped onto this host's own
+        // window lifecycle: the close "ask" dialog's two answers.
+        "quit_app" => {
+            window_bridge::quit_now(cx);
+            Some(Value::Null)
+        }
+        "minimize_to_tray" => windows::with_window(windows::MAIN_LABEL, cx, |window, cx| {
+            windows::hide_main_window(window, cx);
+            Value::Null
+        }),
+        // macOS-only on the desktop (the frontend acknowledgement of a close
+        // request); every other system answers the same no-op success.
+        "hide_main_window_after_close_request" => Some(Value::Null),
+        // System commands that need the GPUI platform API or the shell's own
+        // settings providers (system_api.rs, session_storage_directory.rs,
+        // sleep_prevention.rs).
+        "open_html_file_in_browser" => {
+            answer(cmd, super::commands::open_html_file_in_browser(args, cx))
+        }
+        "reveal_models_dev_cache_directory" => {
+            answer(cmd, super::commands::reveal_models_dev_cache_directory(cx))
+        }
+        "reveal_session_storage_directory" => answer(
+            cmd,
+            super::commands::reveal_session_storage_directory(args, cx),
+        ),
+        "set_prevent_sleep_enabled" => {
+            answer(cmd, super::product_control::set_prevent_sleep_enabled(args))
+        }
         other => {
             tracing::warn!(target: "web_host", "command not available in the M0 web host: {other}");
             None
@@ -774,6 +847,50 @@ mod tests {
                 None
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn deferred_commands_are_acknowledged_on_the_ui_thread(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            for cmd in [
+                "worktree_list_projects",
+                "speech_list_models",
+                "list_ai_models_by_config",
+            ] {
+                let reply = handle_invoke_for(cmd, &json!({ "request": {} }), cx)
+                    .unwrap_or_else(|| panic!("{cmd} is acknowledged"));
+                assert_eq!(
+                    reply.as_object().map(|object| object.len()),
+                    Some(1),
+                    "{cmd}: {reply}"
+                );
+                assert!(
+                    reply
+                        .get(deferred::DEFERRED_REPLY_KEY)
+                        .and_then(Value::as_u64)
+                        .is_some(),
+                    "{cmd}: {reply}"
+                );
+            }
+            // The realtime-config read is a plain config call: synchronous,
+            // and the inspected error path without an assembled context.
+            assert_eq!(
+                handle_invoke_for("speech_get_realtime_config", &json!({ "request": {} }), cx),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn control_events_are_not_gated_on_a_subscription() {
+        {
+            assert!(is_control_event(deferred::INVOKE_RESULT_EVENT));
+            assert!(is_control_event(super::super::seams::DIALOG_RESULT_EVENT));
+            // Product events keep the subscription filter.
+            assert!(!is_control_event("worktree://changed"));
+            assert!(!is_control_event("speech://model-status-changed"));
+            assert!(!is_control_event("agentic://session-created"));
+        }
     }
 
     #[gpui_kit::test]
